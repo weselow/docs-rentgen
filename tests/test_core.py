@@ -867,7 +867,7 @@ class OtherInputTests(unittest.TestCase):
         self.assertEqual((row["where"], row["kind"]), ("книга", "xlsx"))
         self.assertIn("сверка с файлом не сделана", row["reason"])
         self.assertIn(words, row["reason"])
-        self.assertTrue(err.write.called)  # the reason is in the log too
+        self.assertTrue(err.write.called)  # the failure is in the log too
 
     def test_xlsx_broken_file_is_a_review_row(self):
         sheet = "xl/worksheets/sheet1.xml"
@@ -876,9 +876,9 @@ class OtherInputTests(unittest.TestCase):
             "no_rels": (lambda f: f.pop("xl/_rels/workbook.xml.rels"), "workbook.xml.rels"),
             "no_sheet": (lambda f: f.pop(sheet), sheet),
             "bad_string": (lambda f: f.update({sheet: f[sheet].replace(
-                b'<v>0</v>', b'<v>5</v>')}), "5"),
+                b'<v>0</v>', b'<v>5</v>')}), "IndexError"),
             "bad_number": (lambda f: f.update({sheet: f[sheet].replace(
-                b'<v>777</v>', b'<v>x7</v>')}), "x7"),
+                b'<v>777</v>', b'<v>x7</v>')}), "ValueError"),
         }
         for name, (change, words) in cases.items():
             with self.subTest(name):
@@ -886,6 +886,22 @@ class OtherInputTests(unittest.TestCase):
         junk = self.tmp / "junk.xlsx"
         junk.write_bytes(b"not a zip")
         self.assert_not_checked(junk, "zip")
+
+    def test_xlsx_broken_cell_value_stays_out_of_the_log(self):
+        """The log may hold no text of a document: a cell without a number is named by its
+        address, and the log gets the type of the error only."""
+        sheet = "xl/worksheets/sheet1.xml"
+        src = self.broken_xlsx("bad_cell", lambda f: f.update({sheet: f[sheet].replace(
+            b"<v>777</v>", b"<v>12abc</v>")}))
+        z = self.mineru([[text_block("text", None, "Смета 777")]], "xlsx")
+        with mock.patch("sys.stderr") as err:
+            report = convert(src, z, self.tmp / "bad_cell", FakeOCR([]))
+        log = "".join(c.args[0] for c in err.write.call_args_list)
+        self.assertIn("no check against the file", log)  # the log is not empty
+        self.assertNotIn("12abc", log)
+        self.assertIn("OfficeFileError", log)  # the type of the error, nothing else
+        (row,) = report["review"]
+        self.assertIn("E1", row["reason"])  # the client's review still names the cell
 
     def test_office_part_too_big(self):
         with mock.patch.object(core, "PART_MAX", 100):
