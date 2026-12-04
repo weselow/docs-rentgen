@@ -26,7 +26,7 @@ src/docs_rentgen/
   vlocr.py     # запускается НА СЕРВЕРЕ; только стандартная библиотека
   __main__.py
 tests/test_core.py   # все тесты
-docs/WORKFLOW.md, docs/OCR-COMPARISON.md
+docs/ARCHITECTURE.md, docs/WORKFLOW.md, docs/OCR-COMPARISON.md
 ```
 
 ## Именование

@@ -20,7 +20,7 @@ bd close <id>         # Complete work
 
 - Use `bd` for ALL task tracking — do NOT use TodoWrite, TaskCreate, or markdown TODO lists
 - Run `bd prime` for detailed command reference and session close protocol
-- Use `bd remember` for persistent knowledge — do NOT use MEMORY.md files
+- Память — по правилам Claude Protocol: `.memory/` (вне git, оглавление `.memory/MEMORY.md`); `bd remember` не используем
 
 **Architecture in one line:** issues live in a local Dolt DB; sync uses `refs/dolt/data` on your git remote; `.beads/issues.jsonl` is a passive export. See https://github.com/gastownhall/beads/blob/main/docs/core-concepts/sync-concepts.md for details and anti-patterns.
 
@@ -67,7 +67,7 @@ uv venv .venv && uv pip install -e .
 .venv/bin/python -m unittest discover -s tests     # Windows: .venv\Scripts\python.exe
 ```
 
-Тесты — `unittest`, не pytest. Сервер и сеть им не нужны, модели не скачиваются.
+Тесты — `unittest`, не pytest. Сервер им не нужен. При первом прогоне скачиваются две модели RapidOCR в кэш пользователя `~/.cache/docs-rentgen/rapidocr` или в папку из `RENTGEN_MODELS` — без сети и без моделей в кэше тесты упадут.
 
 ## Architecture Overview
 
