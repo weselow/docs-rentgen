@@ -803,8 +803,8 @@ def sheet_cells(root, strings, dates):
         try:
             kind, value = cell_value(c, strings, dates)
         except (IndexError, ValueError) as exc:
-            raise OfficeFileError(f"ячейка {c.get('r')} = {c.findtext(X_NS + 'v')!r}: "
-                                  f"{exc}") from exc
+            # the address and the type only: the log may hold no text of a document
+            raise OfficeFileError(f"ячейка {c.get('r')}: {type(exc).__name__}") from exc
         if kind:
             found[kind].append(value)
     return found["n"], found["t"], found["f"]
@@ -1008,7 +1008,8 @@ class OfficeMerger(Merger):
         try:
             sheets = xlsx_sheets(self.src)
         except ValueError as exc:  # OfficeFileError, or a broken number format in styles
-            print(f"WARNING: {self.src.name}: no check against the file: {exc}", file=sys.stderr)
+            print(f"WARNING: {self.src.name}: no check against the file: {type(exc).__name__}",
+                  file=sys.stderr)
             self.doubt(1, "книга", "xlsx", f"сверка с файлом не сделана: {exc}", {})
             return
         if len(sheets) != len(self.sheet_words):
