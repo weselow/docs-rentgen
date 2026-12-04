@@ -1,0 +1,1199 @@
+"""PDF, pictures, office files -> page-addressed Markdown: MinerU on the GPU server + local OCR.
+
+MinerU 4.3 lays out the page and reads tables with its VLM well, but its line OCR
+knows only Chinese/English: Cyrillic text on scans comes back as ": 3". So:
+- text blocks with no native text layer underneath are re-read by RapidOCR
+  (the Cyrillic PP-OCRv5 model); blocks where it is unsure go to
+  PaddleOCR-VL on the same server (vlocr.py), unless that reading looks invented;
+- numbers in every table are checked against an independent reading
+  (native words or OCR lines inside the table box);
+- text that MinerU left out of every block is appended to its page;
+- chart "data" guessed by the VLM is dropped, charts and images become links.
+Sources are read only. Server setup: README.md of docs-rentgen.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import bisect
+import collections
+import contextlib
+import html
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+from importlib import resources
+
+import pymupdf as fitz
+
+from .ocr import OCR, page_info, render, sha256
+
+HOST_ENV = "RENTGEN_HOST"  # user@server with MinerU; no default: the server is yours
+REMOTE_HOME = "mineru"  # ~/mineru on the server: .venv with MinerU, models in ~/.mineru
+REMOTE_ENV = ("MINERU_TELEMETRY_DISABLED=1 HF_HUB_OFFLINE=1 "
+              "VLLM_USE_FLASHINFER_SAMPLER=0")  # FlashInfer sampler needs nvcc, absent there
+MIN_FREE_MIB = 8000
+VL_BELOW = 0.85  # PaddleOCR-VL re-reads a scan block whose weakest RapidOCR line is below this
+VERSION = 1
+
+PICTURES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}  # MinerU reads them; fitz opens as 1 page
+OFFICE = {".docx", ".doc", ".xlsx", ".xls"}            # MinerU reads them without OCR
+SOURCES = {".pdf"} | PICTURES | OFFICE
+DROP = {"page_number", "aside_text"}          # page numbers, the frame's side column
+VISUAL = {"image", "chart"}
+EDGE = {"header", "footer"}                   # repeated ones are kept once
+NUM = re.compile(r"\d+(?:[.,]\d+)*")
+DIGIT_RUN = re.compile(r"(?<![\d.,])\d{9,20}(?![.,]?\d)")
+REQUISITE = {10: "ИНН", 12: "ИНН", 13: "ОГРН", 15: "ОГРНИП"}  # 9 and 20 digits: by label
+INN_W = (3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8)
+ACCOUNT_W = (7, 1, 3) * 8
+LOOKALIKE = str.maketrans("ABCEHKMOPTXacekopxy", "АВСЕНКМОРТХасекорху")  # OCR: «KПП», «ИHH»
+KPP_LABEL = re.compile(r"кпп\W{0,3}(?:\d{10,12}\s*/\s*)?$")             # also «ИНН/КПП a/b»
+ID_LABEL = re.compile(r"(огрнип|огрн|инн)(?:\W{0,3}кпп)?\W{0,3}$")        # ИНН, ОГРН, ОГРНИП
+ID_LENGTHS = {"инн": (10, 12), "огрн": (13,), "огрнип": (15,)}
+ACCOUNT_LABEL = re.compile(r"(?:[рк]\s*/\s*сч?|расч\S*|корр?\S*|сч[её]т\S*)\W{0,3}$")
+SOURCE = {"ocr": "RapidOCR", "ocr-vl": "PaddleOCR-VL", "table": "MinerU VLM"}
+SUSPECT_RU = {"foreign letters": "чужие буквы",
+              "Latin where RapidOCR reads Cyrillic": "латиница там, где RapidOCR читает кириллицу"}
+
+
+# --- remote MinerU -------------------------------------------------------
+
+def run(cmd, **kw):
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                         errors="replace", **kw)
+    if res.returncode:
+        raise RuntimeError(f"{' '.join(map(str, cmd[:3]))}… exit {res.returncode}\n"
+                           f"{(res.stdout + res.stderr)[-3000:]}")
+    return res.stdout
+
+
+def ssh(host, command, **kw):
+    return run(["ssh", "-o", "BatchMode=yes", host, command], **kw)
+
+
+def remote_vl(crops, host, gpu, work):
+    """Read text-block crops {name: png} with PaddleOCR-VL on the server (vlocr.py).
+    The job folder with the crops is deleted afterwards, like the MinerU one."""
+    job = f"{REMOTE_HOME}/jobs/{time.strftime('%Y%m%d-%H%M%S')}-vl-{secrets.token_hex(3)}"
+    up = work / "vl"
+    (up / "crops").mkdir(parents=True)
+    for name, png in crops.items():
+        (up / "crops" / f"{name}.png").write_bytes(png)
+    (up / "vlocr.py").write_bytes(resources.files(__package__).joinpath("vlocr.py").read_bytes())
+    gpu = pick_gpu(host) if gpu == "auto" else int(gpu)
+    print(f"PaddleOCR-VL on {host}, GPU {gpu}: {len(crops)} block(s)", flush=True)
+    try:
+        ssh(host, f"mkdir -p {job}")
+        run(["scp", "-q", "-r", "vlocr.py", "crops", f"{host}:{job}/"], cwd=up)
+        print(ssh(host, f"cd {REMOTE_HOME} && . .venv/bin/activate && cd ~ && "
+                        f"CUDA_VISIBLE_DEVICES={gpu} python {job}/vlocr.py "
+                        f"{job}/crops {job}/out.json").strip(), flush=True)
+        run(["scp", "-q", f"{host}:{job}/out.json", "out.json"], cwd=up)
+    finally:
+        try:
+            ssh(host, f"rm -rf {job}")
+        except RuntimeError as exc:
+            print(f"WARNING: remove {host}:~/{job} by hand: {exc}", file=sys.stderr)
+    return json.loads((up / "out.json").read_text(encoding="utf-8"))
+
+
+def pick_gpu(host):
+    rows = ssh(host, "nvidia-smi --query-gpu=index,memory.used,memory.total "
+                     "--format=csv,noheader,nounits")
+    free = sorted(((int(t) - int(u), int(i)) for i, u, t in
+                   (r.split(",") for r in rows.strip().splitlines())), reverse=True)
+    if not free or free[0][0] < MIN_FREE_MIB:
+        raise RuntimeError(f"No GPU with {MIN_FREE_MIB} MiB free on {host}: {rows}")
+    return free[0][1]
+
+
+def remote_parse(pdfs, host, tier, gpu, work):
+    """Upload sources, run one MinerU batch, download zips, delete the job on the server.
+    The extension stays: mineru-kit tells PDF, picture and office formats by it."""
+    job = f"{REMOTE_HOME}/jobs/{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+    up = work / "up"
+    up.mkdir(parents=True)
+    names = []
+    for i, pdf in enumerate(pdfs):  # ASCII names: no quoting of user paths in shell
+        names.append(f"f{i}{pdf.suffix.lower()}")
+        shutil.copyfile(pdf, up / names[-1])
+    gpu = pick_gpu(host) if gpu == "auto" else int(gpu)
+    print(f"MinerU {tier} on {host}, GPU {gpu}: {len(pdfs)} file(s)", flush=True)
+    try:
+        ssh(host, f"mkdir -p {job}/in")
+        run(["scp", "-q", *names, f"{host}:{job}/in/"], cwd=up)
+        start = time.time()
+        ssh(host, f"cd {REMOTE_HOME} && . .venv/bin/activate && cd ~ && "
+                  f"CUDA_VISIBLE_DEVICES={gpu} {REMOTE_ENV} mineru-kit parse "
+                  + " ".join(f"{job}/in/{n}" for n in names)
+                  + f" -o {job}/out --tier {tier} -f zip --disable-image-analysis")
+        print(f"MinerU done in {time.time() - start:.0f} s", flush=True)
+        run(["scp", "-q", "-r", f"{host}:{job}/out", "out"], cwd=work)
+    finally:
+        try:
+            ssh(host, f"rm -rf {job}")  # customer documents do not stay on the server
+        except RuntimeError as exc:
+            print(f"WARNING: remove {host}:~/{job} by hand: {exc}", file=sys.stderr)
+    zips = {z.stem: z for z in (work / "out").rglob("*.zip")}
+    missing = [n for n in names if Path(n).stem not in zips]
+    if missing:
+        raise RuntimeError(f"MinerU produced no zip for {missing}: {sorted(zips)}")
+    return [zips[Path(n).stem] for n in names]
+
+
+# --- MinerU JSON helpers -------------------------------------------------
+
+def spans_text(content):
+    """Text of a block's spans; sub-blocks (with their own bbox) are skipped."""
+    if isinstance(content, str):
+        return content
+    parts = []
+    for el in content or []:
+        if not isinstance(el, dict) or "bbox" in el:
+            continue
+        inner = el.get("content")
+        if el.get("type") in ("equation_inline", "inline_equation") and isinstance(inner, str):
+            parts.append(f"${inner}$")
+        else:
+            parts.append(spans_text(inner))
+    return "".join(parts)
+
+
+def sub_blocks(block):
+    return [el for el in block.get("content") or [] if isinstance(el, dict) and "bbox" in el]
+
+
+def numbers(text, decimals_only=False):
+    """Comparable numbers: decimal ones or 2+ digits; 1,90 == 1.90.
+    Against OCR only decimals count: OCR splits and merges short integers too often."""
+    found = (m.replace(",", ".") for m in NUM.findall(text or ""))
+    return collections.Counter(n for n in found if "." in n or (len(n) > 1 and not decimals_only))
+
+
+LATEX_CMD = re.compile(r"\\(?:underline|overline|text|textbf|textit|mathrm|mathbf)\b\s*")
+GREEK_CAPS = str.maketrans("ΓΠΦΛ", "ГПФЛ")  # PaddleOCR-VL: «ΓΠ3У», «РΦ» in Russian lines
+CYR = re.compile(r"[А-Яа-яЁё]")
+NON_CYR = re.compile(r"[A-Za-zΑ-Ωα-ω]")
+
+
+def clean_vl(text):
+    """PaddleOCR-VL wraps some words in LaTeX (\\(\\underline\\text{info@...}\\)) and writes
+    Greek capitals for Cyrillic ones. Unwrap LaTeX, fix those capitals in Russian lines."""
+    text = text or ""
+    if "\\" in text:
+        text = re.sub(r"[{}]", "", LATEX_CMD.sub("", text))
+        text = re.sub(r"\\[()\[\]]", "", text)
+    lines = []
+    for ln in text.splitlines():
+        fixed = ln.translate(GREEK_CAPS)
+        if CYR.search(ln) and len(CYR.findall(fixed)) > len(NON_CYR.findall(fixed)):
+            ln = fixed
+        lines.append(" ".join(ln.split()))
+    return "\n".join(lines).strip()
+
+
+ALLOWED_LETTER = re.compile(r"[А-Яа-яЁёA-Za-zα-ω]")
+LATIN = re.compile(r"[A-Za-z]")
+
+
+def vl_suspect(vl, rapid):
+    """Why PaddleOCR-VL's reading of a block is not to be trusted, or None.
+    On stamps and bad scans it invents text: Mongolian or Thai letters
+    («бүс сурсөн хөлс»), English («MALL ORTHOPEDICAL MEDICAL HOSPITAL»),
+    Latin where RapidOCR sees Russian («ACCOUMAFFR» for «АССОЦИАЦИЯ»)."""
+    letters = [c for c in vl if c.isalpha()]
+    if any(not ALLOWED_LETTER.match(c) for c in letters):
+        return "foreign letters"
+    r_cyr, r_all = len(CYR.findall(rapid)), sum(c.isalpha() for c in rapid)
+    if r_all >= 5 and r_cyr >= 0.6 * r_all and letters and \
+            len(LATIN.findall(vl)) > 0.6 * len(letters):
+        return "Latin where RapidOCR reads Cyrillic"
+    return None
+
+
+def weighted(digits, weights):
+    return sum(int(d) * w for d, w in zip(digits, weights))
+
+
+def checksum_ok(run):
+    """ИНН 10/12 and ОГРН 13 / ОГРНИП 15 carry a control digit: a misread one rarely fits."""
+    if len(run) == 10:
+        return weighted(run, INN_W[2:]) % 11 % 10 == int(run[9])
+    if len(run) == 12:
+        return all(weighted(run[:n], INN_W[11 - n:]) % 11 % 10 == int(run[n]) for n in (10, 11))
+    return int(run[:-1]) % (11 if len(run) == 13 else 13) % 10 == int(run[-1])
+
+
+def account_ok(account, bik):
+    """Central Bank key of a settlement (БИК tail) or correspondent (0 + БИК[4:6]) account."""
+    return any(weighted(p + account, ACCOUNT_W) % 10 == 0 for p in (bik[-3:], "0" + bik[4:6]))
+
+
+def requisite_name(run, before, biks):
+    """КПП and accounts need their label (or a БИК they fit); ИНН and ОГРН a valid checksum."""
+    label = before[-40:].translate(LOOKALIKE).lower()
+    if len(run) == 9:
+        return "КПП" if KPP_LABEL.search(label) else "БИК" if run.startswith("04") else None
+    if len(run) == 20:
+        fits = any(account_ok(run, b) for b in biks) or ACCOUNT_LABEL.search(label)
+        return "счёт" if fits else None
+    return REQUISITE[len(run)] if len(run) in REQUISITE and checksum_ok(run) else None
+
+
+def requisites(text):
+    """Bank and registry numbers: ИНН 10/12 digits, ОГРН 13, ОГРНИП 15, КПП 9, БИК 9
+    starting with 04, accounts 20. Numbers split by spaces are not glued together.
+    Both readers miss digits on stamps: such numbers are always checked against the PDF."""
+    text = text or ""
+    runs = [(m.group(), m.start()) for m in DIGIT_RUN.finditer(text)]
+    biks = [r for r, _ in runs if len(r) == 9 and r.startswith("04")]
+    found = []
+    for run, at in runs:
+        name = requisite_name(run, text[:at], biks)
+        if name:
+            found.append(f"{name} {run}")
+    return found
+
+
+def misread_requisites(text):
+    """ИНН, ОГРН, ОГРНИП right after their label whose control digit does not fit:
+    most likely a digit misread by OCR. Without the label such a number is not reported."""
+    text = text or ""
+    found = []
+    for m in DIGIT_RUN.finditer(text):
+        run = m.group()
+        label = ID_LABEL.search(text[:m.start()][-40:].translate(LOOKALIKE).lower())
+        if label and len(run) in ID_LENGTHS[label.group(1)] and not checksum_ok(run):
+            found.append(f"{REQUISITE[len(run)]} {run}")
+    return found
+
+
+def requisite_reason(readings):
+    """review.md reason for requisites in any reading {reader: text}, or None."""
+    def unique(find):
+        return list(dict.fromkeys(r for text in readings.values() for r in find(text)))
+
+    parts = []
+    if found := unique(requisites):
+        parts.append(f"реквизиты: {', '.join(found)} — сверить по PDF")
+    if misread := unique(misread_requisites):
+        parts.append(f"{', '.join(misread)}: контрольная цифра не сходится — "
+                     "вероятно, ошибка чтения, сверить по PDF")
+    return "; ".join(parts) or None
+
+
+def vl_doubt(extra):
+    """(kind, reason) for review.md when PaddleOCR-VL was rejected or disagrees on numbers."""
+    if "vl_rejected" in extra:
+        return ("vl_rejected", f"ответ PaddleOCR-VL отброшен ({SUSPECT_RU[extra['vl_rejected']]}),"
+                               " в тексте — RapidOCR")
+    if "numbers_differ" in extra:
+        d = extra["numbers_differ"]
+        return ("numbers_differ", f"числа разошлись: PaddleOCR-VL {', '.join(d['vl']) or '—'}; "
+                                  f"RapidOCR {', '.join(d['rapidocr']) or '—'}")
+    return None
+
+
+def block_key(page_no, bbox):
+    return f"p{page_no:04d}_" + "_".join(f"{v:.4f}" for v in bbox)
+
+
+def is_stamp(html_text):
+    """The drawing frame's title block (Изм. Кол.уч Лист № Подпись Дата)."""
+    return (all(w in html_text for w in ("Изм", "Подп", "Дата"))
+            and html_text.count("<tr") <= 6)
+
+
+# --- page geometry ---------------------------------------------------------
+
+class Page:
+    """One PDF page: native words and (lazily) OCR lines in normalised display coords."""
+
+    def __init__(self, page, ocr, dpi, cache=None):
+        self.page, self.ocr, self.dpi = page, ocr, dpi
+        self.cache = {} if cache is None else cache  # {page number: OCR lines}, shared by passes
+        self.info = page_info(page)
+        w, h = page.rect.width, page.rect.height
+        to_display = page.rotation_matrix
+        self.words = []
+        for x0, y0, x1, y1, text, *_ in page.get_text("words"):
+            r = fitz.Rect(x0, y0, x1, y1) * to_display
+            self.words.append(((r.x0 + r.x1) / 2 / w, (r.y0 + r.y1) / 2 / h, text,
+                               (r.x0 / w, r.y0 / h, r.x1 / w, r.y1 / h)))
+        self.ocr_ran = False
+
+    @property
+    def lines(self):
+        """OCR lines [(cx, cy, height, x0, text, confidence)], one full-page pass per page."""
+        n = self.page.number
+        if n not in self.cache:
+            self.cache[n] = ocr_lines(self.ocr, render(self.page, self.dpi))
+        self.ocr_ran = True
+        return self.cache[n]
+
+    @staticmethod
+    def inside(bbox, x, y):
+        return bbox[0] <= x <= bbox[2] and bbox[1] <= y <= bbox[3]
+
+    def native_in(self, bbox):
+        return [t for x, y, t, _ in self.words if self.inside(bbox, x, y)]
+
+    def ocr_lines(self, bbox):
+        return reading_order([ln for ln in self.lines if self.inside(bbox, ln[0], ln[1])])
+
+    def ocr_in(self, bbox):
+        return " ".join(ln[4] for ln in self.ocr_lines(bbox))
+
+    def lost(self, free):
+        """[(edges, text)] of words (text layer) or OCR lines (scans) whose centre is free."""
+        if self.info["kind"] == "text_layer":
+            return [(b, t) for x, y, t, b in self.words if free(x, y)]
+        return [((ln[3], ln[1] - ln[2] / 2, 2 * ln[0] - ln[3], ln[1] + ln[2] / 2), ln[4])
+                for ln in reading_order([ln for ln in self.lines if free(ln[0], ln[1])])]
+
+    def ocr_confidence(self, bbox):
+        """Weakest RapidOCR line in the box; 0 when RapidOCR found no line at all."""
+        return min((ln[5] for ln in self.ocr_lines(bbox)), default=0.0)
+
+
+def ocr_lines(ocr, pix):
+    """OCR lines of a raster [(cx, cy, height, x0, text, confidence)], in shares of its size."""
+    found = []
+    for line in ocr.run(pix):
+        xs = [p[0] / pix.width for p in line["polygon_px"]]
+        ys = [p[1] / pix.height for p in line["polygon_px"]]
+        found.append(((min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2, max(ys) - min(ys),
+                      min(xs), line["text"], line["confidence"]))
+    return found
+
+
+def reading_order(lines):
+    """Rows top to bottom (a row = centres within half a line height), left to right."""
+    rows = []
+    for ln in sorted(lines, key=lambda ln: ln[1]):
+        if rows and abs(ln[1] - rows[-1][0][1]) < max(ln[2], rows[-1][0][2]) / 2:
+            rows[-1].append(ln)
+        else:
+            rows.append([ln])
+    return [ln for row in rows for ln in sorted(row, key=lambda ln: ln[3])]
+
+
+# --- merge -----------------------------------------------------------------
+
+class Merger:
+    """Scan text blocks are read by RapidOCR; block_text {block_key: text} from
+    PaddleOCR-VL replaces it where present. collect=True is a first pass: it only lists
+    the scan blocks where RapidOCR is unsure (self.wanted), no tables, no leftovers.
+    lines_cache carries RapidOCR lines from that pass to the real one."""
+    PLACE, unit = "bbox", None  # unit None: pages with frames in review.md
+
+    def __init__(self, pdf, mineru_dir, out, ocr, dpi=240, block_text=None, collect=False,
+                 lines_cache=None):
+        self.doc = self.open(pdf)
+        self.mj = json.loads((mineru_dir / "middle_json.json").read_text(encoding="utf-8"))
+        self.mineru_dir, self.out, self.ocr, self.dpi = mineru_dir, out, ocr, dpi
+        self.block_text, self.collect = block_text or {}, collect
+        self.lines_cache = {} if lines_cache is None else lines_cache
+        self.md, self.records, self.checks, self.uncovered = [], [], [], []
+        self.doubts = []  # everything to check against the PDF: review.md
+        self.wanted = {}
+        self.edge_seen = set()
+        self.counts = collections.Counter()
+
+    def open(self, pdf):
+        return fitz.open(pdf)
+
+    @property
+    def page_count(self):
+        return len(self.doc)
+
+    def doubt(self, page_no, place, kind, reason, readings):
+        """One row per place (PLACE: a frame here, a picture or a sheet in an office file):
+        a second doubt on the same place joins the row before it."""
+        last = self.doubts[-1] if self.doubts else {}
+        if last.get("page") == page_no and last.get(self.PLACE) == place:
+            last["kind"] += f", {kind}"
+            last["reason"] += f"; {reason}"
+            last["readings"] = {**readings, **last["readings"]}
+            return
+        self.doubts.append({"page": page_no, "bbox": None, self.PLACE: place, "kind": kind,
+                            "readings": readings, "reason": reason})
+
+    def check_requisites(self, page_no, bbox, readings):
+        """Requisites found in any reading of the box: {reader: text}."""
+        reason = requisite_reason(readings)
+        if reason:
+            self.doubt(page_no, bbox, "requisite", reason, readings)
+
+    def text_of(self, pg, block, page_no):
+        """MinerU text where the text layer exists under the block, else OCR:
+        PaddleOCR-VL if it re-read this block, RapidOCR lines otherwise."""
+        bbox, mineru = block["bbox"], spans_text(block.get("content"))
+        key, extra = block_key(page_no, bbox), {}
+        if pg.native_in(bbox):
+            text, source = mineru, "mineru"
+        elif self.collect:
+            if pg.ocr_confidence(bbox) < VL_BELOW:
+                self.wanted[key] = (page_no, bbox)
+            return ""
+        elif key in self.block_text:
+            text, source, extra = self.vl_text(pg, bbox, page_no, self.block_text[key])
+        else:
+            text, source = pg.ocr_in(bbox), "ocr"
+            self.check_requisites(page_no, bbox, {SOURCE[source]: text})
+        self.counts[source] += 1
+        self.records.append({"page": page_no, "type": block["type"], "bbox": bbox,
+                             "source": source, "text": text, "mineru_text": mineru, **extra})
+        return text.strip()
+
+    def vl_text(self, pg, bbox, page_no, raw):
+        """PaddleOCR-VL's reading unless it looks invented; numbers checked against RapidOCR.
+        Returns (text, source, extra for blocks.jsonl); doubts go to one review row."""
+        vl, rapid = clean_vl(raw), pg.ocr_in(bbox)  # RapidOCR lines cached from the first pass
+        suspect = vl_suspect(vl, rapid)
+        if suspect:
+            text, source, extra = rapid, "ocr", {"vl_text": vl, "vl_rejected": suspect}
+        else:
+            text, source, extra = vl, "ocr-vl", {"rapidocr_text": rapid}
+            # two independent readers disagree on a number: worth a look
+            diff = numbers(vl) - numbers(rapid), numbers(rapid) - numbers(vl)
+            if diff[0] or diff[1]:
+                extra["numbers_differ"] = {"vl": sorted(diff[0].elements()),
+                                           "rapidocr": sorted(diff[1].elements())}
+        readings = {"PaddleOCR-VL": vl, "RapidOCR": rapid}
+        doubt = vl_doubt(extra)
+        if doubt:
+            self.counts[doubt[0]] += 1
+            self.doubt(page_no, bbox, *doubt, readings=readings)
+        self.check_requisites(page_no, bbox, readings)
+        return text, source, extra
+
+    def check_table(self, pg, block, body, page_no):
+        """Numbers of the VLM table vs an independent reading of the same box."""
+        if self.collect:
+            return None
+        native = pg.native_in(block["bbox"])
+        ref = numbers(" ".join(native) if native else pg.ocr_in(block["bbox"]), not native)
+        # OCR misreads formula indices (E_{0,100-0,200}); the text layer has them exactly
+        cells = body if native else re.sub(r"<eq>.*?</eq>", " ", body, flags=re.S)
+        plain = re.sub(r"<[^>]+>", " ", cells)
+        got = numbers(plain, not native)
+        if not native:
+            self.check_requisites(page_no, block["bbox"], {SOURCE["table"]: " ".join(plain.split())})
+        missing, extra = ref - got, got - ref
+        row = {"page": page_no, "bbox": block["bbox"], "reference": "native" if native else "ocr",
+               "numbers": sum(ref.values()), "missing": sorted(missing.elements()),
+               "extra": sorted(extra.elements())}
+        self.checks.append(row)
+        if not (missing or extra) or (native and not ref and all(set(n) <= set("0.") for n in extra)):
+            return None  # VLM "000" where the exact text layer has no numbers: noise, not a misread
+        found = (f"нет в таблице: {', '.join(row['missing'][:12]) or '—'}; лишние: "
+                 f"{', '.join(row['extra'][:12]) or '—'}")
+        ref_name = "текстовым слоем" if native else "OCR"
+        self.doubt(page_no, block["bbox"], "table", f"сверка чисел с {ref_name}: {found}",
+                   {"MinerU VLM": ", ".join(row["extra"]),
+                    "текстовый слой" if native else "RapidOCR": ", ".join(row["missing"])})
+        return f"> **Проверить таблицу (стр. {page_no}):** сверка чисел с {ref_name} — {found}"
+
+    def visual(self, block, page_no, out_parts):
+        if self.collect:
+            return
+        for sub in sub_blocks(block):
+            if sub["type"].endswith("_body"):
+                path = sub.get("image_path")
+                if path and (self.mineru_dir / path).exists():
+                    dest = self.out / "images" / Path(path).name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(self.mineru_dir / path, dest)
+                    kind = "график" if block["type"] == "chart" else "рисунок"
+                    out_parts.append(f"![{kind}, стр. {page_no}](images/{dest.name})")
+
+    def block(self, pg, block, page_no):
+        kind = block["type"]
+        if kind in DROP:
+            self.counts["dropped"] += 1
+            return []
+        if kind == "table":
+            parts = []
+            for sub in sub_blocks(block):
+                if sub["type"] == "table_body":
+                    body = sub.get("content") or ""
+                    if is_stamp(body):
+                        self.counts["stamp"] += 1
+                        continue
+                    note = self.check_table(pg, sub, body, page_no)
+                    parts.append(body)
+                    if note:
+                        parts.append(note)
+                else:  # caption, footnote
+                    parts.append(self.text_of(pg, sub, page_no))
+            return parts
+        if kind in VISUAL:
+            parts = []
+            for sub in sub_blocks(block):  # captions stay; VLM "data" of charts does not
+                if not sub["type"].endswith("_body"):
+                    parts.append(self.text_of(pg, sub, page_no))
+            self.visual(block, page_no, parts)
+            return parts
+        if kind == "list":
+            return ["- " + self.text_of(pg, item, page_no) for item in sub_blocks(block)]
+        return styled(kind, block, self.text_of(pg, block, page_no), self.edge_seen)
+
+    def leftovers(self, pg, blocks, page_no):
+        """Text under no MinerU block at all: native words if any, OCR on scans."""
+        if self.collect:
+            return []
+        boxes = [b["bbox"] for b in blocks]
+        for b in blocks:
+            boxes += [s["bbox"] for s in sub_blocks(b)]
+        lost = pg.lost(lambda x, y: not any(Page.inside(bx, x, y) for bx in boxes))
+        lost = [w for w in lost if any(ch.isalnum() for ch in w[1])]  # not lone dashes
+        if len(lost) == 1 and lost[0][1].strip(" -–—.") == str(page_no):
+            lost = []  # the page number MinerU left out
+        if not lost:
+            return []
+        self.uncovered.append({"page": page_no, "words": len(lost)})
+        bbox = [min(b[0] for b, _ in lost), min(b[1] for b, _ in lost),
+                max(b[2] for b, _ in lost), max(b[3] for b, _ in lost)]
+        text = " ".join(t for _, t in lost)
+        reader = "текстовый слой" if pg.info["kind"] == "text_layer" else "RapidOCR"
+        self.doubt(page_no, bbox, "uncovered", f"текст вне блоков MinerU, слов: {len(lost)}",
+                   {reader: text})
+        if reader == "RapidOCR":  # the text layer is exact; scans: stamps MinerU left out
+            self.check_requisites(page_no, bbox, {reader: text})
+        return [f"> **Вне разметки MinerU (стр. {page_no}):** {text}"]
+
+    def merge(self):
+        pages = self.mj["pages"]
+        if len(pages) != len(self.doc):
+            raise RuntimeError(f"MinerU pages {len(pages)} != PDF pages {len(self.doc)}")
+        for mp in pages:
+            page_no = mp["page_idx"] + 1
+            pg = Page(self.doc[page_no - 1], self.ocr, self.dpi, self.lines_cache)
+            self.md.append(f"<!-- стр. {page_no} -->")
+            for block in mp["blocks"]:
+                self.md.extend(p for p in self.block(pg, block, page_no) if p)
+            self.md.extend(self.leftovers(pg, mp["blocks"], page_no))
+            self.counts["ocr_pages"] += pg.ocr_ran
+        return "\n\n".join(self.md) + "\n"
+
+
+def styled(kind, block, text, edge_seen):
+    """Markdown of a text block; a repeated header or footer is kept once."""
+    if kind in EDGE:
+        if text in edge_seen:
+            return []
+        edge_seen.add(text)
+    if kind == "doc_title":
+        return [f"# {text}"]
+    if kind in ("paragraph_title", "title"):
+        return ["#" * min(4, 1 + int(block.get("level") or 1)) + " " + text]
+    if kind in ("equation", "interline_equation"):
+        return [f"$$\n{text}\n$$"]
+    return [text]
+
+
+def crop_png(page, bbox, dpi, pad=3):
+    """PNG of a block: bbox is normalised to the displayed page; pad in points."""
+    w, h = page.rect.width, page.rect.height
+    rect = fitz.Rect(bbox[0] * w - pad, bbox[1] * h - pad, bbox[2] * w + pad, bbox[3] * h + pad)
+    rect = (rect & page.rect) * page.derotation_matrix
+    return page.get_pixmap(dpi=dpi, clip=rect, colorspace=fitz.csRGB, alpha=False).tobytes("png")
+
+
+def block_crops(pdf, mineru_zip, ocr, dpi=240, lines_cache=None):
+    """{block_key: png} of the scan text blocks where RapidOCR is unsure."""
+    if Path(pdf).suffix.lower() in OFFICE:
+        return {}  # MinerU read the file itself: no scan blocks
+    with tempfile.TemporaryDirectory() as tmp:
+        with zipfile.ZipFile(mineru_zip) as z:
+            z.extractall(tmp)
+        probe = Merger(pdf, Path(tmp), None, ocr, dpi, collect=True, lines_cache=lines_cache)
+        probe.merge()
+        crops = {k: crop_png(probe.doc[n - 1], bbox, dpi) for k, (n, bbox) in probe.wanted.items()}
+        probe.doc.close()
+    return crops
+
+
+def read_blocks(jobs, reader, ocr, dpi=240):
+    """One reader call for all PDFs (the server warms the model up once).
+    jobs: [(pdf, mineru_zip, lines_cache)]; returns one {block_key: text} per PDF,
+    or None per PDF when reading failed (RapidOCR text stays)."""
+    crops = {}
+    for i, (pdf, z, cache) in enumerate(jobs):
+        crops.update({f"{i}_{k}": png for k, png in block_crops(pdf, z, ocr, dpi, cache).items()})
+    texts = [{} for _ in jobs]
+    if not crops:
+        return texts
+    try:
+        got = reader(crops)
+    except RuntimeError as exc:
+        print(f"WARNING: block OCR failed, RapidOCR text stays: {exc}", file=sys.stderr)
+        return [None for _ in jobs]
+    for name, text in got.items():
+        i, key = name.split("_", 1)
+        texts[int(i)][key] = text
+    return texts
+
+
+# --- office files ----------------------------------------------------------
+
+W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+X_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+R_ID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+MC_FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+DATE_FORMATS = set(range(14, 23)) | set(range(45, 48))  # built-in Excel date and time formats
+DATE_CODE = re.compile(r"[dmyhs]", re.I)
+EXCEL_NUM = re.compile(r"\d[\d,]*(?:\.\d+)?(?:E[+-]?\d+)?", re.I)  # «1.50E+10» too
+PART_MAX = 100 * 2**20  # one XML part of a DOCX or XLSX, unpacked: a zip bomb stops here
+BOOK_MAX = 500 * 2**20  # all parts of the file, unpacked
+DATE_TIME = re.compile(r"\d{1,4}[./-]\d{1,2}[./-]\d{1,4}|\d{1,2}:\d{2}(?::\d{2})?")
+
+
+def plain(text):
+    """Letters and digits only, lower case: to find a MinerU block in Word's own text."""
+    return "".join(ch for ch in (text or "").casefold() if ch.isalnum())
+
+
+def block_words(block):
+    """Text of a MinerU block of an office file, HTML tags of tables removed."""
+    content = block.get("content")
+    parts = [content] if isinstance(content, str) else [
+        spans_text(el.get("content")) for el in content or [] if isinstance(el, dict)]
+    return html.unescape(re.sub(r"<[^>]+>", " ", " ".join(parts)))
+
+
+class OfficeFileError(ValueError):
+    """An office file docs-rentgen does not read: a part is missing or broken, or too big."""
+
+
+class OfficeTooBig(OfficeFileError):
+    """Unpacks to more than PART_MAX or BOOK_MAX: a zip bomb, or nothing to read here."""
+
+
+@contextlib.contextmanager
+def office_parts(path):
+    """Zip of a DOCX or XLSX, refused when it unpacks to more than BOOK_MAX."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            total = sum(i.file_size for i in z.infolist())
+            if total > BOOK_MAX:
+                raise OfficeTooBig(f"распаковка {total} байт, предел {BOOK_MAX}")
+            yield z
+    except zipfile.BadZipFile as exc:
+        raise OfficeFileError(f"не zip: {exc}") from exc
+
+
+def read_part(z, name):
+    """XML of one part; a part over PART_MAX unpacked is not read at all."""
+    if name not in z.NameToInfo:
+        raise OfficeFileError(f"нет части {name}")
+    size = z.getinfo(name).file_size
+    if size > PART_MAX:
+        raise OfficeTooBig(f"{name}: распаковка {size} байт, предел {PART_MAX}")
+    try:
+        return ET.fromstring(z.read(name))
+    except ET.ParseError as exc:
+        raise OfficeFileError(f"{name}: {exc}") from exc
+
+
+class WordPages:
+    """Pages of a DOCX as Word laid them out on the author's computer: Word leaves
+    w:lastRenderedPageBreak where a page ended. MinerU blocks are found in Word's text
+    in order; a block not found (numbering, pictures) stays on the page before it."""
+
+    def __init__(self, root):
+        self.page, self.last, self.cursor = 1, 1, 0
+        self.chars, self.pages = [], []
+        self.walk(root)
+        self.text = "".join(self.chars)
+
+    @classmethod
+    def read(cls, docx):
+        """None when the file has no page marks (not saved by Word) or is not readable;
+        OfficeFileError when it is too big to unpack."""
+        try:
+            with office_parts(docx) as z:
+                root = read_part(z, "word/document.xml")
+        except OfficeTooBig:
+            raise
+        except OfficeFileError as exc:
+            print(f"WARNING: no Word page marks in {Path(docx).name}: {exc}", file=sys.stderr)
+            return None
+        word = cls(root)
+        return word if word.page > 1 else None
+
+    def walk(self, el):
+        for child in el:
+            if child.tag == MC_FALLBACK:  # the same content once more, for old readers
+                continue
+            if child.tag == W_NS + "lastRenderedPageBreak":
+                self.page += 1
+            elif child.tag == W_NS + "t" and child.text:
+                chunk = plain(child.text)
+                self.chars.append(chunk)
+                self.pages += [self.page] * len(chunk)
+            self.walk(child)
+
+    def page_of(self, text):
+        """Page where the block starts; the search goes on after the block when Word's
+        text has it whole, so the next block is not found inside this one."""
+        whole = plain(text)
+        key = whole[:40]
+        at = self.text.find(key, self.cursor) if len(key) >= 4 else -1
+        if at >= 0:
+            self.last = self.pages[at]
+            self.cursor = at + (len(whole) if self.text.startswith(whole, at) else len(key))
+        return self.last
+
+
+def date_styles(styles):
+    """Indexes of cell styles that show a number as a date or time."""
+    if styles is None:
+        return set()
+    custom = {int(f.get("numFmtId")): f.get("formatCode", "")
+              for f in styles.iter(X_NS + "numFmt")}
+    xfs = styles.find(X_NS + "cellXfs")
+    found = set()
+    for i, xf in enumerate([] if xfs is None else xfs.findall(X_NS + "xf")):
+        fmt = int(xf.get("numFmtId", 0))
+        code = re.sub(r'"[^"]*"|\[[^\]]*\]|\\.', "", custom.get(fmt, ""))
+        if fmt in DATE_FORMATS or (fmt in custom and DATE_CODE.search(code)):
+            found.add(i)
+    return found
+
+
+def cell_value(c, strings, dates):
+    """("n", number), ("t", text), ("f", address of a formula without a saved value),
+    or (None, None) for a date or an empty cell."""
+    v, kind = c.find(X_NS + "v"), c.get("t", "n")
+    if kind == "inlineStr":
+        return "t", "".join(t.text or "" for t in c.iter(X_NS + "t"))
+    if v is None or v.text is None:
+        return ("f", c.get("r")) if c.find(X_NS + "f") is not None else (None, None)
+    if kind == "s":
+        return "t", strings[int(v.text)]
+    if kind == "str":
+        return "t", v.text
+    if kind == "n" and int(c.get("s", 0)) not in dates:
+        return "n", float(v.text)
+    return None, None
+
+
+def sheet_cells(root, strings, dates):
+    """(numbers, texts, formulas without a saved value) of one sheet; dates left out."""
+    found = {"n": [], "t": [], "f": []}
+    for c in root.iter(X_NS + "c"):
+        try:
+            kind, value = cell_value(c, strings, dates)
+        except (IndexError, ValueError) as exc:
+            raise OfficeFileError(f"ячейка {c.get('r')} = {c.findtext(X_NS + 'v')!r}: "
+                                  f"{exc}") from exc
+        if kind:
+            found[kind].append(value)
+    return found["n"], found["t"], found["f"]
+
+
+def xlsx_sheets(path):
+    """[(name, numbers, texts, formulas without value)] per sheet, in book order.
+    Read from the XML itself: values Excel saved at the last recalculation.
+    OfficeFileError when a part is missing, broken or too big."""
+    with office_parts(path) as z:
+
+        def part(name, optional=False):
+            return None if optional and name not in z.NameToInfo else read_part(z, name)
+
+        targets = {r.get("Id"): r.get("Target") or ""
+                   for r in part("xl/_rels/workbook.xml.rels")}
+        shared = part("xl/sharedStrings.xml", optional=True)
+        strings = [] if shared is None else [
+            "".join(t.text or "" for t in si.iter(X_NS + "t")) for si in shared]
+        dates = date_styles(part("xl/styles.xml", optional=True))
+        sheets = []
+        for sh in part("xl/workbook.xml").iter(X_NS + "sheet"):
+            target = targets.get(sh.get(R_ID), "")
+            name = target.lstrip("/") if target.startswith("/") else "xl/" + target
+            sheets.append((sh.get("name"), *sheet_cells(part(name), strings, dates)))
+    return sheets
+
+
+def excel_numbers(text, lone=False):
+    """Numbers as MinerU writes Excel values, «12,345.67» (the comma groups thousands),
+    «1.50E+10»: [(value, decimals)], decimals of «1.50E+10» are 2 - 10 = -8. Dates and
+    times are left out, lone digits too unless lone (a row number is no cell value)."""
+    found = []
+    for m in EXCEL_NUM.finditer(DATE_TIME.sub(" ", text or "")):
+        token = m.group().rstrip(",").replace(",", "")
+        mantissa, _, exp = token.upper().partition("E")
+        whole, _, frac = mantissa.partition(".")
+        if lone or frac or exp or len(whole) > 1:
+            found.append((float(token), len(frac) - int(exp or 0)))
+    return found
+
+
+def tolerance(decimals):
+    return 0.5 * 10 ** -decimals + 1e-9
+
+
+def num_text(v):
+    return f"{v:.6f}".rstrip("0").rstrip(".")
+
+
+def sheet_diff(values, texts, words):
+    """(missing, extra): cell numbers MinerU lost, numbers MinerU shows that no cell has.
+    A shown number matches a cell rounded to the shown decimals, or a percent cell × 100;
+    numbers inside text cells count as they are written."""
+    got = sorted(excel_numbers(words, lone=True))  # «4» may be a cell of 3.7 in format «0»
+    shown = [x for x, _ in got]
+    reach = max((tolerance(d) for _, d in got), default=0)
+    refs = sorted([abs(v) * k for v in values for k in (1, 100)]
+                  + [x for t in texts for x, _ in excel_numbers(t)])
+
+    def has_ref(x, decimals):
+        i = bisect.bisect_left(refs, x - tolerance(decimals))
+        return i < len(refs) and refs[i] <= x + tolerance(decimals)
+
+    def is_shown(v):
+        for t in (v, v * 100):
+            i = bisect.bisect_left(shown, t - reach)
+            while i < len(shown) and shown[i] <= t + reach:
+                if abs(shown[i] - t) <= tolerance(got[i][1]):
+                    return True
+                i += 1
+        return False
+
+    lost = [abs(v) for v in values if not (abs(v) < 10 and v == int(v))]
+    missing = [num_text(v) for v in lost if not is_shown(v)]
+    extra = [num_text(x) for x, d in got if not (d == 0 and x < 10) and not has_ref(x, d)]
+    return list(dict.fromkeys(missing)), list(dict.fromkeys(extra))
+
+
+def picture_pixmap(path, data=None):
+    """RGB raster on white of a picture MinerU took out of an office file, or None.
+    EMF and WMF come from MinerU as SVG with a PNG inside."""
+    data = path.read_bytes() if data is None else data
+    if path.suffix.lower() == ".svg":
+        m = re.search(rb"data:image/(?:png|jpe?g);base64,([A-Za-z0-9+/=\s]+)", data)
+        if not m:
+            return None
+        data = base64.b64decode(m.group(1))
+    try:
+        pix = fitz.Pixmap(data)
+        doc = fitz.open()
+        page = doc.new_page(width=pix.width, height=pix.height)
+        page.insert_image(page.rect, pixmap=pix)  # transparent parts become white
+        rgb = page.get_pixmap(colorspace=fitz.csRGB, alpha=False)
+        doc.close()
+        return rgb
+    except (RuntimeError, ValueError) as exc:
+        print(f"WARNING: picture {path.name} not readable, no OCR: {exc}", file=sys.stderr)
+        return None
+
+
+class OfficeMerger(Merger):
+    """DOCX, DOC, XLSX, XLS: MinerU reads the file itself, so its text is exact and there
+    is no page image to OCR or to check tables against. Pictures inside go to RapidOCR;
+    DOCX gets Word's page marks, XLSX a check of numbers and formulas against the file."""
+    PLACE = "where"  # no frame: rows are told apart by a picture or a sheet
+
+    def open(self, src):
+        self.src, self.word = Path(src), None
+        self.suffix = self.src.suffix.lower()
+        return None
+
+    @property
+    def page_count(self):
+        return self.word.page if self.word else len(self.mj["pages"])
+
+    @property
+    def unit(self):
+        if self.word:
+            return "стр."
+        return "лист" if self.suffix in (".xlsx", ".xls") else "раздел"
+
+    def merge(self):
+        self.word = self.word_pages() if self.suffix == ".docx" else None
+        self.sheet_words, page_no = [], 0
+        for mp in self.mj["pages"]:
+            if not self.word:
+                page_no = mp["page_idx"] + 1
+                self.md.append(f"<!-- {self.unit} {page_no} -->")
+            words = []
+            for block in mp["blocks"]:
+                words.append(block_words(block))
+                if self.word and self.word.page_of(words[-1]) != page_no:
+                    page_no = self.word.last
+                    self.md.append(f"<!-- стр. {page_no} -->")
+                self.md.extend(p for p in self.office_block(block, page_no) if p)
+            self.sheet_words.append(" ".join(words))
+        if self.suffix == ".xlsx":
+            self.check_xlsx()
+        return "\n\n".join(self.md) + "\n"
+
+    def word_pages(self):
+        try:
+            return WordPages.read(self.src)
+        except OfficeTooBig as exc:
+            self.doubt(1, "файл", "office", f"файл не распакован, страницы Word не "
+                       f"определены, рисунки — только что выдал MinerU: {exc}", {})
+            return None
+
+    def office_text(self, el, page_no, kind):
+        text = spans_text(el.get("content")).strip()
+        self.counts["mineru"] += 1
+        self.records.append({"page": page_no, "type": kind, "bbox": None, "source": "mineru",
+                             "text": text})
+        return text
+
+    def office_block(self, block, page_no):
+        kind = block["type"]
+        if kind in DROP:
+            return []
+        items = [el for el in block.get("content") or [] if isinstance(el, dict)]
+        if kind == "list":
+            return ["- " + self.office_text(el, page_no, "list_item") for el in items]
+        if kind != "table" and kind not in VISUAL:
+            return styled(kind, block, self.office_text(block, page_no, kind), self.edge_seen)
+        parts = []
+        for el in items:
+            if kind in VISUAL and el.get("type", "").endswith("_body"):
+                parts += self.picture(el, page_no)
+            else:  # table body: HTML from the file itself; captions, footnotes
+                parts.append(self.office_text(el, page_no, el.get("type")))
+        return parts
+
+    def picture(self, el, page_no):
+        """Link to the picture and its text read by RapidOCR: MinerU leaves pictures
+        inside office files unread (scans of passports, stamps)."""
+        path = el.get("image_path")
+        if not path or not (self.mineru_dir / path).exists():
+            return []
+        dest = self.out / "images" / Path(path).name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(self.mineru_dir / path, dest)
+        parts, where = [f"![рисунок](images/{dest.name})"], f"рисунок images/{dest.name}"
+        pix = picture_pixmap(dest)
+        lines = reading_order(ocr_lines(self.ocr, pix)) if pix else []
+        text = " ".join(ln[4] for ln in lines)
+        if not text:
+            return parts
+        weakest = min(ln[5] for ln in lines)
+        self.counts["ocr"] += 1
+        self.records.append({"page": page_no, "type": "image", "bbox": None, "source": "ocr",
+                             "image": f"images/{dest.name}", "text": text,
+                             "confidence": round(weakest, 3)})
+        if weakest < VL_BELOW:
+            self.doubt(page_no, where, "picture", "текст рисунка прочитан RapidOCR, самая "
+                       f"слабая строка {weakest:.2f}", {"RapidOCR": text})
+        self.check_requisites(page_no, where, {"RapidOCR": text})
+        return parts + [f"> **Текст на рисунке (RapidOCR):** {text}"]
+
+    def check_xlsx(self):
+        try:
+            sheets = xlsx_sheets(self.src)
+        except ValueError as exc:  # OfficeFileError, or a broken number format in styles
+            print(f"WARNING: {self.src.name}: no check against the file: {exc}", file=sys.stderr)
+            self.doubt(1, "книга", "xlsx", f"сверка с файлом не сделана: {exc}", {})
+            return
+        if len(sheets) != len(self.sheet_words):
+            self.doubt(1, "книга", "xlsx", f"листов в файле {len(sheets)}, у MinerU "
+                       f"{len(self.sheet_words)}: сверка чисел пропущена", {})
+            return
+        for page_no, (sheet, words) in enumerate(zip(sheets, self.sheet_words), 1):
+            self.check_sheet(page_no, sheet, words)
+
+    def check_sheet(self, page_no, sheet, words):
+        name, values, texts, empty = sheet
+        missing, extra = sheet_diff(values, texts, words)
+        where = f"лист «{name}»"
+        self.checks.append({"page": page_no, "bbox": None, "where": where, "reference": "xlsx",
+                            "numbers": len(values), "missing": missing, "extra": extra})
+        reasons = []
+        if missing or extra:
+            reasons.append(f"сверка чисел с файлом: нет в выводе MinerU: "
+                           f"{', '.join(missing[:12]) or '—'}; лишние: {', '.join(extra[:12]) or '—'}")
+        if empty:
+            reasons.append(f"формулы без сохранённого значения: {len(empty)} "
+                           f"({', '.join(empty[:5])}) — файл не пересчитан в Excel, "
+                           "значений нет ни в файле, ни у MinerU")
+        if reasons:
+            self.doubt(page_no, where, "xlsx", "; ".join(reasons),
+                       {"MinerU": ", ".join(extra), "файл": ", ".join(missing)})
+
+
+def office_head(src, m, engine, doubts):
+    """Head of document.md for an office file: what the marks mean, what was checked."""
+    meta = m.mj.get("metadata", {})
+    marks = {"стр.": "страницы Word на компьютере автора (по меткам "
+                     "`w:lastRenderedPageBreak`), могут сдвинуться на строку-две",
+             "раздел": "разделы Word: у файла Word нет страниц, пока его не сверстали",
+             "лист": "листы книги"}[m.unit]
+    checked = (f"Листов сверено с файлом: {len(m.checks)}, с расхождениями: "
+               f"{sum(bool(c['missing'] or c['extra']) for c in m.checks)}. "
+               if m.suffix == ".xlsx" else "")
+    return [f"# {Path(src).name}", "",
+            f"Источник: `{Path(src).name}`, sha256 `{sha256(Path(src))[:16]}…`. Разбор: MinerU "
+            f"{meta.get('producer', {}).get('version', '?')} читает текст и таблицы из самого "
+            f"файла, без OCR; текст рисунков — RapidOCR. Метки `<!-- {m.unit} N -->` — {marks}.",
+            "", f"{checked}Сомнения разбора — [review.md](review.md): {rows_ru(len(doubts))}.", ""]
+
+
+KIND_RU = {"office": "офисный файл слишком велик для распаковки",
+           "picture": "текст рисунка из офисного файла: RapidOCR не уверена",
+           "xlsx": "числа или формулы XLSX не сошлись с самим файлом",
+           "numbers_differ": "PaddleOCR-VL и RapidOCR прочли разные числа",
+           "vl_rejected": "ответ PaddleOCR-VL похож на выдумку, оставлен RapidOCR",
+           "table": "числа таблицы VLM не сошлись с текстовым слоем или OCR",
+           "uncovered": "текст вне блоков MinerU, дописан в конец страницы",
+           "requisite": "ИНН, ОГРН, КПП, БИК, счета: ошибаются обе модели"}
+
+
+def cell(text, limit=300):
+    text = " ".join(str(text).split()).replace("|", "\\|")
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def review_md(name, doubts, unit=None):
+    """review.md: summary by kind, then one row per doubt, by page and top of the box.
+    unit: marks of an office file («стр.», «раздел», «лист»); None — pages with frames."""
+    where = ("рамка — доли ширины и высоты страницы (x0, y0, x1, y1)" if unit is None else
+             "«Где» — лист, рисунок или весь файл")
+    head = [f"# Проверить по {'PDF' if name.lower().endswith('.pdf') else 'файлу'}: {name}", "",
+            f"Всё, в чём разбор не уверен. {'Страница' if unit is None else unit.capitalize()}"
+            " — как в метках "
+            f"`<!-- {unit or 'стр.'} N -->` document.md, {where}.", ""]
+    if not doubts:
+        return "\n".join(head + ["Сомнений нет.", ""])
+    kinds = collections.Counter(k for d in doubts for k in d["kind"].split(", "))
+    head += ["| Вид | Строк | Что это |", "|---|---|---|"]
+    head += [f"| {k} | {kinds[k]} | {v} |" for k, v in KIND_RU.items() if kinds[k]]
+    head += ["", f"| {(unit or 'стр.').capitalize()} | {'Рамка' if unit is None else 'Где'} "
+                 "| Вид | Что прочитано | Причина |", "|---|---|---|---|---|"]
+    for d in doubts:
+        box = d.get("where") or ", ".join(f"{v:.2f}" for v in d["bbox"])
+        read = "; ".join(f"{k}: «{cell(v)}»" if v else f"{k}: —"
+                         for k, v in d["readings"].items()) or "—"
+        head.append(f"| {d['page']} | {box} | {d['kind']} | {read} | {cell(d['reason'])} |")
+    return "\n".join(head) + "\n"
+
+
+def rows_ru(n):
+    """«1 строка», «2 строки», «5 строк»."""
+    if n % 10 == 1 and n % 100 != 11:
+        return f"{n} строка"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return f"{n} строки"
+    return f"{n} строк"
+
+
+def document_head(pdf, m, engine, doubts):
+    """Head of document.md: source, parser versions, check summary, link to review.md."""
+    meta = m.mj.get("metadata", {})
+    tier = m.mj.get("extensions", {}).get("mineru", {}).get("tier")
+    flagged = [c for c in m.checks if c["missing"] or c["extra"]]
+    return [f"# {Path(pdf).name}", "",
+            f"Источник: `{Path(pdf).name}`, sha256 `{sha256(Path(pdf))[:16]}…`, "
+            f"страниц {m.page_count}. Разбор: MinerU "
+            f"{meta.get('producer', {}).get('version', '?')} ({tier}) + {engine} для "
+            f"текста сканов. Метки `<!-- стр. N -->` — страницы файла.", "",
+            f"Таблиц сверено: {len(m.checks)}, с расхождениями: {len(flagged)}; "
+            f"страниц с текстом вне разметки: {len(m.uncovered)}. "
+            "Цифры для выпуска сверять с PDF.", "",
+            f"Сомнения разбора — [review.md](review.md): {rows_ru(len(doubts))}.", ""]
+
+
+def convert(pdf, mineru_zip, out, ocr=None, dpi=240, block_text=None, lines_cache=None):
+    """block_text: {block_key: text} from read_blocks (PaddleOCR-VL); None = RapidOCR only."""
+    out.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(mineru_zip, out / "mineru.zip")
+    engine = ("RapidOCR" if block_text is None else
+              f"RapidOCR, неуверенные блоки (< {VL_BELOW}) — PaddleOCR-VL")
+    with tempfile.TemporaryDirectory() as tmp:
+        with zipfile.ZipFile(mineru_zip) as z:
+            z.extractall(tmp)
+        office = Path(pdf).suffix.lower() in OFFICE
+        m = (OfficeMerger if office else Merger)(pdf, Path(tmp), out, ocr or OCR(), dpi,
+                                                 block_text=block_text, lines_cache=lines_cache)
+        body = m.merge()
+    doubts = sorted(m.doubts, key=lambda d: (d["page"], d["bbox"][1] if d["bbox"] else 0))
+    head = (office_head if office else document_head)(pdf, m, engine, doubts)
+    (out / "document.md").write_text("\n".join(head) + "\n" + body, encoding="utf-8")
+    (out / "review.md").write_text(review_md(Path(pdf).name, doubts, m.unit), encoding="utf-8")
+    with (out / "blocks.jsonl").open("w", encoding="utf-8") as f:
+        for r in m.records:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    report = {"schema_version": VERSION, "source": Path(pdf).name, "sha256": sha256(Path(pdf)),
+              "pages": m.page_count, "mineru": m.mj.get("metadata", {}).get("producer"),
+              "tier": m.mj.get("extensions", {}).get("mineru", {}).get("tier"),
+              "counts": dict(m.counts), "table_checks": m.checks, "uncovered": m.uncovered,
+              "review": doubts}
+    (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2),
+                                     encoding="utf-8")
+    if m.doc:
+        m.doc.close()
+    return report
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="docs-rentgen", description=__doc__.splitlines()[0])
+    ap.add_argument("pdfs", nargs="+", type=Path, metavar="file",
+                    help="PDF, picture (" + " ".join(sorted(PICTURES)) + ") or office file ("
+                         + " ".join(sorted(OFFICE)) + ")")
+    ap.add_argument("--out", type=Path, default=Path.cwd() / "docs-rentgen",
+                    help="one subfolder per PDF (named by its stem)")
+    ap.add_argument("--tier", default="advanced", choices=["basic", "standard", "advanced"])
+    ap.add_argument("--host", default=os.environ.get(HOST_ENV),
+                    help=f"user@server with MinerU (default: ${HOST_ENV})")
+    ap.add_argument("--gpu", default="auto", help="GPU index on the server or 'auto'")
+    ap.add_argument("--mineru-zip", type=Path, help="reuse a MinerU zip (one PDF), skip the server")
+    ap.add_argument("--dpi", type=int, default=240)
+    ap.add_argument("--text-ocr", default="paddle-vl", choices=["paddle-vl", "rapidocr"],
+                    help="paddle-vl: PaddleOCR-VL re-reads scan blocks where RapidOCR is unsure")
+    args = ap.parse_args(argv)
+    for p in args.pdfs:
+        if p.suffix.lower() not in SOURCES or not p.is_file():
+            ap.error(f"not a PDF, picture or office file: {p}")
+    stems = [p.stem for p in args.pdfs]
+    if len(set(stems)) != len(stems):
+        ap.error("file names must differ: output folders are named by stem")
+    if not args.host and (not args.mineru_zip or args.text_ocr == "paddle-vl"):
+        ap.error(f"no GPU server: set {HOST_ENV}=user@server or --host "
+                 "(without a server: --mineru-zip <zip> --text-ocr rapidocr)")
+    ocr = OCR()
+    with tempfile.TemporaryDirectory() as work:
+        if args.mineru_zip:
+            if len(args.pdfs) != 1:
+                ap.error("--mineru-zip takes exactly one file")
+            zips = [args.mineru_zip]
+        else:
+            zips = remote_parse(args.pdfs, args.host, args.tier, args.gpu, Path(work))
+        caches = [{} for _ in zips]
+        texts = [None] * len(zips)
+        if args.text_ocr == "paddle-vl":
+            texts = read_blocks(list(zip(args.pdfs, zips, caches)), lambda crops: remote_vl(
+                crops, args.host, args.gpu, Path(work)), ocr, args.dpi)
+        for pdf, z, block_text, cache in zip(args.pdfs, zips, texts, caches):
+            start = time.time()
+            r = convert(pdf, z, args.out / pdf.stem, ocr, args.dpi, block_text, cache)
+            flagged = sum(bool(c["missing"] or c["extra"]) for c in r["table_checks"])
+            print(json.dumps({"source": pdf.name, "pages": r["pages"], "counts": r["counts"],
+                              "tables": len(r["table_checks"]), "tables_flagged": flagged,
+                              "pages_uncovered": len(r["uncovered"]),
+                              "review": len(r["review"]),
+                              "merge_s": round(time.time() - start)}, ensure_ascii=False),
+                  flush=True)
+
+
+if __name__ == "__main__":
+    main()

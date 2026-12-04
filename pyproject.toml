@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "docs-rentgen"
+version = "0.1.0"
+description = "PDF, scans, pictures and office files to page-addressed Markdown with a list of doubts to check"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "weselow" }]
+requires-python = ">=3.10"
+dependencies = [
+    "pymupdf==1.28.2",
+    "rapidocr==3.10.0",
+    "onnxruntime==1.31.0",
+]
+
+[project.urls]
+Repository = "https://github.com/weselow/docs-rentgen"
+
+[project.scripts]
+docs-rentgen = "docs_rentgen.core:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/docs_rentgen"]
