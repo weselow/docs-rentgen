@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "docs_rentgen",
+  "project_id": "07d0e75f-6c27-450f-a132-9ea76d6e935a"
+}
