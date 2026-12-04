@@ -22,3 +22,6 @@ dist/
 
 # Project memory
 /.memory/
+
+# Local settings: server address and keys
+.env
