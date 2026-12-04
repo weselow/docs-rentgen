@@ -23,7 +23,7 @@ if HAVE_SERVICE:  # an ImportError here is a failure, not a skip
     from starlette.testclient import TestClient
 
     from docs_rentgen.service import __main__ as entry
-    from docs_rentgen.service import api, dashboard, mcp, retention
+    from docs_rentgen.service import api
     from docs_rentgen.service.jobs import Engines, Jobs, Worker, WorkerSettings
 
 KEYS = {"proj": "key-proj-0123456789", "agent": "key-agent-9876543210"}
@@ -591,12 +591,6 @@ class EntryTests(unittest.TestCase):
                 mock.patch("uvicorn.run"), mock.patch.object(entry.retention, "start"):
             entry.main([], self.env)
         self.assertEqual(list(incoming.iterdir()), [])
-
-    def test_placeholders_for_the_next_tasks_do_nothing(self):
-        settings = entry.read_settings(self.env)
-        self.assertEqual(dashboard.routes(settings, None), [])
-        self.assertEqual(mcp.routes(settings, None), [])
-        self.assertIsNone(retention.start(settings, None))
 
 
 class PackagingTests(unittest.TestCase):
