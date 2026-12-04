@@ -1,0 +1,312 @@
+"""Local GPU and Ollama engine contracts without external services."""
+from __future__ import annotations
+
+import base64
+import http.client
+import io
+import json
+import subprocess
+import tempfile
+import threading
+import unittest
+import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+from docs_rentgen.service import engines
+
+
+class EngineTests(unittest.TestCase):
+    def test_free_gpu_selects_largest_and_filters(self):
+        rows = "0, 2000, 12000\n1, 1000, 24000\n2, 3000, 16000\n"
+        with mock.patch.object(engines.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, rows, "")) as run:
+            self.assertEqual(engines.free_gpu(), 1)
+            self.assertEqual(engines.free_gpu({0, 2}), 2)
+            self.assertEqual(run.call_args.args[0], ["nvidia-smi", "--query-gpu=index,memory.used,memory.total", "--format=csv,noheader,nounits"])
+
+    def test_free_gpu_waits_when_busy(self):
+        rows = "0, 9000, 12000\n1, 19000, 24000\n"
+        with mock.patch.object(engines.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, rows, "")):
+            self.assertIsNone(engines.free_gpu())
+
+    def test_free_gpu_reports_bad_command_and_output(self):
+        cases = [subprocess.CompletedProcess([], 1, "", "driver failed"),
+                 subprocess.CompletedProcess([], 0, "not a gpu", ""),
+                 subprocess.CompletedProcess([], 0, "", "")]
+        for result in cases:
+            with self.subTest(result=result), mock.patch.object(engines.subprocess, "run", return_value=result):
+                with self.assertRaises(RuntimeError):
+                    engines.free_gpu()
+        for error in (FileNotFoundError("nvidia-smi"), subprocess.TimeoutExpired("nvidia-smi", 1)):
+            with self.subTest(error=error), mock.patch.object(engines.subprocess, "run", side_effect=error):
+                with self.assertRaises(RuntimeError):
+                    engines.free_gpu()
+
+    def test_free_gpu_nonzero_code_includes_stderr_tail(self):
+        stderr = "x" * 250 + "driver unavailable"
+        result = subprocess.CompletedProcess([], 2, "", stderr)
+        with mock.patch.object(engines.subprocess, "run", return_value=result):
+            with self.assertRaises(RuntimeError) as raised:
+                engines.free_gpu()
+        self.assertIn("driver unavailable", str(raised.exception))
+        self.assertNotIn("x" * 250, str(raised.exception))
+
+    def test_mineru_flags_env_and_zip_order(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            sources = [root / "f1.pdf", root / "f0.pdf"]
+
+            def finished(args, **kwargs):
+                self.assertEqual(args, ["mineru-kit", "parse", *map(str, sources), "-o", str(root / "out"), "--tier", "fast", "-f", "zip", "--disable-image-analysis"])
+                self.assertEqual(kwargs["env"]["CUDA_VISIBLE_DEVICES"], "2")
+                self.assertEqual(kwargs["env"]["MINERU_TELEMETRY_DISABLED"], "1")
+                self.assertNotIn("HF_HUB_OFFLINE", kwargs["env"])
+                self.assertTrue(kwargs["start_new_session"])
+                for source in reversed(sources):
+                    z = root / "out" / source.stem / f"{source.stem}.zip"
+                    z.parent.mkdir(parents=True)
+                    z.touch()
+                process = mock.Mock()
+                process.communicate.return_value = ("done", "")
+                process.returncode = 0
+                return process
+
+            with mock.patch.dict(engines.os.environ, {}, clear=True), mock.patch.object(engines.subprocess, "Popen", side_effect=finished):
+                self.assertEqual(engines.mineru_parse(sources, root / "out", "fast", 2, 10),
+                                 [root / "out" / s.stem / f"{s.stem}.zip" for s in sources])
+
+    def test_mineru_failures_and_missing_zip(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            process = mock.Mock(returncode=7)
+            process.communicate.return_value = ("first\nlast", "failure")
+            with mock.patch.object(engines.subprocess, "Popen", return_value=process):
+                with self.assertRaisesRegex(RuntimeError, "last"):
+                    engines.mineru_parse([root / "f0.pdf"], root / "out", "fast", 0, 10)
+            process.returncode = 0
+            with mock.patch.object(engines.subprocess, "Popen", return_value=process):
+                with self.assertRaisesRegex(RuntimeError, "zip"):
+                    engines.mineru_parse([root / "f0.pdf"], root / "out", "fast", 0, 10)
+
+    def test_mineru_timeout_kills_process_group(self):
+        with tempfile.TemporaryDirectory() as folder:
+            process = mock.Mock(pid=123)
+            process.communicate.side_effect = [subprocess.TimeoutExpired("mineru", 1), ("", "")]
+            with (mock.patch.object(engines.subprocess, "Popen", return_value=process),
+                  mock.patch.object(engines.os, "killpg", create=True) as killpg,
+                  mock.patch.object(engines.signal, "SIGKILL", 9, create=True)):
+                with self.assertRaisesRegex(RuntimeError, "timed out"):
+                    engines.mineru_parse([Path(folder) / "f0.pdf"], Path(folder) / "out", "fast", 0, 1)
+            killpg.assert_called_once_with(123, 9)
+            self.assertEqual(process.communicate.call_count, 2)
+
+    def test_mineru_timeout_reports_race_with_process_exit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            process = mock.Mock(pid=123)
+            process.communicate.side_effect = [subprocess.TimeoutExpired("mineru", 1), ("", "")]
+            with (mock.patch.object(engines.subprocess, "Popen", return_value=process),
+                  mock.patch.object(engines.os, "killpg", side_effect=ProcessLookupError, create=True),
+                  mock.patch.object(engines.signal, "SIGKILL", 9, create=True)):
+                with self.assertRaisesRegex(RuntimeError, "timed out"):
+                    engines.mineru_parse([Path(folder) / "f0.pdf"], Path(folder) / "out", "fast", 0, 1)
+
+    def test_mineru_timeout_does_not_wait_forever_after_kill(self):
+        with tempfile.TemporaryDirectory() as folder:
+            process = mock.Mock(pid=123)
+            process.communicate.side_effect = [subprocess.TimeoutExpired("mineru", 1),
+                                               subprocess.TimeoutExpired("mineru", 30)]
+            with (mock.patch.object(engines.subprocess, "Popen", return_value=process),
+                  mock.patch.object(engines.os, "killpg", create=True),
+                  mock.patch.object(engines.signal, "SIGKILL", 9, create=True)):
+                with self.assertRaisesRegex(RuntimeError, "timed out"):
+                    engines.mineru_parse([Path(folder) / "f0.pdf"], Path(folder) / "out", "fast", 0, 1)
+            self.assertEqual(process.communicate.call_args.kwargs["timeout"], 30)
+
+
+class OllamaTests(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+        self.reply = lambda method, path, body: (200, {"models": [{"name": "vision:latest"}]})
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.respond("GET")
+
+            def do_POST(self):
+                self.respond("POST")
+
+            def respond(self, method):
+                size = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(size)) if size else None
+                outer.calls.append((method, self.path, body))
+                code, payload = outer.reply(method, self.path, body)
+                data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.vl = engines.OllamaVL(f"http://127.0.0.1:{self.server.server_port}", "vision:latest", threads=2, timeout=1)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+
+    def test_read_request_and_text(self):
+        self.reply = lambda method, path, body: (200, {"message": {"role": "assistant", "content": "read"}})
+        self.assertEqual(self.vl.read({"0_block": b"PNG"}), {"0_block": "read"})
+        method, path, body = self.calls[0]
+        self.assertEqual((method, path), ("POST", "/api/chat"))
+        self.assertEqual(body["model"], "vision:latest")
+        self.assertIs(body["stream"], False)
+        self.assertEqual(body["keep_alive"], "60s")
+        self.assertEqual(body["options"], {"temperature": 0, "num_ctx": 4096, "num_predict": 1024})
+        self.assertEqual(body["messages"], [{"role": "user", "content": "OCR:", "images": [base64.b64encode(b"PNG").decode()]}])
+        self.assertEqual((engines.OCR_PROMPT, engines.VL_MAX_TOKENS), ("OCR:", 1024))
+
+    def test_untagged_model_uses_latest_for_chat_tags_and_pull(self):
+        self.vl = engines.OllamaVL(self.vl.url, "hf.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF", timeout=1)
+        full = "hf.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF:latest"
+        self.reply = lambda method, path, body: (200, {"models": [{"name": full}]})
+        self.assertEqual(self.vl.status(), "ok")
+        self.vl.ensure_model()
+        self.assertNotIn("/api/pull", [path for _, path, _ in self.calls])
+        self.reply = lambda method, path, body: (200, {"message": {"content": "read"}})
+        self.vl.read({"0_block": b"PNG"})
+        self.assertEqual(self.calls[-1][2]["model"], full)
+        self.calls.clear()
+        self.reply = lambda method, path, body: ((200, {"models": []}) if path == "/api/tags" else
+                                                  (200, b'{"status":"success"}\n'))
+        self.vl.ensure_model()
+        self.assertEqual(self.calls[-1][2]["model"], full)
+
+    def test_read_retries_partial_failure_and_warns(self):
+        attempts = {}
+
+        def reply(method, path, body):
+            image = body["messages"][0]["images"][0]
+            attempts[image] = attempts.get(image, 0) + 1
+            if image == base64.b64encode(b"bad").decode():
+                return 500, {"error": "private response"}
+            return 200, {"message": {"content": "good"}}
+
+        self.reply = reply
+        with mock.patch("sys.stderr") as stderr:
+            self.assertEqual(self.vl.read({"0_bad": b"bad", "0_good": b"good"}), {"0_good": "good"})
+        self.assertEqual(attempts[base64.b64encode(b"bad").decode()], 2)
+        self.assertIn("0_bad", str(stderr.write.call_args_list))
+        self.assertNotIn("private response", str(stderr.write.call_args_list))
+
+    def test_read_all_failures_raise(self):
+        failures = [(500, {"error": "private response"}), (200, {"message": {"content": ""}}),
+                    (200, b"broken json")]
+        for failure in failures:
+            with self.subTest(failure=failure):
+                self.reply = lambda method, path, body: failure
+                with self.assertRaises(RuntimeError):
+                    self.vl.read({"0_bad": b"bad"})
+
+    def test_read_handles_incomplete_http_response(self):
+        def open_url(request, **kwargs):
+            body = json.loads(request.data)
+            image = body["messages"][0]["images"][0]
+            if image == base64.b64encode(b"bad").decode():
+                raise http.client.IncompleteRead(b"", 5)
+            return io.BytesIO(b'{"message":{"content":"good"}}')
+
+        with mock.patch.object(engines.urllib.request, "urlopen", side_effect=open_url), mock.patch("sys.stderr") as stderr:
+            self.assertEqual(self.vl.read({"0_bad": b"bad", "0_good": b"good"}), {"0_good": "good"})
+            self.assertIn("0_bad", str(stderr.write.call_args_list))
+            with self.assertRaises(RuntimeError):
+                self.vl.read({"0_bad": b"bad"})
+
+    def test_read_budget_skips_late_blocks_with_one_warning(self):
+        clock = [0.0]
+
+        def chat(png):
+            clock[0] = 1.0
+            return "good"
+
+        self.vl = engines.OllamaVL(self.vl.url, "vision:latest", threads=1, timeout=1, budget=0.5)
+        with (mock.patch.object(engines.time, "monotonic", side_effect=lambda: clock[0]),
+              mock.patch.object(self.vl, "_chat", side_effect=chat) as call,
+              mock.patch("sys.stderr") as stderr):
+            self.assertEqual(self.vl.read({"0_first": b"1", "0_second": b"2", "0_third": b"3"}),
+                             {"0_first": "good"})
+        self.assertEqual(call.call_count, 1)
+        warnings = str(stderr.write.call_args_list)
+        self.assertEqual(warnings.count("WARNING:"), 1)
+        self.assertIn("2", warnings)
+
+    def test_read_timeout_and_unreachable(self):
+        with mock.patch.object(engines.urllib.request, "urlopen", side_effect=TimeoutError("slow")) as open_url:
+            with self.assertRaises(RuntimeError):
+                self.vl.read({"0_bad": b"bad"})
+        self.assertEqual(open_url.call_args.kwargs["timeout"], 1)
+        self.server.shutdown()
+        self.server.server_close()
+        with self.assertRaises(RuntimeError):
+            self.vl.read({"0_bad": b"bad"})
+
+    def test_ensure_model_present_and_status(self):
+        self.vl.ensure_model()
+        self.assertEqual(self.calls, [("GET", "/api/tags", None)])
+        self.assertEqual(self.vl.status(), "ok")
+
+    def test_ensure_model_pulls_and_handles_stream_error(self):
+        self.reply = lambda method, path, body: ((200, {"models": []}) if path == "/api/tags" else
+                                                  (200, b'{"status":"pulling"}\n{"status":"success"}\n'))
+        self.vl.ensure_model()
+        self.assertEqual(self.calls[1], ("POST", "/api/pull", {"model": "vision:latest", "stream": True}))
+        self.reply = lambda method, path, body: ((200, {"models": []}) if path == "/api/tags" else
+                                                  (200, b'{"status":"pulling"}\n{"error":"failed"}\n'))
+        with self.assertRaises(RuntimeError):
+            self.vl.ensure_model()
+
+    def test_http_exception_in_model_checks(self):
+        with mock.patch.object(engines.urllib.request, "urlopen", side_effect=http.client.IncompleteRead(b"", 5)):
+            with self.assertRaises(RuntimeError):
+                self.vl.ensure_model()
+            self.assertEqual(self.vl.status(), "unreachable")
+
+    def test_url_error_with_timeout_reason_warns_timeout(self):
+        with (mock.patch.object(engines.urllib.request, "urlopen",
+                                side_effect=urllib.error.URLError(TimeoutError("slow"))),
+              mock.patch("sys.stderr") as stderr):
+            with self.assertRaises(RuntimeError):
+                self.vl.read({"0_bad": b"bad"})
+        self.assertIn("timeout", str(stderr.write.call_args_list))
+
+    def test_status_loading_and_unreachable(self):
+        self.assertIsInstance(self.vl._loading, threading.Event)
+        entered, release = threading.Event(), threading.Event()
+
+        def wait_for_tags():
+            entered.set()
+            release.wait(2)
+            return {"vision:latest"}
+
+        with mock.patch.object(self.vl, "_models", side_effect=wait_for_tags):
+            worker = threading.Thread(target=self.vl.ensure_model)
+            worker.start()
+            self.assertTrue(entered.wait(1))
+            self.assertEqual(self.vl.status(), "loading")
+            release.set()
+            worker.join(2)
+            self.assertFalse(worker.is_alive())
+        with mock.patch.object(self.vl, "_models", return_value=set()) as models:
+            self.assertEqual(self.vl.status(), "loading")
+            self.assertEqual(models.call_args.kwargs["timeout"], 3)
+        self.server.shutdown()
+        self.server.server_close()
+        self.assertEqual(self.vl.status(), "unreachable")
