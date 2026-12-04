@@ -1,6 +1,7 @@
 """docs-rentgen merge rules on a synthetic PDF + MinerU zip, with a fake OCR (no server, no models)."""
 import json
 import os
+import shutil
 import tempfile
 import unittest
 import zipfile
@@ -42,6 +43,7 @@ def text_block(kind, bbox, text):
 class RentgenTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         doc = fitz.open()
         page = doc.new_page(width=W, height=H)
         page.insert_text((50, 60), "Native heading 1.25")          # text layer, y 50..62
@@ -633,6 +635,7 @@ class RemoteParseTests(unittest.TestCase):
     def test_upload_keeps_extension(self):
         """mineru-kit tells the format by the extension: f1.docx, not f1.pdf."""
         work = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
         commands = []
 
         def fake_run(cmd, **kw):
@@ -676,6 +679,7 @@ class OtherInputTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
 
     def mineru(self, pages, suffix, images=None):
         mj = {"metadata": {"file_suffix": suffix, "producer": {"name": "mineru", "version": "4.3.0"}},
@@ -915,6 +919,7 @@ class OtherInputTests(unittest.TestCase):
 class MainTests(unittest.TestCase):
     def test_formats(self):
         tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         names = ["a.pdf", "b.JPG", "c.jpeg", "d.png", "e.webp", "f.bmp", "g.docx", "h.doc",
                  "i.xlsx", "j.xls"]
         for n in names:
@@ -935,6 +940,7 @@ class MainTests(unittest.TestCase):
         """As before the parse became a function: a file's line is out before the next one
         is converted, not after the whole batch."""
         tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         names = ["a.pdf", "b.pdf"]
         for n in names:
             (tmp / n).write_bytes(b"x")
@@ -960,6 +966,7 @@ class MainTests(unittest.TestCase):
 class SetupTests(unittest.TestCase):
     def test_no_host_is_a_clear_error(self):
         tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         (tmp / "a.pdf").write_bytes(b"x")
         env = {k: v for k, v in os.environ.items() if k != "RENTGEN_HOST"}
         with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stderr") as err, \
@@ -969,6 +976,7 @@ class SetupTests(unittest.TestCase):
 
     def test_host_from_env(self):
         tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         (tmp / "a.pdf").write_bytes(b"x")
         with mock.patch.dict(os.environ, {"RENTGEN_HOST": "u@h"}), \
                 mock.patch.object(core, "OCR"), \
