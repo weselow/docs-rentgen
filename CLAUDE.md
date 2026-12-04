@@ -60,21 +60,29 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 
 ## Build & Test
 
-_Add your build and test commands here_
+Python 3.10 или новее, окружение и установка — через [uv](https://docs.astral.sh/uv/):
 
 ```bash
-# Example:
-# npm install
-# npm test
+uv venv .venv && uv pip install -e .
+.venv/bin/python -m unittest discover -s tests     # Windows: .venv\Scripts\python.exe
 ```
+
+Тесты — `unittest`, не pytest. Сервер и сеть им не нужны, модели не скачиваются.
 
 ## Architecture Overview
 
-_Add a brief overview of your project architecture_
+CLI-конвейер: файлы уходят по SSH на GPU-сервер к MinerU, ответ собирается на компьютере по блокам (текстовый слой, RapidOCR, PaddleOCR-VL на сомнительные блоки), на выходе `document.md` и `review.md`. Схемы по шагам, сегодняшняя и будущего сервиса, — [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Решения и план — [docs/WORKFLOW.md](docs/WORKFLOW.md), соглашения по коду — `.claude/rules/project-conventions.md`.
 
 ## Conventions & Patterns
 
-_Add your project-specific conventions here_
+Репозиторий открытый. В файлы, коммиты, задачи и комментарии не попадает:
+
+- **данные заказчиков** — имена, номера закупок, тексты документов, реквизиты; примеры — обезличенные («скан изысканий», «<файл>.pdf»);
+- **адреса серверов** — только заглушка `user@gpu-host`; настоящий адрес — переменная `RENTGEN_HOST` в локальном `.env` (он в `.gitignore`, программа его сама не читает — загрузите в оболочку перед запуском);
+- **личная почта**, пароли, токены и ключи;
+- **вырезки, эталоны и ответы моделей** с текстом заказчика — вне git; скрипты сравнения — в `bench/`, данные к ним — нет.
+
+Тексты для людей — на простом русском (`.claude/rules/communication-style.md`), концы строк — LF (`.gitattributes`).
 
 ---
 
