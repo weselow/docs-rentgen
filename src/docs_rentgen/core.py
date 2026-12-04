@@ -182,15 +182,20 @@ def numbers(text, decimals_only=False):
 
 
 LATEX_CMD = re.compile(r"\\(?:underline|overline|text|textbf|textit|mathrm|mathbf)\b\s*")
+DOLLARS = re.compile(r"(\${1,2})([^$]+)\1")  # PaddleOCR-VL wraps a whole answer in `$…$`/`$$…$$`
 GREEK_CAPS = str.maketrans("ΓΠΦΛ", "ГПФЛ")  # PaddleOCR-VL: «ΓΠ3У», «РΦ» in Russian lines
 CYR = re.compile(r"[А-Яа-яЁё]")
 NON_CYR = re.compile(r"[A-Za-zΑ-Ωα-ω]")
 
 
 def clean_vl(text):
-    """PaddleOCR-VL wraps some words in LaTeX (\\(\\underline\\text{info@...}\\)) and writes
-    Greek capitals for Cyrillic ones. Unwrap LaTeX, fix those capitals in Russian lines."""
+    """PaddleOCR-VL wraps some words in LaTeX (\\(\\underline\\text{info@...}\\)) and sometimes
+    the whole answer in `$…$`, and writes Greek capitals for Cyrillic ones. Unwrap LaTeX and
+    the dollars around everything (a `$` inside is a price: «100 $»), fix those capitals
+    in Russian lines."""
     text = text or ""
+    if m := DOLLARS.fullmatch(text.strip()):
+        text = m.group(2)  # group 1 is the dollars themselves
     if "\\" in text:
         text = re.sub(r"[{}]", "", LATEX_CMD.sub("", text))
         text = re.sub(r"\\[()\[\]]", "", text)
@@ -1032,8 +1037,9 @@ class OfficeMerger(Merger):
                        {"MinerU": ", ".join(extra), "файл": ", ".join(missing)})
 
 
-def office_head(src, m, engine, doubts):
-    """Head of document.md for an office file: what the marks mean, what was checked."""
+def office_head(src, m, engine, doubts, name):
+    """Head of document.md for an office file: what the marks mean, what was checked.
+    name: the file's real name; src is read for its sha256 only."""
     meta = m.mj.get("metadata", {})
     marks = {"стр.": "страницы Word на компьютере автора (по меткам "
                      "`w:lastRenderedPageBreak`), могут сдвинуться на строку-две",
@@ -1042,8 +1048,8 @@ def office_head(src, m, engine, doubts):
     checked = (f"Листов сверено с файлом: {len(m.checks)}, с расхождениями: "
                f"{sum(bool(c['missing'] or c['extra']) for c in m.checks)}. "
                if m.suffix == ".xlsx" else "")
-    return [f"# {Path(src).name}", "",
-            f"Источник: `{Path(src).name}`, sha256 `{sha256(Path(src))[:16]}…`. Разбор: MinerU "
+    return [f"# {name}", "",
+            f"Источник: `{name}`, sha256 `{sha256(Path(src))[:16]}…`. Разбор: MinerU "
             f"{meta.get('producer', {}).get('version', '?')} читает текст и таблицы из самого "
             f"файла, без OCR; текст рисунков — RapidOCR. Метки `<!-- {m.unit} N -->` — {marks}.",
             "", f"{checked}Сомнения разбора — [review.md](review.md): {rows_ru(len(doubts))}.", ""]
@@ -1097,13 +1103,14 @@ def rows_ru(n):
     return f"{n} строк"
 
 
-def document_head(pdf, m, engine, doubts):
-    """Head of document.md: source, parser versions, check summary, link to review.md."""
+def document_head(pdf, m, engine, doubts, name):
+    """Head of document.md: source, parser versions, check summary, link to review.md.
+    name: the file's real name; pdf is read for its sha256 only."""
     meta = m.mj.get("metadata", {})
     tier = m.mj.get("extensions", {}).get("mineru", {}).get("tier")
     flagged = [c for c in m.checks if c["missing"] or c["extra"]]
-    return [f"# {Path(pdf).name}", "",
-            f"Источник: `{Path(pdf).name}`, sha256 `{sha256(Path(pdf))[:16]}…`, "
+    return [f"# {name}", "",
+            f"Источник: `{name}`, sha256 `{sha256(Path(pdf))[:16]}…`, "
             f"страниц {m.page_count}. Разбор: MinerU "
             f"{meta.get('producer', {}).get('version', '?')} ({tier}) + {engine} для "
             f"текста сканов. Метки `<!-- стр. N -->` — страницы файла.", "",
@@ -1113,8 +1120,12 @@ def document_head(pdf, m, engine, doubts):
             f"Сомнения разбора — [review.md](review.md): {rows_ru(len(doubts))}.", ""]
 
 
-def convert(pdf, mineru_zip, out, ocr=None, dpi=240, block_text=None, lines_cache=None):
-    """block_text: {block_key: text} from read_blocks (PaddleOCR-VL); None = RapidOCR only."""
+def convert(pdf, mineru_zip, out, ocr=None, dpi=240, block_text=None, lines_cache=None, name=None):
+    """block_text: {block_key: text} from read_blocks (PaddleOCR-VL); None = RapidOCR only.
+    name: the file's real name in document.md, review.md and report.json when it is not
+    the name of its path (the service keeps files as f0.pdf); default Path(pdf).name.
+    Warnings keep the name of the path."""
+    name = Path(pdf).name if name is None else name
     out.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(mineru_zip, out / "mineru.zip")
     engine = ("RapidOCR" if block_text is None else
@@ -1127,13 +1138,13 @@ def convert(pdf, mineru_zip, out, ocr=None, dpi=240, block_text=None, lines_cach
                                                  block_text=block_text, lines_cache=lines_cache)
         body = m.merge()
     doubts = sorted(m.doubts, key=lambda d: (d["page"], d["bbox"][1] if d["bbox"] else 0))
-    head = (office_head if office else document_head)(pdf, m, engine, doubts)
+    head = (office_head if office else document_head)(pdf, m, engine, doubts, name)
     (out / "document.md").write_text("\n".join(head) + "\n" + body, encoding="utf-8")
-    (out / "review.md").write_text(review_md(Path(pdf).name, doubts, m.unit), encoding="utf-8")
+    (out / "review.md").write_text(review_md(name, doubts, m.unit), encoding="utf-8")
     with (out / "blocks.jsonl").open("w", encoding="utf-8") as f:
         for r in m.records:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
-    report = {"schema_version": VERSION, "source": Path(pdf).name, "sha256": sha256(Path(pdf)),
+    report = {"schema_version": VERSION, "source": name, "sha256": sha256(Path(pdf)),
               "pages": m.page_count, "mineru": m.mj.get("metadata", {}).get("producer"),
               "tier": m.mj.get("extensions", {}).get("mineru", {}).get("tier"),
               "counts": dict(m.counts), "table_checks": m.checks, "uncovered": m.uncovered,
@@ -1143,6 +1154,31 @@ def convert(pdf, mineru_zip, out, ocr=None, dpi=240, block_text=None, lines_cach
     if m.doc:
         m.doc.close()
     return report
+
+
+def rentgen(files, out, parse, read, ocr, dpi=240):
+    """files: [(path, name)], the file on disk and its real name (the service keeps f0.pdf).
+    parse(paths) -> [mineru_zip], one per file, same order (another count: RuntimeError);
+    read(crops) -> {block_key: text} from PaddleOCR-VL, or None: RapidOCR only. Writes
+    out / Path(name).stem per file. A generator: yields each file's report right after its
+    convert, so the caller prints a file's line before the next one starts. The report is
+    convert's one plus the step times: mineru_s (one parse call for all files), blocks_s
+    (read_blocks), merge_s (this file's convert)."""
+    paths = [path for path, _ in files]
+    start = time.time()
+    zips = parse(paths)
+    if len(zips) != len(files):  # zip() would drop the files past the zips silently
+        raise RuntimeError(f"parse returned {len(zips)} MinerU zip(s) for {len(files)} file(s)")
+    steps = {"mineru_s": round(time.time() - start)}
+    start = time.time()
+    caches = [{} for _ in zips]
+    jobs = list(zip(paths, zips, caches))
+    texts = read_blocks(jobs, read, ocr, dpi) if read else [None] * len(jobs)
+    steps["blocks_s"] = round(time.time() - start)
+    for (path, name), z, block_text, cache in zip(files, zips, texts, caches):
+        start = time.time()
+        r = convert(path, z, out / Path(name).stem, ocr, dpi, block_text, cache, name=name)
+        yield {**r, **steps, "merge_s": round(time.time() - start)}
 
 
 def main(argv=None):
@@ -1170,28 +1206,29 @@ def main(argv=None):
     if not args.host and (not args.mineru_zip or args.text_ocr == "paddle-vl"):
         ap.error(f"no GPU server: set {HOST_ENV}=user@server or --host "
                  "(without a server: --mineru-zip <zip> --text-ocr rapidocr)")
+    if args.mineru_zip and len(args.pdfs) != 1:
+        ap.error("--mineru-zip takes exactly one file")
+    files = [(p, p.name) for p in args.pdfs]
     ocr = OCR()
     with tempfile.TemporaryDirectory() as work:
-        if args.mineru_zip:
-            if len(args.pdfs) != 1:
-                ap.error("--mineru-zip takes exactly one file")
-            zips = [args.mineru_zip]
-        else:
-            zips = remote_parse(args.pdfs, args.host, args.tier, args.gpu, Path(work))
-        caches = [{} for _ in zips]
-        texts = [None] * len(zips)
-        if args.text_ocr == "paddle-vl":
-            texts = read_blocks(list(zip(args.pdfs, zips, caches)), lambda crops: remote_vl(
-                crops, args.host, args.gpu, Path(work)), ocr, args.dpi)
-        for pdf, z, block_text, cache in zip(args.pdfs, zips, texts, caches):
-            start = time.time()
-            r = convert(pdf, z, args.out / pdf.stem, ocr, args.dpi, block_text, cache)
+
+        def parse(paths):
+            if args.mineru_zip:
+                return [args.mineru_zip]
+            return remote_parse(paths, args.host, args.tier, args.gpu, Path(work))
+
+        def read(crops):
+            return remote_vl(crops, args.host, args.gpu, Path(work))
+
+        reports = rentgen(files, args.out, parse,
+                          read if args.text_ocr == "paddle-vl" else None, ocr, args.dpi)
+        for (_, name), r in zip(files, reports):  # a file's line comes out right after its convert
             flagged = sum(bool(c["missing"] or c["extra"]) for c in r["table_checks"])
-            print(json.dumps({"source": pdf.name, "pages": r["pages"], "counts": r["counts"],
+            print(json.dumps({"source": name, "pages": r["pages"], "counts": r["counts"],
                               "tables": len(r["table_checks"]), "tables_flagged": flagged,
                               "pages_uncovered": len(r["uncovered"]),
                               "review": len(r["review"]),
-                              "merge_s": round(time.time() - start)}, ensure_ascii=False),
+                              "merge_s": r["merge_s"]}, ensure_ascii=False),
                   flush=True)
 
 

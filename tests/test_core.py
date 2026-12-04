@@ -52,11 +52,11 @@ class RentgenTests(unittest.TestCase):
         doc.save(self.pdf)
         doc.close()
 
-    def make_zip(self, blocks, *more_pages):
+    def make_zip(self, blocks, *more_pages, name="m.zip"):
         mj = {"metadata": {"producer": {"name": "mineru", "version": "4.3.0"}},
               "extensions": {"mineru": {"tier": "advanced"}},
               "pages": [{"page_idx": i, "blocks": b} for i, b in enumerate((blocks, *more_pages))]}
-        z = self.tmp / "m.zip"
+        z = self.tmp / name
         with zipfile.ZipFile(z, "w") as f:
             f.writestr("middle_json.json", json.dumps(mj, ensure_ascii=False))
             f.writestr("images/page_0_chart_5.jpg", b"jpg")
@@ -177,6 +177,16 @@ class RentgenTests(unittest.TestCase):
         self.assertEqual(clean_vl("ΓΠЗУ № РΦ-00"), "ГПЗУ № РФ-00")
         self.assertEqual(clean_vl("угол φ = 0,5"), "угол φ = 0,5")    # small Greek letters stay
         self.assertEqual(clean_vl("Φ = 0,5 Γ"), "Φ = 0,5 Γ")          # no Russian, no change
+
+    def test_clean_vl_dollars_around_whole_answer_removed(self):
+        self.assertEqual(clean_vl("$Лист 5$"), "Лист 5")
+        self.assertEqual(clean_vl("  $$Лист 5$$\n"), "Лист 5")
+        self.assertEqual(clean_vl("$Лист\n5$"), "Лист\n5")
+        self.assertEqual(clean_vl("$\\(\\underline\\text{Лист 5}\\)$"), "Лист 5")  # both wrappers
+
+    def test_clean_vl_dollars_inside_text_stay(self):
+        for text in ("стоимость 100 $", "$5 и $7", "цена $5", "$5 и $7 $", "$5 и $$7$"):
+            self.assertEqual(clean_vl(text), text, text)            # prices, not a wrapper
 
     def test_vl_suspect(self):
         self.assertIsNone(vl_suspect("В числителе: номер скважины", "ислителе: номеД сквахины"))
@@ -462,6 +472,157 @@ class RentgenTests(unittest.TestCase):
                          [(1, "uncovered"), (1, "requisite"), (2, "uncovered"), (2, "requisite")])
         review = self.review(out)
         self.assertLess(review.index("\n| 1 |"), review.index("\n| 2 |"))
+
+    # --- the parse as a function: real names, server calls replaced ---------
+
+    def rentgen_files(self, *names):
+        """The test PDF as in/f0.pdf, in/f1.pdf… paired with their real names."""
+        files = []
+        for i, name in enumerate(names):
+            path = self.tmp / "in" / f"f{i}{Path(name).suffix}"
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(self.pdf.read_bytes())
+            files.append((path, name))
+        return files
+
+    def test_rentgen_outputs_carry_real_name_not_path_name(self):
+        """The service keeps a file as f0.pdf; its outputs get the customer's name."""
+        (path, name), = self.rentgen_files("отчёт.pdf")
+        seen = []
+
+        def parse(paths):
+            seen.append(paths)
+            return [self.make_zip(self.vl_blocks())]
+
+        def read(crops):
+            first, second = sorted(crops)
+            return {first: "Отбор: 1,28 Масштаб", second: "Срез"}
+
+        out = self.tmp / "out"
+        # «f0» all through the digest: the last check looks for «f0.pdf», not a bare «f0»
+        with mock.patch.object(core, "sha256", return_value="f0" * 32):
+            (report,) = list(core.rentgen([(path, name)], out, parse, read, self.vl_ocr()))
+        folder = out / "отчёт"
+        md = (folder / "document.md").read_text(encoding="utf-8")
+        review = self.review(folder)
+        saved = json.loads((folder / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(seen, [[path]])                    # parse gets the paths on disk
+        self.assertFalse((out / "f0").exists())             # folder by the real name
+        self.assertIn("Отбор: 1,28 Масштаб", md)            # PaddleOCR-VL's reading is used
+        self.assertTrue(md.startswith("# отчёт.pdf\n"), md)
+        self.assertIn("Источник: `отчёт.pdf`", md)
+        self.assertIn("Проверить по PDF: отчёт.pdf", review)
+        self.assertEqual(saved["source"], "отчёт.pdf")
+        self.assertEqual(saved["sha256"], "f0" * 32)        # the digest is in report.json …
+        self.assertIn("sha256 `" + "f0" * 8 + "…", md)      # … and its first 16 signs in document.md
+        for text in (md, review, json.dumps(saved, ensure_ascii=False)):
+            self.assertNotIn("f0.pdf", text)                # the name on disk stays out of all three
+        self.assertEqual({k: report[k] for k in saved}, saved)  # the saved report, plus step times
+
+    def test_rentgen_one_parse_and_one_read_for_all_files(self):
+        files = self.rentgen_files("отчёт.pdf", "смета.pdf")
+        calls, now = [], [100.0]
+        late = [text_block("text", box(40, 600, 400, 640), ": 9")]    # no RapidOCR line: unsure
+        zips = [self.make_zip(self.vl_blocks(), name="a.zip"),
+                self.make_zip(late, name="b.zip")]  # before the clock stands still
+
+        def parse(paths):
+            calls.append(list(paths))
+            now[0] += 5                    # MinerU: one batch for all files
+            return zips
+
+        def read(crops):
+            calls.append(sorted(crops))
+            now[0] += 2.4                  # PaddleOCR-VL: one call for all crops
+            return {k: "Прочтено" for k in crops}
+
+        out = self.tmp / "out"
+        with mock.patch("time.time", lambda: now[0]):
+            reports = list(core.rentgen(files, out, parse, read, self.vl_ocr()))
+        (f0, _), (f1, _) = files
+        self.assertEqual(calls[0], [f0, f1])                            # one parse, disk paths
+        self.assertEqual([k[:2] for k in calls[1]], ["0_", "0_", "1_"])  # one read for both files
+        self.assertEqual([r["source"] for r in reports], ["отчёт.pdf", "смета.pdf"])  # files' order
+        self.assertEqual((reports[0]["counts"]["mineru"], "mineru" in reports[1]["counts"]),
+                         (1, False))                                    # each file gets its own zip
+        self.assertIn("\n\nПрочтено\n", (out / "смета" / "document.md").read_text(
+            encoding="utf-8"))                                          # read's answer lands in its file
+        self.assertEqual([(r["mineru_s"], r["blocks_s"], r["merge_s"]) for r in reports],
+                         [(5, 2, 0), (5, 2, 0)])     # parse and read are timed once for all files
+        for name in ("отчёт", "смета"):
+            self.assertTrue((out / name / "document.md").exists(), name)
+
+    def test_rentgen_without_reader_rapidocr_only(self):
+        (path, name), = self.rentgen_files("отчёт.pdf")
+        out = self.tmp / "out"
+        with mock.patch.object(core, "read_blocks") as blocks:
+            (report,) = list(core.rentgen([(path, name)], out,
+                                          lambda paths: [self.make_zip(self.vl_blocks())], None,
+                                          self.vl_ocr()))
+        md = (out / "отчёт" / "document.md").read_text(encoding="utf-8")
+        blocks.assert_not_called()                          # PaddleOCR-VL is asked nothing
+        self.assertIn("Отбор: 1,20 Масштаб", md)             # unsure block: RapidOCR text stays
+        self.assertIn("RapidOCR для", md)
+        self.assertNotIn("PaddleOCR-VL", md)
+        self.assertEqual(report["blocks_s"], 0)
+
+    def test_rentgen_reader_failure_rapidocr_text_stays(self):
+        def read(crops):
+            raise RuntimeError("server down")
+
+        (path, name), = self.rentgen_files("отчёт.pdf")
+        out = self.tmp / "out"
+        with mock.patch("sys.stderr") as err:
+            (report,) = list(core.rentgen([(path, name)], out,
+                                          lambda paths: [self.make_zip(self.vl_blocks())], read,
+                                          self.vl_ocr()))
+        md = (out / "отчёт" / "document.md").read_text(encoding="utf-8")
+        self.assertIn("Отбор: 1,20 Масштаб", md)
+        self.assertIn("RapidOCR для", md)
+        self.assertIn("WARNING: block OCR failed, RapidOCR text stays",
+                      "".join(c.args[0] for c in err.write.call_args_list))
+        self.assertEqual(report["source"], "отчёт.pdf")
+
+    def test_rentgen_office_outputs_carry_real_name(self):
+        """An office file is not opened here, only hashed: the name is what goes to the texts."""
+        (path, name), = self.rentgen_files("договор.doc")
+        z = self.make_zip([{"type": "text", "content": [{"type": "text", "content": "Пункт 1"}]}])
+        out = self.tmp / "out"
+        (report,) = list(core.rentgen([(path, name)], out, lambda paths: [z], None, FakeOCR([])))
+        folder = out / "договор"
+        md = (folder / "document.md").read_text(encoding="utf-8")
+        self.assertTrue(md.startswith("# договор.doc\n"), md)
+        self.assertIn("Источник: `договор.doc`, sha256", md)
+        self.assertIn("Проверить по файлу: договор.doc", self.review(folder))
+        self.assertEqual(report["source"], "договор.doc")
+
+    def test_rentgen_first_report_out_when_second_file_fails(self):
+        """Each report is handed over right after its own convert: when the second file
+        fails, the first one is already out."""
+        files = self.rentgen_files("отчёт.pdf", "смета.pdf")
+        zips = [self.make_zip(self.vl_blocks(), name="a.zip"),
+                self.make_zip(self.vl_blocks(), self.vl_blocks(), name="b.zip")]  # 2 pages, the PDF: 1
+        out = self.tmp / "out"
+        reports = core.rentgen(files, out, lambda paths: zips, None, self.vl_ocr())
+        first = next(reports)                        # out before the second file is converted
+        self.assertEqual(first["source"], "отчёт.pdf")
+        self.assertFalse((out / "смета").exists())
+        with self.assertRaises(RuntimeError):        # the second file's convert fails
+            next(reports)
+        self.assertTrue((out / "отчёт" / "document.md").exists())  # the first one is complete
+
+    def test_rentgen_wrong_zip_count_is_an_error(self):
+        """zip() would silently drop the files past the zips: both counts go to the error."""
+        files = self.rentgen_files("отчёт.pdf", "смета.pdf")
+        z = self.make_zip(self.vl_blocks())
+        for zips in ([z], [z] * 3):
+            with self.subTest(zips=len(zips)):
+                with self.assertRaises(RuntimeError) as err:
+                    list(core.rentgen(files, self.tmp / "out", lambda paths: zips, None,
+                                      self.vl_ocr()))
+                self.assertIn(f"{len(zips)} MinerU zip(s) for {len(files)} file(s)",
+                              str(err.exception))
+        self.assertFalse((self.tmp / "out").exists())     # nothing is converted on a wrong count
 
 
 if __name__ == "__main__":
@@ -769,6 +930,31 @@ class MainTests(unittest.TestCase):
                 core.main([str(tmp / n), "--mineru-zip", "m.zip", "--text-ocr", "rapidocr",
                                "--out", str(tmp / "out")])
         self.assertEqual(conv.call_count, len(names))
+
+    def test_prints_each_file_right_after_its_convert(self):
+        """As before the parse became a function: a file's line is out before the next one
+        is converted, not after the whole batch."""
+        tmp = Path(tempfile.mkdtemp())
+        names = ["a.pdf", "b.pdf"]
+        for n in names:
+            (tmp / n).write_bytes(b"x")
+        calls = []
+
+        def convert(pdf, *args, **kw):
+            calls.append(("convert", pdf.name))
+            return {"pages": 1, "counts": {}, "table_checks": [], "uncovered": [], "review": []}
+
+        def print_(line, **kw):
+            calls.append(("print", json.loads(line)["source"]))
+
+        with mock.patch.object(core, "OCR"), \
+                mock.patch.object(core, "remote_parse", return_value=[tmp / "m.zip"] * 2), \
+                mock.patch.object(core, "convert", convert), \
+                mock.patch("builtins.print", print_):
+            core.main([str(tmp / n) for n in names] + ["--host", "u@h", "--text-ocr", "rapidocr",
+                                                        "--out", str(tmp / "out")])
+        self.assertEqual(calls, [("convert", "a.pdf"), ("print", "a.pdf"),
+                                 ("convert", "b.pdf"), ("print", "b.pdf")])
 
 
 class SetupTests(unittest.TestCase):
