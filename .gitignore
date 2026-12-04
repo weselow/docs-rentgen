@@ -25,3 +25,4 @@ dist/
 
 # Local settings: server address and keys
 .env
+/connections.md
