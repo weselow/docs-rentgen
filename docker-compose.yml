@@ -1,0 +1,70 @@
+# docs-rentgen service (docs/SERVICE.md, "Docker Compose").
+# Copy .env.example to .env, set RENTGEN_KEYS, then:
+#   Ollama already runs on this machine:  docker compose up -d
+#   no Ollama on this machine:            docker compose --profile ollama up -d
+# The first job downloads the MinerU and RapidOCR models into the rentgen-models
+# volume (about 4 GB; progress in "docker compose logs -f rentgen").
+#
+# Only the API port is published. Uvicorn sets no time limit on reading a
+# request body; before opening the port to the internet, put a reverse proxy
+# in front with a body timeout and a body size limit (nginx: client_body_timeout,
+# client_max_body_size).
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m  # docker compose logs: one JSON line per event, kept within 50 MB
+    max-file: "5"
+
+x-gpus: &gpus
+  resources:
+    reservations:
+      devices:
+        - driver: nvidia
+          count: all
+          capabilities: [gpu]
+
+services:
+  rentgen:
+    build: .
+    image: docs-rentgen:local
+    env_file: .env
+    ports:
+      - "${RENTGEN_PORT:-8080}:8080"
+    volumes:
+      - rentgen-data:/data  # jobs.sqlite, uploads and results
+      - rentgen-models:/models  # MinerU, RapidOCR, vLLM and Triton caches
+    extra_hosts:
+      - host.docker.internal:host-gateway  # Ollama running as a service on this machine
+    deploy: *gpus
+    restart: unless-stopped
+    healthcheck:  # the API answers; /health also says whether the model in Ollama is ready
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    logging: *logging
+
+  # Ollama 0.40 runs on the card with NVIDIA driver 550 or newer; with an older
+  # driver it falls back to the CPU (blocks read several times slower). There,
+  # run Ollama on the machine itself with Vulkan and point RENTGEN_OLLAMA_URL at it.
+  ollama:
+    profiles: [ollama]
+    image: ollama/ollama:0.40.18@sha256:1cabd20e1762a7a8444bf4a7110b346d923cd77ab6c97c984434140638c913ec
+    volumes:
+      - ollama-models:/root/.ollama
+    deploy: *gpus
+    restart: unless-stopped  # no ports: only rentgen reaches it, at http://ollama:11434
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging: *logging
+
+volumes:
+  rentgen-data:
+  rentgen-models:
+  ollama-models:
