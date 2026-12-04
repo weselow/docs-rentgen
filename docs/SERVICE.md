@@ -19,7 +19,7 @@
 | Чем поднимать HTTP | Starlette и uvicorn, необязательной группой `service` в `pyproject.toml` | Их всё равно приносит пакет MCP. Команда `docs-rentgen` остаётся на трёх пакетах |
 | Судьба SSH-пути | Живёт до приёмки (zap.16) — на нём сверяем результаты. Потом удаляется целиком: `run`, `ssh`, `remote_*`, `pick_gpu`, `vlocr.py`, `RENTGEN_HOST` (zap.9). Команда `docs-rentgen` получает режим `--server` | Два пути к одному серверу — двойная поддержка |
 | Перезапуск посреди задания | Задание «в работе» без живого обработчика один раз возвращается в очередь, второй раз — «ошибка» | Обновление сервиса не теряет задания, а файл, который роняет сервис, не крутится по кругу |
-| Кто что видит | API и MCP: клиент видит только свои задания. Дашборд: все задания, любой действующий ключ | Одна установка — один владелец, ключи — его проекты и агенты. Посторонним ключи не выдавать |
+| Кто что видит | API и MCP: клиент видит только свои задания. Дашборд: все задания, любой действующий ключ; у него свои ссылки на zip и `review.md` (раздел «Дашборд») | Одна установка — один владелец, ключи — его проекты и агенты. Посторонним ключи не выдавать |
 
 ## HTTP API
 
@@ -55,7 +55,7 @@ curl -H "Authorization: Bearer $RENTGEN_KEY" -F file=@скан.pdf -F file=@см
 |---|---|---|
 | 400 | чужое расширение, плохое имя, одинаковые имена, нет файлов, неверный `tier` | `bad_request` |
 | 401 | нет ключа или ключ неверный | `unauthorized` |
-| 404 | нет такого задания или оно чужое | `not_found` |
+| 404 | нет такого задания или оно чужое: API отдаёт клиенту только его задания | `not_found` |
 | 409 | результат ещё не готов; удалить задание «в работе» | `not_ready`, `running` |
 | 410 | результат удалён по сроку или клиентом | `gone` |
 | 413 | файл больше `RENTGEN_MAX_FILE_MB` или файлов больше `RENTGEN_MAX_FILES` | `too_big` |
@@ -69,12 +69,13 @@ curl -H "Authorization: Bearer $RENTGEN_KEY" -F file=@скан.pdf -F file=@см
            │          │  └ перезапуск,  │   (DELETE      через RENTGEN_HISTORY_DAYS
            │          │    1-я попытка  │    или срок)
            │          └───► failed ─────┘
+           ├── нет карты RENTGEN_GPU_WAIT ─► failed
            └── DELETE ────────────────────► deleted
 ```
 
 | Состояние | Что значит | Выход |
 |---|---|---|
-| `queued` — в очереди | Принято, ждёт обработчик или свободную карту | `running` — обработчик взял; `deleted` — DELETE |
+| `queued` — в очереди | Принято, ждёт обработчик или свободную карту | `running` — обработчик взял; `failed` — свободной карты нет дольше `RENTGEN_GPU_WAIT`, код `no_free_gpu`; `deleted` — DELETE |
 | `running` — в работе | Идёт разбор | `done`; `failed` — ошибка разбора, `RENTGEN_JOB_TIMEOUT`, второй перезапуск; `queued` — первый перезапуск |
 | `done` — готово | Zip лежит до `result_until` | `deleted` — DELETE или срок `RENTGEN_RESULT_HOURS` |
 | `failed` — ошибка | Причина в `error`, без текста документа | `deleted` — DELETE или тот же срок |
@@ -82,12 +83,12 @@ curl -H "Authorization: Bearer $RENTGEN_KEY" -F file=@скан.pdf -F file=@см
 
 ## Обработчик
 
-- Один обработчик, одно задание за раз. Перед каждым заданием — свободная карта по `nvidia-smi` (не меньше `RENTGEN_MIN_FREE_MIB` из `RENTGEN_GPUS`). Свободной нет — задание ждёт в очереди, проверка каждые 30 с.
+- Один обработчик, одно задание за раз. Перед каждым заданием — свободная карта по `nvidia-smi` (не меньше `RENTGEN_MIN_FREE_MIB` из `RENTGEN_GPUS`). Свободной нет — задание ждёт в очереди, проверка каждые 30 с. Ожидание считается с первой проверки карты для этого задания; дольше `RENTGEN_GPU_WAIT` — задание `failed` с кодом `no_free_gpu`.
 - Шаги: MinerU процессом на выбранной карте (`CUDA_VISIBLE_DEVICES`, те же флаги, что `core.py:138`) → вырезки и RapidOCR → PaddleOCR-VL через Ollama → сборка → zip.
 - Ollama сама выбирает карту и на сервере общая с другими работами. Запросы — `/api/chat`, подсказка `OCR:`, температура 0, `keep_alive` из переменной, `num_ctx` 4096, 8 потоков. Сбой или таймаут — остаётся текст RapidOCR и `WARNING`, задание не падает.
 - Файлы на диске — `/data/jobs/<id>/in/f0.pdf`, `f1.xlsx`: ASCII-имена, как в `remote_parse`. Настоящее имя — только в базе и в результате, поэтому в логи `WARNING` из `core.py` попадают `f0.pdf`, а не имя заказчика.
 - Исходные файлы удаляются сразу после разбора — и при успехе, и при ошибке. Zip пишется во временный файл и переименовывается.
-- Модели `RENTGEN_VL_MODEL` нет в Ollama — сервис при запуске загружает её сам (`/api/pull`); пока грузит, `/health` отвечает `vl: loading`.
+- Модели `RENTGEN_VL_MODEL` нет в Ollama — её загружает `engines.py` (zap.13) через `/api/pull` в фоне при запуске сервиса; пока грузит, `/health` отвечает `vl: loading`. Compose (zap.7) модель не загружает, он только ждёт ответа `/health`.
 
 ## MCP
 
@@ -98,13 +99,13 @@ curl -H "Authorization: Bearer $RENTGEN_KEY" -F file=@скан.pdf -F file=@см
 | `submit_document` | `url` или `content_base64` + `filename`; `tier` | `{"id": "…", "state": "queued"}` |
 | `job_status` | `id` | то же, что GET /jobs/{id} |
 | `read_document` | `id`, `file` (если файлов несколько), `from_page`, `to_page` (не больше 10 страниц) | текст `document.md` по меткам страниц |
-| `read_review` | `id`, `file` | текст `review.md` |
+| `read_review` | `id`, `file` (если файлов несколько), `from_page`, `to_page` (не больше 10 страниц) | текст `review.md` по меткам страниц |
 
-Предел — `RENTGEN_MCP_MAX_MB` и для ссылки, и для файла в запросе; больше — через POST /jobs. Ссылка — только `http`/`https` на внешний адрес: проверяется адрес после разбора имени, и при каждом перенаправлении; `localhost`, `10.x`, `172.16–31.x`, `192.168.x`, `169.254.x`, `file://` — отказ. Загрузка с таймаутом 60 с.
+Предел — `RENTGEN_MCP_MAX_MB` и для ссылки, и для файла в запросе; больше — через POST /jobs. Ссылка — только `http`/`https`. Каждый адрес, в который разрешилось имя, должен быть публичным (`ipaddress`: `is_global`, не `is_multicast`, не `is_reserved`; IPv4 и IPv6, включая IPv4, отображённые в IPv6). Соединение идёт именно с проверенным адресом, имя заново не разбирается. Каждое перенаправление проверяется так же, не больше 5. Таймаут 60 с; предел размера — по мере приёма.
 
 ## Дашборд
 
-`GET /dashboard` — одна страница без загрузок из интернета: задания в очереди, в работе, завершённые; время по шагам, страницы, доля сомнений (`doubts / blocks`), ссылки на zip и `review.md`, пока результат не удалён. Браузер спрашивает пароль (HTTP Basic): пароль — ключ, имя любое. `RENTGEN_DASHBOARD_OPEN=1` открывает страницу без ключа, но zip и `review.md` по ссылкам всё равно требуют ключ. Всё, что пришло от клиента (имя файла, причина ошибки), выводится экранированным. Текста документов на странице нет.
+`GET /dashboard` — одна страница без загрузок из интернета: задания в очереди, в работе, завершённые; время по шагам, страницы, доля сомнений (`doubts / blocks`), ссылки на zip и `review.md`, пока результат не удалён: `GET /dashboard/jobs/{id}/result` (zip) и `GET /dashboard/jobs/{id}/review` (`review.md`), их отдаёт `dashboard.py`, а не API. Ссылки пускают по любому действующему ключу, как и сама страница. Браузер спрашивает пароль (HTTP Basic): пароль — ключ, имя любое. `RENTGEN_DASHBOARD_OPEN=1` открывает страницу без ключа, но эти две ссылки всё равно требуют ключ. Всё, что пришло от клиента (имя файла, причина ошибки), выводится экранированным. Текста документов на странице нет.
 
 ## Переменные
 
@@ -118,7 +119,8 @@ curl -H "Authorization: Bearer $RENTGEN_KEY" -F file=@скан.pdf -F file=@см
 | `RENTGEN_VL_KEEP_ALIVE` | `60s` | сколько модель держится в карте после последнего блока |
 | `RENTGEN_GPUS` | `all` | какие карты можно брать: `all` или `0,2` |
 | `RENTGEN_MIN_FREE_MIB` | `8000` | сколько свободной памяти нужно MinerU на карте |
-| `RENTGEN_JOB_TIMEOUT` | `3600` | секунд на задание, потом `failed` |
+| `RENTGEN_JOB_TIMEOUT` | `3600` | секунд на задание в работе, потом `failed` |
+| `RENTGEN_GPU_WAIT` | `21600` (6 часов) | секунд ожидания свободной карты, потом `failed` с кодом `no_free_gpu` |
 | `RENTGEN_MAX_FILE_MB` / `RENTGEN_MAX_FILES` | `200` / `20` | пределы POST /jobs |
 | `RENTGEN_MAX_QUEUE` | `50` | заданий в очереди, дальше 503 |
 | `RENTGEN_MCP_MAX_MB` | `20` | предел файла через MCP |
@@ -127,7 +129,9 @@ curl -H "Authorization: Bearer $RENTGEN_KEY" -F file=@скан.pdf -F file=@см
 | `RENTGEN_DATA` | `/data` в контейнере | база `jobs.sqlite` и папки заданий (том) |
 | `RENTGEN_MODELS` | `/models/rapidocr` в контейнере | модели RapidOCR (том), как в команде |
 
-Все переменные читает `service/__main__.py` и передаёт модулям; модули сами окружение не читают — так их проще проверять.
+Это переменные сервиса. Клиентская команда `docs-rentgen` в режиме `--server <адрес сервиса>` берёт ключ из `RENTGEN_KEY` (zap.9); адрес — только аргумент `--server`.
+
+Все переменные сервиса читает `service/__main__.py` и передаёт модулям; модули сами окружение не читают — так их проще проверять.
 
 ## Docker Compose
 
@@ -135,7 +139,7 @@ curl -H "Authorization: Bearer $RENTGEN_KEY" -F file=@скан.pdf -F file=@см
 docker-compose.yml
   rentgen   образ из Dockerfile; видеокарты через nvidia-container-toolkit; порт ${RENTGEN_PORT}:8080;
             тома rentgen-data:/data, rentgen-models:/models; env_file .env;
-            host.docker.internal → host-gateway; restart: unless-stopped; проверка готовности GET /health
+            host.docker.internal → host-gateway; restart: unless-stopped; проверка готовности GET /health (модель в Ollama Compose не загружает)
   ollama    профиль ollama; ollama/ollama закреплённой версии; видеокарты; том ollama-models;
             портов наружу нет; restart: unless-stopped
 ```
@@ -149,6 +153,8 @@ docker-compose.yml
 
 Одна строка JSON на событие в stdout (`docker compose logs`): `event`, `job`, `client` (имя, не ключ), `state`, `duration_ms`, `pages`, код ошибки. HTTP: метод, путь без параметров, код, `duration_ms`, номер запроса (заголовок `X-Request-Id` в ответе). Никогда: ключи, имена файлов, текст документов и блоков.
 
+Строки JSON пишет только сервис. Печать из `core.py` (прогресс, `WARNING:`) остаётся обычным текстом в том же stdout, её не перехватывают и не переписывают; в ней только ASCII-имена вроде `f0.pdf`, поэтому ключей и настоящих имён в ней нет.
+
 ## Раскладка файлов
 
 Одна задача — свои файлы. Тесты — по файлу на модуль; это отступление от «все тесты в `test_core.py`», чтобы задачи шли одновременно. Тесты сервиса пропускаются (`skipUnless`), если группа `service` не установлена.
@@ -159,11 +165,13 @@ docker-compose.yml
 | `service/__init__.py`, `service/engines.py`, `tests/test_engines.py` | свободная карта, MinerU процессом, чтение блоков через Ollama, загрузка модели в Ollama | zap.13 |
 | `Dockerfile`, `.dockerignore` | образ | zap.14 |
 | `service/jobs.py`, `tests/test_jobs.py` | база SQLite, состояния и переходы, обработчик; всё чтение и удаление заданий для остальных модулей (отправить, получить, список, удалить, стереть запись) | zap.15 |
-| `service/api.py`, `service/__main__.py`, `pyproject.toml`, `tests/test_api.py` | методы HTTP, проверка ключа одной функцией (Bearer и Basic) для API, дашборда и MCP; `__main__.py` читает переменные, собирает приложение и сразу подключает `dashboard`, `mcp`, `retention` | zap.6 |
+| `service/api.py`, `service/__main__.py`, `pyproject.toml`, `tests/test_api.py` | методы HTTP, проверка ключа одной функцией (Bearer и Basic) для API, дашборда и MCP; `__main__.py` читает переменные, создаёт `jobs`, запускает обработчик (поток) и фоновую загрузку модели (`engines`), вызывает `start()` у `retention`, собирает приложение из `routes()` модулей `api`, `dashboard`, `mcp` | zap.6 |
 | `service/retention.py`, `tests/test_retention.py` | уборка по сроку раз в час и хвостов при запуске; решает «когда», удаляет через `jobs.py` | zap.8 |
-| `service/dashboard.py`, `tests/test_dashboard.py` | страница и `review.md` по ссылке | zap.10 |
+| `service/dashboard.py`, `tests/test_dashboard.py` | страница и свои ссылки `/dashboard/jobs/{id}/result` и `/review` (любой действующий ключ, и при `RENTGEN_DASHBOARD_OPEN=1` тоже) | zap.10 |
 | `service/mcp.py`, `tests/test_mcp.py` | сервер MCP | zap.11 |
 | `docker-compose.yml`, `.env.example` | установка | zap.7 |
+| без файлов | приёмка: замеры и сверка с SSH-путём | zap.16 |
+| `src/docs_rentgen/core.py`, `tests/test_core.py`, `src/docs_rentgen/vlocr.py` (удаление) | удаление SSH-пути и `RENTGEN_HOST`, режим `--server`; идёт после zap.16 | zap.9 |
 | README, документы, правила | инструкция | zap.17 |
 
 Чтобы zap.8, zap.10 и zap.11 не правили `__main__.py`, zap.6 кладёт в `retention.py`, `dashboard.py` и `mcp.py` заготовки по 2–3 строки (`routes(settings, jobs)` даёт пустой список, `start(settings, jobs)` ничего не делает). Следующие задачи заменяют свою заготовку целиком, `__main__.py` не трогают.
