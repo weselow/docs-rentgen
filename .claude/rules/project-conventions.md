@@ -37,7 +37,7 @@ docs/ARCHITECTURE.md, docs/WORKFLOW.md, docs/OCR-COMPARISON.md
 
 ## Тесты
 - Фреймворк: `unittest` (не pytest); один класс `RentgenTests` в `tests/test_core.py`.
-- Запуск: `uv venv .venv && uv pip install -e .`, затем `.venv\Scripts\python.exe -m unittest discover -s tests` (Windows).
+- Запуск: `uv venv .venv && uv pip install -e ".[service]"` (без `[service]` тесты сервиса пропускаются), затем `.venv\Scripts\python.exe -m unittest discover -s tests` (Windows).
 - Имена: `test_<что>_<условие>` описательно, например `test_zero_only_table_on_scan_is_a_doubt`.
 - Подмены: свои фейки (`FakeOCR` со счётчиком `calls`) и `unittest.mock`; PDF строятся в тесте через pymupdf во временной папке.
 - Проверки: `assertIn` / `assertNotIn` по готовому Markdown с комментарием в строке, зачем.

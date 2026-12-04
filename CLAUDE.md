@@ -63,7 +63,7 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 Python 3.10 или новее, окружение и установка — через [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv venv .venv && uv pip install -e .
+uv venv .venv && uv pip install -e ".[service]"   # без [service] тесты сервиса пропускаются
 .venv/bin/python -m unittest discover -s tests     # Windows: .venv\Scripts\python.exe
 ```
 
