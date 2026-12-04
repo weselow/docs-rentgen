@@ -6,8 +6,10 @@ import json
 import os
 import shutil
 import tempfile
+import sqlite3
 import threading
 import time
+import types
 import unittest
 import zipfile
 from pathlib import Path
@@ -15,7 +17,8 @@ from unittest import mock
 
 from docs_rentgen import core
 from docs_rentgen.service import jobs as jobs_module
-from docs_rentgen.service.jobs import Engines, JobRunning, Jobs, QueueFull, Worker, WorkerSettings
+from docs_rentgen.service.jobs import (MESSAGES, Engines, JobRunning, Jobs, QueueFull, Worker,
+                                        WorkerSettings)
 
 
 class FakeOCR:
@@ -65,6 +68,7 @@ class JobsTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.stdout = mock.patch("sys.stdout", new_callable=io.StringIO).start()  # JSON log lines
+        self.stderr = mock.patch("sys.stderr", new_callable=io.StringIO).start()  # WARNING: lines
         self.addCleanup(mock.patch.stopall)
         self.jobs = Jobs(self.tmp / "data", result_hours=24, max_queue=5)
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -155,7 +159,8 @@ class JobsTests(unittest.TestCase):
         self.assertTrue(worker.step())
         failed = self.jobs.get(bad)
         self.assertEqual((failed["state"], failed["error"]), ("failed", "parse_failed"))
-        self.assertIn("MinerU exited with code 1", failed["message"])
+        self.assertEqual(failed["message"], MESSAGES["parse_failed"])  # not the exception's text
+        self.assertNotIn("boom", json.dumps(failed))
         self.assertIn("run_s", failed["steps"])              # durations are kept on failure too
         self.assertIn("wait_s", failed["steps"])
         self.assertFalse(self.job_dir(bad).exists())         # inputs and tails are gone
@@ -170,6 +175,65 @@ class JobsTests(unittest.TestCase):
         self.assertEqual((failed["state"], failed["error"]), ("failed", "parse_failed"))
         self.assertIn("mineru_s", failed["steps"])
         self.assertFalse(self.job_dir(job_id).exists())
+
+    def test_failed_parse_and_first_file_keep_step_times(self):
+        parse_failed = self.submit("а.doc")
+        self.worker(parse=FakeMinerU(fail=RuntimeError("MinerU exited with code 1"))).step()
+        self.assertIn("mineru_s", self.jobs.get(parse_failed)["steps"])   # MinerU failed itself
+        convert_failed = self.submit("б.doc")
+        with mock.patch.object(jobs_module.core, "convert", side_effect=ValueError("x")):
+            self.worker().step()
+        steps = self.jobs.get(convert_failed)["steps"]
+        self.assertTrue({"mineru_s", "blocks_s", "run_s"} <= set(steps), steps)  # first build failed
+
+    def test_message_has_no_exception_text_and_stderr_gets_the_type(self):
+        job_id = self.submit()
+        self.worker(parse=FakeMinerU(fail=ValueError("Пункт 1: текст документа"))).step()
+        failed = self.jobs.get(job_id)
+        self.assertEqual(failed["message"], MESSAGES["parse_failed"])
+        self.assertNotIn("текст документа", json.dumps(failed, ensure_ascii=False))
+        self.assertIn("WARNING:", self.stderr.getvalue())
+        self.assertIn("ValueError", self.stderr.getvalue())
+        self.assertNotIn("текст документа", self.stderr.getvalue())  # only RuntimeError text goes there
+
+    def flaky_update(self, state, times=1):
+        """Jobs._update fails like a full disk the first times it writes the state 'state'."""
+        real, left = self.jobs._update, [times]
+
+        def update(job_id, cols, where, *args):
+            if cols.get("state") == state and left[0] > 0:
+                left[0] -= 1
+                raise sqlite3.OperationalError("database or disk is full")
+            return real(job_id, cols, where, *args)
+
+        self.jobs._update = update
+
+    def test_failed_final_write_is_repeated_not_left_running(self):
+        for state, fail in (("done", None), ("failed", RuntimeError("MinerU exited with code 1"))):
+            with self.subTest(state=state):
+                job_id = self.submit()
+                worker = self.worker(parse=FakeMinerU(fail=fail))
+                self.flaky_update(state, times=2)
+                self.assertTrue(worker.step())               # the job ran, its last write failed
+                self.assertEqual(self.jobs.get(job_id)["state"], "running")
+                with self.assertRaises(JobRunning):
+                    self.jobs.delete(job_id)
+                self.assertFalse(worker.step())              # repeated: refused again, no new job
+                self.assertEqual(self.jobs.get(job_id)["state"], "running")
+                self.assertFalse(worker.step())              # repeated: written; queue is empty
+                self.assertEqual(self.jobs.get(job_id)["state"], state)
+                self.assertEqual(self.jobs.delete(job_id), "deleted")
+                self.assertIn("settle_failed", [e["event"] for e in self.logs()])
+
+    def test_new_job_waits_until_the_last_one_is_settled(self):
+        first, second = self.submit("а.doc"), self.submit("б.doc")
+        worker = self.worker()
+        self.flaky_update("done")
+        self.assertTrue(worker.step())                       # the first job ran, its write failed
+        self.assertEqual(self.jobs.get(first)["state"], "running")
+        self.assertTrue(worker.step())                       # retried and written, then the next
+        self.assertEqual(self.jobs.get(first)["state"], "done")
+        self.assertEqual(self.jobs.get(second)["state"], "done")
 
     def test_inputs_removed_right_after_parse(self):
         job_id = self.submit()
@@ -198,7 +262,8 @@ class JobsTests(unittest.TestCase):
             self.worker().step()
         failed = self.jobs.get(job_id)
         self.assertEqual((failed["state"], failed["error"]), ("failed", "result_failed"))
-        self.assertIn("No space left", failed["message"])
+        self.assertEqual(failed["message"], MESSAGES["result_failed"])
+        self.assertNotIn("No space left", json.dumps(failed))
         self.assertFalse(self.job_dir(job_id).exists())       # no result.zip, no result.zip.tmp
         self.assertIsNone(self.jobs.result_path(job_id))
 
@@ -285,10 +350,10 @@ class JobsTests(unittest.TestCase):
 
     def test_no_free_gpu_past_wait_fails(self):
         job_id = self.submit()
-        worker = self.worker(gpu=lambda gpus, min_free_mib: None, gpu_wait=0.05)
+        worker = self.worker(gpu=lambda gpus, min_free_mib: None, gpu_wait=3600)
         self.assertFalse(worker.step())                       # the wait starts at the first check
-        time.sleep(0.1)
-        self.assertTrue(worker.step())
+        self.jobs._update(job_id, {"gpu_since": time.time() - 7200}, "state = 'queued'")
+        self.assertTrue(worker.step())                        # no clock race: the start is moved back
         job = self.jobs.get(job_id)
         self.assertEqual((job["state"], job["error"]), ("failed", "no_free_gpu"))
         self.assertGreaterEqual(job["steps"]["wait_s"], 0)
@@ -317,6 +382,40 @@ class JobsTests(unittest.TestCase):
         job = self.jobs.get(job_id)
         self.assertEqual((job["state"], job["error"]), ("failed", "timeout"))
         self.assertFalse(self.job_dir(job_id).exists())
+        self.assertEqual(job["message"], MESSAGES["timeout"])
+
+    def fake_clock(self):
+        """jobs.time with a monotonic clock the test moves by hand."""
+        clock = [1000.0]
+        fake = types.SimpleNamespace(time=time.time, monotonic=lambda: clock[0])
+        mock.patch.object(jobs_module, "time", fake).start()
+        return clock
+
+    def test_mineru_killed_at_its_limit_is_timeout(self):
+        job_id = self.submit()
+        clock = self.fake_clock()
+
+        def killed(paths, out_dir, tier, gpu, timeout):
+            clock[0] += timeout
+            raise RuntimeError(f"MinerU timed out after {timeout} s")
+
+        self.worker(parse=killed).step()
+        job = self.jobs.get(job_id)
+        self.assertEqual((job["state"], job["error"]), ("failed", "timeout"))
+        self.assertIn("mineru_s", job["steps"])
+
+    def test_disk_full_after_the_deadline_is_not_timeout(self):
+        job_id = self.submit()
+        clock = self.fake_clock()
+
+        def late_and_full(src, dst):
+            clock[0] += 10 ** 6                               # far past RENTGEN_JOB_TIMEOUT
+            raise OSError(28, "No space left on device")
+
+        with mock.patch.object(jobs_module, "write_zip", late_and_full):
+            self.worker().step()
+        job = self.jobs.get(job_id)
+        self.assertEqual((job["state"], job["error"]), ("failed", "result_failed"))
 
     def test_text_ocr_picks_reader(self):
         class VL:

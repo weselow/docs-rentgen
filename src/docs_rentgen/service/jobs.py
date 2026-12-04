@@ -16,6 +16,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import sys
 import threading
 import time
 import zipfile
@@ -31,7 +32,15 @@ STATES = ("queued", "running", "done", "failed", "deleted")
 TIERS = ("basic", "standard", "advanced")
 TEXT_OCR = ("paddle-vl", "rapidocr")
 ATTEMPTS = 2  # a job a restart caught twice is failed, not queued again
-MESSAGE_MAX = 300  # chars of an exception kept as the reason of a failed job
+MESSAGE_MAX = 300  # chars of a GPU-check error text in a log line
+DETAIL_MAX = 1200  # chars of an exception text in a stderr WARNING (room for MinerU's tail)
+MESSAGES = {  # the only text of a failed job's message: one fixed phrase per error code
+    "no_free_gpu": "Свободной видеокарты не нашлось за отведённое время",
+    "parse_failed": "Не удалось разобрать документ",
+    "timeout": "Задание не уложилось в отведённое время",
+    "result_failed": "Не удалось записать результат на диск",
+    "restarted": "Сервис перезапустился во время задания",
+}
 JOB_ID = re.compile(r"[0-9a-f]{32}")  # secrets.token_hex(16)
 SWEEP_AGE = 3600  # s; a folder without a record younger than this may be a submit in progress
 BAD_NAME = re.compile(r"[\\/\x00-\x1f\x7f]")  # path separators and control characters
@@ -129,10 +138,16 @@ def drop(*paths):
             log("drop_failed", path=path.name, error=type(exc).__name__)
 
 
-def reason(exc):
-    """Why a job failed, for the client: the exception's type and its first chars."""
-    text = getattr(exc, "strerror", None) or str(exc)
-    return f"{type(exc).__name__}: {text}"[:MESSAGE_MAX]
+def detail(exc):
+    """What stderr gets about a failed job: the exception type and, for the errors of external
+    commands (RuntimeError) and of the disk (OSError.strerror), a few chars of the text. Never
+    the text of other exceptions: it may quote the document. The client gets MESSAGES only."""
+    cause = exc.__cause__ if isinstance(exc, ResultError) else exc
+    if isinstance(cause, OSError):
+        text = cause.strerror or ""
+    else:
+        text = str(cause) if isinstance(cause, RuntimeError) else ""
+    return f"{type(cause).__name__}: {text}"[:DETAIL_MAX] if text else type(cause).__name__
 
 
 def place(src, dst):
@@ -179,9 +194,8 @@ def recovery(job, folder, hours):
     if inputs and job["attempts"] < ATTEMPTS:
         return ({"state": "queued", "owner": None, "started": None, "gpu_since": None},
                 ("work", "out", "result.zip.tmp"))
-    why = ("Сервис перезапускался во время задания дважды" if inputs else
-           "Сервис перезапустился после разбора, исходных файлов уже нет")
-    return {"state": "failed", "error": "restarted", "message": why, **ends(hours)}, None
+    return {"state": "failed", "error": "restarted", "message": MESSAGES["restarted"],
+            **ends(hours)}, None
 
 
 class Jobs:
@@ -416,6 +430,7 @@ class Worker:
         self.settings = settings or WorkerSettings()
         self._stop = threading.Event()
         self._thread = None
+        self._unsettled = None  # the last write of a job the database refused: (write, event, fields)
 
     def start(self):
         """Recover what a restart left running, then work in a daemon thread."""
@@ -449,6 +464,12 @@ class Worker:
     def step(self):
         """One look at the queue. True when a job ended (done or failed); False when there was
         nothing to run or the oldest job waits for a free GPU."""
+        if self._unsettled:
+            write, event, fields = self._unsettled
+            self._unsettled = None
+            self._settle(write, event, **fields)
+            if self._unsettled:
+                return False  # the database still refuses: no new job before this one is settled
         job = self.jobs.next_queued()
         since = job and self.jobs.gpu_wait(job["id"])
         if not since:
@@ -459,8 +480,7 @@ class Worker:
             return False
         steps = {"wait_s": round(waited)}
         if gpu is None:
-            message = f"Свободной видеокарты не было дольше {self.settings.gpu_wait:g} с"
-            if self.jobs.fail(job["id"], "no_free_gpu", message, steps):
+            if self.jobs.fail(job["id"], "no_free_gpu", MESSAGES["no_free_gpu"], steps):
                 log("job_failed", job=job["id"], client=job["client"], state="failed",
                     error="no_free_gpu", duration_ms=round(waited * 1000))
             return True
@@ -481,37 +501,55 @@ class Worker:
     def _run(self, job, gpu, steps):
         start = time.monotonic()
         deadline = start + self.settings.job_timeout
-        files = job["files"]
+        files, who = job["files"], {"job": job["id"], "client": job["client"]}
         try:
             self._convert(job, gpu, deadline, files, steps)
             if not self.jobs.save(job["id"], files, steps):
                 raise RuntimeError("the job was recovered by another process")
             self._result(job["id"])
-        except Exception as exc:  # any failure of one job: failed with its reason, queue goes on
+        except Exception as exc:  # any failure of one job: failed with its code, queue goes on
             steps["run_s"] = round(time.monotonic() - start)
-            code, message = self._failure(exc, deadline)
-            ended = self.jobs.fail(job["id"], code, message, steps, files)
-            log("job_failed" if ended else "job_lost", job=job["id"], client=job["client"],
-                state="failed", error=code, exception=type(exc).__name__,
-                duration_ms=round((time.monotonic() - start) * 1000))
+            code = self._failure(exc)
+            print(f"WARNING: job {job['id']} failed ({code}): {detail(exc)}", file=sys.stderr,
+                  flush=True)
+            self._settle(lambda: self.jobs.fail(job["id"], code, MESSAGES[code], steps, files),
+                         "job_failed", state="failed", error=code, exception=type(exc).__name__,
+                         duration_ms=round((time.monotonic() - start) * 1000), **who)
             return
         steps["run_s"] = round(time.monotonic() - start)
-        ended = self.jobs.finish(job["id"], files, steps)
-        log("job_done" if ended else "job_lost", job=job["id"], client=job["client"],
-            state="done", pages=sum(f.get("pages") or 0 for f in files),
-            duration_ms=round((time.monotonic() - start) * 1000))
+        self._settle(lambda: self.jobs.finish(job["id"], files, steps), "job_done", state="done",
+                     pages=sum(f.get("pages") or 0 for f in files),
+                     duration_ms=round((time.monotonic() - start) * 1000), **who)
+
+    def _settle(self, write, event, **fields):
+        """The last write of a job (done or failed). When the database refuses it (disk full),
+        the worker keeps it and repeats it at its next step: a job never stays running."""
+        try:
+            ended = write()
+        except Exception as exc:
+            log("settle_failed", job=fields["job"], error=type(exc).__name__)
+            self._unsettled = (write, event, fields)
+            return
+        log(event if ended else "job_lost", **fields)
 
     def _convert(self, job, gpu, deadline, files, steps):
         """core.rentgen on the job's files; the inputs go right after, whatever happened."""
         folder = self.jobs.dir(job["id"])
-        out = folder / "out"
+        out, parsed = folder / "out", []
 
         def parse(paths):
             began = time.monotonic()
-            zips = self.engines.parse(paths, folder / "work", job["tier"], gpu,
-                                      max(1, round(deadline - began)))
-            steps["mineru_s"] = round(time.monotonic() - began)
-            return zips
+            timeout = max(1, round(deadline - began))
+            try:
+                zips = self.engines.parse(paths, folder / "work", job["tier"], gpu, timeout)
+                parsed.append(time.monotonic())
+                return zips
+            except RuntimeError as exc:
+                if time.monotonic() - began >= timeout:  # MinerU was killed at its time limit
+                    raise JobTimeout() from exc
+                raise
+            finally:
+                steps["mineru_s"] = round(time.monotonic() - began)
 
         read = self.engines.vl.read if job["text_ocr"] == "paddle-vl" and self.engines.vl else None
         pairs = [(folder / "in" / f["path"], f["name"]) for f in files]
@@ -525,6 +563,8 @@ class Worker:
                 if time.monotonic() > deadline:
                     raise JobTimeout()
         finally:
+            if parsed and "blocks_s" not in steps:  # the first file failed: time since the parse
+                steps["blocks_s"] = round(time.monotonic() - parsed[0])
             self.jobs.drop_inputs(job["id"])
 
     def _result(self, job_id):
@@ -532,13 +572,11 @@ class Worker:
         try:
             write_zip(folder / "out", folder / "result.zip")
         except OSError as exc:
-            raise ResultError(reason(exc)) from exc
+            raise ResultError("result zip not written") from exc
 
-    def _failure(self, exc, deadline):
-        """The error code and the reason for the client: the exception's first chars. Engine
-        messages name files f0.pdf and carry no document text; logs get only the type."""
-        if isinstance(exc, JobTimeout) or time.monotonic() > deadline:
-            return "timeout", f"Задание не уложилось в {self.settings.job_timeout:g} с"
-        if isinstance(exc, ResultError):
-            return "result_failed", f"Не удалось записать результат: {exc}"
-        return "parse_failed", f"Разбор не удался: {reason(exc)}"
+    @staticmethod
+    def _failure(exc):
+        """The error code by what raised: the deadline only counts when it raised the error."""
+        if isinstance(exc, JobTimeout):
+            return "timeout"
+        return "result_failed" if isinstance(exc, ResultError) else "parse_failed"
