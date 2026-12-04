@@ -13,6 +13,7 @@ import shutil
 import socket
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -26,6 +27,8 @@ if HAVE_SERVICE:  # an ImportError here is a failure, not a skip
 
     from docs_rentgen.service import api, mcp
     from docs_rentgen.service.jobs import Jobs
+
+    REAL_CONNECTION = mcp.make_connection  # the tests below put a fake in its place
 
 KEYS = {"proj": "key-proj-0123456789", "agent": "key-agent-9876543210"}
 ACCEPT = "application/json, text/event-stream"
@@ -85,7 +88,7 @@ class FakeWeb:
             raise OSError("no such host")
         return self.dns[host]
 
-    def make_connection(self, scheme, host, ip, port, timeout):
+    def make_connection(self, scheme, host, ip, port, deadline):
         web = self
         web.connections.append((scheme, host, ip, port))
 
@@ -103,6 +106,47 @@ class FakeWeb:
                 pass
 
         return Conn()
+
+
+class SlowServer:
+    """A local HTTP server that answers one piece at a time: the headers or the body, by drops."""
+
+    def __init__(self, mode):
+        self.stop = threading.Event()
+        stop = self.stop
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                try:
+                    if mode == "headers":
+                        self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+                        for _ in range(90):  # under the 100 headers the client takes
+                            if stop.wait(0.2):
+                                return
+                            self.wfile.write(b"X-Slow: 1\r\n")
+                    else:
+                        self.send_response(200)
+                        self.send_header("Content-Length", "5000")
+                        self.end_headers()
+                        for _ in range(5000):
+                            if stop.wait(0.2):
+                                return
+                            self.wfile.write(b"x")
+                except OSError:
+                    pass  # the client went away: that is the point
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_port
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.stop.set()
+        self.httpd.shutdown()
+        self.httpd.server_close()
 
 
 @unittest.skipUnless(HAVE_SERVICE, "group service is not installed")
@@ -382,12 +426,12 @@ class McpTests(unittest.TestCase):
     def test_a_redirect_to_another_public_host_is_checked_and_dialled_by_address(self):
         self.web.dns["cdn.example"] = ["8.8.8.8"]
         self.web.pages[("files.example", "/a.pdf")] = FakeResponse(
-            302, {"Location": "http://cdn.example:8080/x/b.pdf"})
+            302, {"Location": "http://cdn.example:80/x/b.pdf"})
         self.serve("cdn.example", "/x/b.pdf", PDF)
         job = self.ok("submit_document", url="https://files.example/a.pdf")
         self.assertEqual(self.jobs.get(job["id"])["files"][0]["name"], "b.pdf")
         self.assertEqual(self.web.connections, [("https", "files.example", PUBLIC, 443),
-                                                ("http", "cdn.example", "8.8.8.8", 8080)])
+                                                ("http", "cdn.example", "8.8.8.8", 80)])
 
     def test_a_link_that_answers_with_an_error_is_refused(self):
         self.web.pages[("files.example", "/a.pdf")] = FakeResponse(404)
@@ -426,6 +470,151 @@ class McpTests(unittest.TestCase):
             self.assertIn("врем", self.refused("submit_document", url="https://files.example/a.pdf"))
         self.web.pages[("files.example", "/b.pdf")] = socket.timeout("timed out")
         self.assertIn("врем", self.refused("submit_document", url="https://files.example/b.pdf"))
+
+    def slow_link(self, mode):
+        """The answer of a real local server that drips: how long the call takes, what it says."""
+        server = SlowServer(mode)
+        self.addCleanup(server.close)
+        self.web.dns["slow.example"] = ["127.0.0.1"]
+        for name, value in (("make_connection", REAL_CONNECTION), ("is_public", lambda ip: True),
+                            ("ALLOWED_PORTS", (server.port,)), ("FETCH_TIMEOUT", 1)):
+            mock.patch.object(mcp, name, value).start()
+        began = time.monotonic()
+        message = self.refused("submit_document", url=f"http://slow.example:{server.port}/a.pdf")
+        self.assertLess(time.monotonic() - began, 2.5, message)  # the limit of 1 s, and a margin
+        self.assertIn("врем", message)
+        self.assertEqual(self.jobs.list(), [])
+
+    def test_headers_dripping_slowly_are_cut_by_the_time_limit(self):
+        self.slow_link("headers")
+
+    def test_a_body_dripping_slowly_is_cut_by_the_time_limit(self):
+        self.slow_link("body")
+
+    def test_a_name_lookup_that_hangs_is_cut_by_the_time_limit(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def hang(host, port):
+            release.wait(10)
+            return [PUBLIC]
+
+        mock.patch.object(mcp, "resolve", hang).start()
+        mock.patch.object(mcp, "FETCH_TIMEOUT", 1).start()
+        began = time.monotonic()
+        self.assertIn("врем", self.refused("submit_document", url="https://files.example/a.pdf"))
+        self.assertLess(time.monotonic() - began, 2.5)
+        self.assertEqual(self.web.connections, [])
+
+    def test_only_ports_80_and_443_are_allowed_in_a_link_and_in_a_redirect(self):
+        with mock.patch.object(mcp, "resolve", side_effect=AssertionError("resolved")):  # refused first
+            for url in ("http://files.example:8080/a.pdf", "https://files.example:11434/a.pdf",
+                        "http://files.example:22/a.pdf", "http://files.example:0/a.pdf",
+                        "http://93.184.216.34:6379/a.pdf"):
+                with self.subTest(url=url):
+                    self.assertIn("порт", self.refused("submit_document", url=url))
+        self.web.pages[("files.example", "/a.pdf")] = FakeResponse(302, {"Location": "http://files.example:8080/b.pdf"})
+        self.assertIn("порт", self.refused("submit_document", url="https://files.example/a.pdf"))
+        self.assertEqual(self.web.connections, [("https", "files.example", PUBLIC, 443)])  # the redirect was not followed
+        self.serve("files.example", "/c.pdf", PDF)
+        self.ok("submit_document", url="http://files.example:80/c.pdf")
+        self.ok("submit_document", url="https://files.example:443/c.pdf")
+        self.assertEqual(self.web.connections[1:], [("http", "files.example", PUBLIC, 80),
+                                                     ("https", "files.example", PUBLIC, 443)])
+
+    def test_a_full_queue_is_known_before_a_link_is_downloaded(self):
+        self.settings.max_queue = self.jobs.max_queue = 1
+        self.submit_file()
+        self.serve("files.example", "/a.pdf", PDF)
+        self.assertIn("очеред", self.refused("submit_document", url="https://files.example/a.pdf").lower())
+        self.assertEqual(self.web.connections, [])      # as the API: nothing is fetched for a full queue
+
+    def test_the_description_of_submit_names_the_real_tool_and_the_configured_limit(self):
+        tools = {t["name"]: t for t in self.rpc("tools/list").json()["result"]["tools"]}
+        text = tools["submit_document"]["description"]
+        self.assertIn("read_review", text)
+        self.assertNotIn("и review", text)
+        self.assertIn(f"{MAX_MB:g} МБ", text)           # from the settings, not a number written in
+        self.assertNotIn("20 МБ", text)
+
+    def root_logger_as(self, level, handlers):
+        root = logging.getLogger()
+        before = root.level, root.handlers[:]
+        self.addCleanup(lambda: (root.handlers.__setitem__(slice(None), before[1]), root.setLevel(before[0])))
+        root.handlers[:] = handlers
+        root.setLevel(level)
+        logging.disable(logging.NOTSET)  # setUp turned INFO off for the test client
+        return root
+
+    def read_a_missing_file_and_look_at_stderr(self, stderr):
+        job_id = self.submit_file()
+        self.make_done(job_id, {"скан.pdf": (document_md(2), review_md([1]))})
+        self.assertIn("нет файла", self.refused("read_document", id=job_id, file="секрет-имя.pdf"))
+        self.assertNotIn("секрет-имя", stderr.getvalue() + self.stdout.getvalue())
+
+    def test_building_the_app_does_not_turn_the_root_logger_to_info(self):
+        root = self.root_logger_as(logging.WARNING, [])   # the SDK sets logging up when nobody has
+        stderr = mock.patch("sys.stderr", new_callable=io.StringIO).start()
+        api.make_app(mcp.routes(self.settings, self.jobs))
+        self.assertEqual(root.level, logging.WARNING)
+        self.assertFalse(root.isEnabledFor(logging.INFO))
+        self.read_a_missing_file_and_look_at_stderr(stderr)
+
+    def test_names_of_files_stay_off_stderr_when_the_process_logs_at_info(self):
+        stderr = mock.patch("sys.stderr", new_callable=io.StringIO).start()
+        root = self.root_logger_as(logging.INFO, [logging.StreamHandler(stderr)])  # as another part of the process
+        api.make_app(mcp.routes(self.settings, self.jobs))
+        self.assertEqual(root.level, logging.INFO)          # not touched
+        self.read_a_missing_file_and_look_at_stderr(stderr)
+
+    # --- reading: the size of an answer ----------------------------------------------------
+
+    def done_with(self, document, review=None):
+        job_id = self.submit_file()
+        self.make_done(job_id, {"скан.pdf": (document, review or review_md([1]))})
+        return job_id
+
+    def test_a_long_answer_gives_fewer_pages_and_says_where_to_go_on(self):
+        text = "# скан.pdf\n\n" + "".join(f"<!-- стр. {n} -->\n" + "я" * 30000 + "\n\n" for n in range(1, 9))
+        job_id = self.done_with(text)
+        first = self.ok("read_document", id=job_id)
+        self.assertEqual((first["from_page"], first["to_page"], first["next_page"]), (1, 3, 4))
+        self.assertLessEqual(len(first["text"]), mcp.ANSWER_MAX)
+        self.assertIn("from_page=4", first["note"])
+        second = self.ok("read_document", id=job_id, from_page=4)
+        self.assertEqual((second["to_page"], second["next_page"]), (6, 7))
+        last = self.ok("read_document", id=job_id, from_page=7)
+        self.assertEqual((last["to_page"], last["next_page"]), (8, None))
+        self.assertNotIn("note", last)                      # nothing was cut: nothing to say
+
+    def test_one_page_longer_than_the_limit_is_cut_and_the_answer_says_so(self):
+        text = "# скан.pdf\n\n<!-- стр. 1 -->\n" + "я" * 150000 + "\n\n<!-- стр. 2 -->\nконец\n"
+        job_id = self.done_with(text)
+        first = self.ok("read_document", id=job_id)
+        self.assertEqual((first["to_page"], first["next_page"]), (1, 2))
+        self.assertLessEqual(len(first["text"]), mcp.ANSWER_MAX)
+        self.assertIn("начальная часть", first["note"])
+        self.assertIn("/result", first["note"])             # where the whole of it is
+        self.assertIn("конец", self.ok("read_document", id=job_id, from_page=2)["text"])
+
+    def test_a_text_without_page_marks_is_not_cut_silently(self):
+        job_id = self.done_with("# скан.pdf\n\n" + "я" * 150000)
+        cut = self.ok("read_document", id=job_id)
+        self.assertLessEqual(len(cut["text"]), mcp.ANSWER_MAX)
+        self.assertIn("/result", cut["note"])
+        self.assertIsNone(cut["next_page"])
+        short = self.ok("read_document", id=self.done_with("# скан.pdf\n\nкороткий текст"))
+        self.assertIn("короткий текст", short["text"])
+        self.assertNotIn("note", short)
+
+    def test_a_long_review_gives_fewer_pages_and_says_where_to_go_on(self):
+        job_id = self.done_with(document_md(5), review_md([1] * 1000 + [2] * 1000 + [3] * 5))
+        first = self.ok("read_review", id=job_id)
+        self.assertEqual((first["to_page"], first["next_page"], first["doubts"]), (1, 2, 1000))
+        self.assertLessEqual(len(first["text"]), mcp.ANSWER_MAX)
+        self.assertIn("from_page=2", first["note"])
+        rest = self.ok("read_review", id=job_id, from_page=2)
+        self.assertEqual((rest["doubts"], rest["next_page"]), (1005, None))
 
     def test_a_file_in_the_request_over_the_limit_is_refused_before_it_is_decoded(self):
         with mock.patch.object(mcp.base64, "b64decode", side_effect=AssertionError("decoded")):
@@ -467,7 +656,7 @@ class AddressRuleTests(unittest.TestCase):
     def test_not_public_addresses(self):
         for ip in ("127.0.0.1", "10.0.0.1", "172.16.5.5", "192.168.0.1", "169.254.1.1", "0.0.0.0",
                    "100.64.0.1", "224.0.0.1", "240.0.0.1", "255.255.255.255", "192.0.0.1", "198.18.0.1",
-                   "::", "::1", "fe80::1", "fe80::1%eth0", "fc00::1", "fd12::1", "ff02::1",
+                   "::", "::1", "fe80::1", "fec0::1", "feff::1", "fe80::1%eth0", "fc00::1", "fd12::1", "ff02::1",
                    "::ffff:127.0.0.1", "::ffff:10.0.0.1", "64:ff9b::7f00:1", "64:ff9b::a00:1",
                    "2002:7f00:1::", "2002:a00:1::", "2001::1", "not an address", ""):
             self.assertFalse(mcp.is_public(ip), ip)
@@ -493,7 +682,9 @@ class PinnedConnectionTests(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        conn = mcp.make_connection("http", "name.invalid", "127.0.0.1", server.server_port, 5)
+        deadline = mcp.Deadline(5)
+        self.addCleanup(deadline.done)
+        conn = mcp.make_connection("http", "name.invalid", "127.0.0.1", server.server_port, deadline)
         conn.request("GET", "/", headers={})
         response = conn.getresponse()
         self.assertEqual((response.status, response.read()), (200, b"ok"))

@@ -21,6 +21,7 @@ import logging
 import re
 import socket
 import ssl
+import threading
 import time
 import zipfile
 from dataclasses import dataclass
@@ -47,7 +48,8 @@ CHUNK = 64 * 1024  # bytes asked from the network at a time
 PAGES_MAX = 10  # pages one read_document / read_review call gives
 BODY_SLACK = 16 * 1024  # bytes of JSON-RPC envelope, file name and link on top of a base64 file
 MEMBER_MAX = 64 * MB  # a document.md or review.md bigger than this is not read
-HEAD_MAX = 20000  # chars of a document.md without page marks
+ANSWER_MAX = 100_000  # chars one read_document / read_review answer may carry
+ALLOWED_PORTS = (80, 443)  # a link may name no other port: the server's own services sit on the others
 REDIRECTS = (301, 302, 303, 307, 308)
 FETCH_HEADERS = {"User-Agent": "docs-rentgen", "Accept": "*/*", "Accept-Encoding": "identity",
                  "Connection": "close"}  # nothing of ours goes out: no key, no cookies
@@ -85,7 +87,54 @@ def is_public(text):
     inner = embedded_v4(ip) if ip.version == 6 else None
     if inner is not None:
         return is_public(str(inner))
-    return ip.is_global and not ip.is_multicast and not ip.is_reserved
+    site_local = ip.version == 6 and ip.is_site_local  # fec0::/10: deprecated, still not public
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved and not site_local
+
+
+TIMED_OUT = "Ссылка не загрузилась за отведённое время"
+
+
+class Deadline:
+    """One limit for a whole download: the name lookup, the connections, the headers, the body and
+    every redirect. At the limit a watchdog shuts the sockets down from its own thread, so a read
+    that is blocked in the middle of a slow answer ends at once (a timeout of the socket alone
+    would count every read anew)."""
+
+    def __init__(self, seconds):
+        self.at = time.monotonic() + seconds
+        self.expired = False
+        self.socks = []
+        self.lock = threading.Lock()
+        self.timer = threading.Timer(max(seconds, 0), self.expire)
+        self.timer.daemon = True
+        self.timer.start()
+
+    def left(self):
+        return self.at - time.monotonic()
+
+    def watch(self, sock):
+        with self.lock:
+            if not self.expired:
+                self.socks.append(sock)
+                return
+        self.shut(sock)
+
+    def expire(self):
+        with self.lock:
+            self.expired = True
+            socks, self.socks = self.socks, []
+        for sock in socks:
+            self.shut(sock)
+
+    @staticmethod
+    def shut(sock):
+        try:
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)  # the base method: also for a TLS socket
+        except OSError:
+            pass  # already closed
+
+    def done(self):
+        self.timer.cancel()
 
 
 def resolve(host, port):
@@ -94,36 +143,58 @@ def resolve(host, port):
     return list(dict.fromkeys(info[4][0] for info in infos))
 
 
+def resolve_in_time(host, port, deadline):
+    """resolve under the deadline: a name server that does not answer cannot hold the call."""
+    box = []
+
+    def work():
+        try:
+            box.append(resolve(host, port))
+        except Exception as exc:  # the answer to the agent is the same for every failure
+            box.append(exc)
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(max(deadline.left(), 0))
+    if not box:
+        raise FetchError(TIMED_OUT)
+    if isinstance(box[0], Exception):
+        raise FetchError("Имя сервера в ссылке не нашлось")
+    return box[0]
+
+
 class PinnedHTTP(http.client.HTTPConnection):
     """Connects to ip, whatever the name says; the name only goes into the Host header."""
 
-    def __init__(self, host, port, ip, timeout):
-        super().__init__(host, port, timeout=timeout)
-        self.ip = ip
+    def __init__(self, host, port, ip, deadline):
+        super().__init__(host, port, timeout=max(deadline.left(), 0.1))
+        self.ip, self.deadline = ip, deadline
 
     def connect(self):
-        self.sock = socket.create_connection((self.ip, self.port), self.timeout)
+        self.sock = socket.create_connection((self.ip, self.port), max(self.deadline.left(), 0.1))
+        self.deadline.watch(self.sock)
 
 
 class PinnedHTTPS(http.client.HTTPSConnection):
     """The same over TLS: the certificate is checked against the name, not the address."""
 
-    def __init__(self, host, port, ip, timeout):
-        super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
-        self.ip = ip
+    def __init__(self, host, port, ip, deadline):
+        super().__init__(host, port, timeout=max(deadline.left(), 0.1), context=ssl.create_default_context())
+        self.ip, self.deadline = ip, deadline
 
     def connect(self):
-        sock = socket.create_connection((self.ip, self.port), self.timeout)
-        try:
+        sock = socket.create_connection((self.ip, self.port), max(self.deadline.left(), 0.1))
+        try:  # the handshake is cut by the timeout of the socket: one call, one limit
             self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
         except BaseException:
             sock.close()
             raise
+        self.deadline.watch(self.sock)
 
 
-def make_connection(scheme, host, ip, port, timeout):
+def make_connection(scheme, host, ip, port, deadline):
     """A connection to the checked address ip (tests replace it)."""
-    return (PinnedHTTPS if scheme == "https" else PinnedHTTP)(host, port, ip, timeout)
+    return (PinnedHTTPS if scheme == "https" else PinnedHTTP)(host, port, ip, deadline)
 
 
 @dataclass
@@ -136,9 +207,9 @@ class Target:
 
 
 def check_url(url, deadline):
-    """The parts of a link whose scheme is http(s) and whose every address is public."""
-    if time.monotonic() >= deadline:
-        raise FetchError("Ссылка не загрузилась за отведённое время")
+    """The parts of a link whose scheme is http(s), port 80 or 443, and whose every address is public."""
+    if deadline.left() <= 0:
+        raise FetchError(TIMED_OUT)
     try:
         parts = urlsplit(url.strip())
         port = parts.port
@@ -148,11 +219,11 @@ def check_url(url, deadline):
         raise FetchError("Ссылка должна начинаться с http:// или https:// и называть сервер")
     if parts.username is not None or parts.password is not None:
         raise FetchError("В ссылке не должно быть имени и пароля")
-    port = port or (443 if parts.scheme == "https" else 80)
-    try:
-        ips = resolve(parts.hostname, port)
-    except (OSError, UnicodeError):
-        raise FetchError("Имя сервера в ссылке не нашлось") from None
+    if port is None:
+        port = 443 if parts.scheme == "https" else 80
+    if port not in ALLOWED_PORTS:
+        raise FetchError("В ссылке можно указать только порт " + " или ".join(map(str, ALLOWED_PORTS)))
+    ips = resolve_in_time(parts.hostname, port, deadline)
     if not ips or not all(is_public(ip) for ip in ips):
         raise FetchError("Ссылка ведёт во внутреннюю сеть или на служебный адрес: сервер ходит "
                          "только по публичным адресам")
@@ -161,42 +232,40 @@ def check_url(url, deadline):
 
 
 def request_any(target, deadline):
-    """(connection, response) from the first checked address that answers; a timeout ends it."""
-    last = None
+    """(connection, response) from the first checked address that answers."""
     for ip in target.ips:
-        timeout = max(deadline - time.monotonic(), 0.1)
-        conn = make_connection(target.scheme, target.host, ip, target.port, timeout)
+        conn = make_connection(target.scheme, target.host, ip, target.port, deadline)
         try:
             conn.request("GET", target.path, headers=FETCH_HEADERS)
             return conn, conn.getresponse()
-        except TimeoutError:
-            conn.close()
-            raise
         except (OSError, http.client.HTTPException) as exc:
             conn.close()
-            last = exc
-    raise last or OSError("no address")
+            if deadline.expired or isinstance(exc, TimeoutError):
+                raise
+    raise FetchError("Сервер по ссылке не отвечает")
 
 
-def read_limited(conn, response, limit, deadline):
+def read_limited(response, limit, deadline):
     """The body, at most limit bytes: the announced size and then every piece are checked."""
     too_big = FetchError(f"Файл по ссылке больше {limit / MB:g} МБ: отправьте его через POST /jobs")
     announced = response.getheader("Content-Length") or ""
     if announced.isdigit() and int(announced) > limit:
         raise too_big
     data = bytearray()
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise FetchError("Ссылка не загрузилась за отведённое время")
-        if getattr(conn, "sock", None) is not None:
-            conn.sock.settimeout(remaining)  # a slow drip does not stretch the limit
+    while deadline.left() > 0:
         chunk = response.read(min(CHUNK, limit + 1 - len(data)))
         if not chunk:
-            return bytes(data)
+            break
         data += chunk
         if len(data) > limit:
             raise too_big
+    else:
+        raise FetchError(TIMED_OUT)
+    if deadline.expired:  # the watchdog shut the socket: the end of the body is not the end
+        raise FetchError(TIMED_OUT)
+    if announced.isdigit() and len(data) != int(announced):
+        raise FetchError("Загрузка по ссылке оборвалась")
+    return bytes(data)
 
 
 @dataclass
@@ -206,17 +275,11 @@ class Fetched:
     disposition: str | None
 
 
-def fetch(url, limit):
-    """Take the file behind a link: public addresses only, redirects checked, size and time cut."""
-    deadline = time.monotonic() + FETCH_TIMEOUT
+def follow(url, limit, deadline):
+    """The redirects, one checked hop at a time, up to the body."""
     for _ in range(MAX_REDIRECTS + 1):
         target = check_url(url, deadline)
-        try:
-            conn, response = request_any(target, deadline)
-        except TimeoutError:
-            raise FetchError("Сервер по ссылке не ответил за отведённое время") from None
-        except (OSError, http.client.HTTPException):
-            raise FetchError("Сервер по ссылке не отвечает") from None
+        conn, response = request_any(target, deadline)
         try:
             if response.status in REDIRECTS:
                 where = response.getheader("Location")
@@ -226,15 +289,24 @@ def fetch(url, limit):
                 continue
             if response.status != 200:
                 raise FetchError(f"Сервер по ссылке ответил кодом {response.status}")
-            return Fetched(read_limited(conn, response, limit, deadline), url,
+            return Fetched(read_limited(response, limit, deadline), url,
                            response.getheader("Content-Disposition"))
-        except TimeoutError:
-            raise FetchError("Ссылка не загрузилась за отведённое время") from None
-        except (OSError, http.client.HTTPException):
-            raise FetchError("Загрузка по ссылке оборвалась") from None
         finally:
+            response.close()
             conn.close()
     raise FetchError(f"Больше {MAX_REDIRECTS} перенаправлений подряд")
+
+
+def fetch(url, limit):
+    """Take the file behind a link: public addresses only, redirects checked, size and time cut."""
+    deadline = Deadline(FETCH_TIMEOUT)
+    try:
+        return follow(url, limit, deadline)
+    except (OSError, http.client.HTTPException) as exc:
+        timed_out = deadline.expired or isinstance(exc, TimeoutError)
+        raise FetchError(TIMED_OUT if timed_out else "Загрузка по ссылке оборвалась") from None
+    finally:
+        deadline.done()
 
 
 def last_piece(name):
@@ -289,31 +361,67 @@ def window(from_page, to_page):
     return from_page, to_page
 
 
+def take_pieces(pieces, budget):
+    """(text, count, cut): the longest start of pieces [(page, text)] that fits the budget. When
+    the first piece alone does not fit, its start is given instead and cut is True."""
+    used, taken = 0, []
+    for _, piece in pieces:
+        if used + len(piece) > budget:
+            if not taken:
+                return piece[:budget], 1, True
+            break
+        taken.append(piece)
+        used += len(piece)
+    return "".join(taken), len(taken), False
+
+
+def answer(lead, pieces, from_page, to_page, last):
+    """One window of a file: the lead (the head of the file) and the pieces [(page, text)] of the
+    pages from_page..to_page, at most ANSWER_MAX chars. Short of room it gives fewer pages and says
+    where to go on (next_page, note); a page too long by itself is cut and the note says so.
+    last is the last page the file has."""
+    body, count, cut = take_pieces(pieces, max(ANSWER_MAX - len(lead), ANSWER_MAX // 2))
+    reply = {"from_page": from_page, "to_page": to_page, "text": lead + body}
+    if cut or count < len(pieces):
+        reply["to_page"] = pieces[count - 1][0]
+    reply["next_page"] = (pieces[count][0] if count < len(pieces) and not cut
+                          else reply["to_page"] + 1 if reply["to_page"] < last else None)
+    if cut:
+        reply["note"] = (f"Страница {reply['to_page']} длиннее {ANSWER_MAX} знаков, дана её начальная часть. "
+                         "Целиком — в zip через GET /jobs/{id}/result.")
+    elif count < len(pieces):
+        reply["note"] = (f"Ответ не больше {ANSWER_MAX} знаков: отданы страницы {from_page}–{reply['to_page']}, "
+                         f"продолжайте с from_page={reply['next_page']}.")
+    return reply
+
+
 def document_window(text, from_page, to_page):
     head, pages = split_pages(text)
-    if not pages:  # no marks: the whole text is one page, cut short
-        pages = {1: head[:HEAD_MAX]}
-        head = ""
+    if not pages:  # no marks: the whole text is one page; a long one is cut, and the answer says so
+        pages, head = {1: head}, ""
     total = max(pages)
     if from_page > total:
         raise ToolError(f"В файле всего {total} стр., страницы {from_page} нет")
     to_page = min(to_page, total)
-    body = "".join(pages[n] for n in sorted(pages) if from_page <= n <= to_page)
-    return {"from_page": from_page, "to_page": to_page, "total_pages": total,
-            "text": (head if from_page <= min(pages) else "") + body}
+    pieces = [(n, pages[n]) for n in sorted(pages) if from_page <= n <= to_page]
+    reply = answer(head if from_page <= min(pages) else "", pieces, from_page, to_page, total)
+    return {**reply, "total_pages": total}
 
 
 def review_window(text, from_page, to_page):
-    head, rows = [], []
+    head, by_page = [], {}
     for line in text.splitlines(keepends=True):
         row = REVIEW_ROW.match(line)
         if row is None:
             head.append(line)
-        elif from_page <= int(row.group(1)) <= to_page:
-            rows.append(line)
-    note = "" if rows else "На этих страницах сомнений нет.\n"
-    return {"from_page": from_page, "to_page": to_page, "doubts": len(rows),
-            "text": "".join(head + rows) + note}
+        else:
+            by_page[int(row.group(1))] = by_page.get(int(row.group(1)), "") + line
+    pieces = [(n, by_page[n]) for n in sorted(by_page) if from_page <= n <= to_page]
+    reply = answer("".join(head), pieces, from_page, to_page, max(by_page, default=0))
+    doubts = sum(1 for line in reply["text"].splitlines() if REVIEW_ROW.match(line))
+    if not pieces:
+        reply["text"] += "На этих страницах сомнений нет.\n"
+    return {**reply, "doubts": doubts}
 
 
 def read_member(path, member):
@@ -398,15 +506,13 @@ def check_given_name(name):
 def build_server(settings, jobs):
     limit = int(settings.mcp_max_mb * MB)
     too_big = ToolError(f"Файл больше {settings.mcp_max_mb:g} МБ: отправьте его через POST /jobs")
-    server = MCPServer("docs-rentgen", instructions=(
+    server = MCPServer("docs-rentgen", log_level="WARNING", instructions=(  # not the INFO of the whole process
         "Разбор документов (PDF, сканы, картинки, Word, Excel) в Markdown по страницам. "
         "Отправьте документ (submit_document), дождитесь state=done (job_status), "
         "читайте document.md и review.md по страницам (read_document, read_review)."))
     readers = {"document": read_pages(jobs, "document.md", document_window),
                "review": read_pages(jobs, "review.md", review_window)}
 
-    @server.add_tool
-    @audited
     async def submit_document(
             url: Annotated[str | None, Field(description="Ссылка http:// или https:// на файл. "
                            "Нужна либо она, либо content_base64.")] = None,
@@ -418,14 +524,12 @@ def build_server(settings, jobs):
             tier: Annotated[str, Field(description="Глубина разбора: basic, standard или advanced "
                             "(по умолчанию, самый точный и медленный).")] = "advanced",
     ) -> dict[str, Any]:
-        """Отправить документ на разбор: по ссылке или небольшим файлом прямо в запросе (base64).
-        Возвращает номер задания: дальше спрашивайте job_status, пока state не станет done, потом
-        читайте текст через read_document и review. Файлы больше предела (по умолчанию 20 МБ)
-        сюда не влезают: отправьте их через POST /jobs."""
         if bool(url) == bool(content_base64):
             raise ToolError("Нужно что-то одно: url, либо content_base64 вместе с filename")
         if tier not in TIERS:
             raise ToolError("tier — одно из " + ", ".join(TIERS))
+        if len(await run_in_threadpool(jobs.list, ("queued",))) >= settings.max_queue:  # as the API: before any download
+            raise ToolError("Очередь заполнена, попробуйте позже")
         if url:
             try:
                 fetched = await run_in_threadpool(fetch, url, limit)
@@ -444,6 +548,13 @@ def build_server(settings, jobs):
         except ValueError:
             raise ToolError("Задание не принято: проверьте имя файла и tier") from None
         return {"id": job_id, "state": "queued"}
+
+    submit_document.__doc__ = (
+        "Отправить документ на разбор: по ссылке или небольшим файлом прямо в запросе (base64). "
+        "Возвращает номер задания: дальше спрашивайте job_status, пока state не станет done, потом "
+        f"читайте текст через read_document и read_review. Файлы больше {settings.mcp_max_mb:g} МБ "
+        "сюда не влезают: отправьте их через POST /jobs. В ссылке — только порты 80 и 443.")
+    server.add_tool(audited(submit_document))
 
     @server.add_tool
     @audited
@@ -471,10 +582,11 @@ def reader_tool(name, title, read):
     ) -> dict[str, Any]:
         return await read(id, file, from_page, to_page)
     tool.__name__ = name
-    tool.__doc__ = (f"Прочитать {title} — страницами, не больше {PAGES_MAX} за вызов (по "
-                    "умолчанию с первой страницы). Страницы размечены метками вида <!-- стр. N -->. "
-                    "Задание должно быть в состоянии done. Дальше читайте следующими вызовами: "
-                    "from_page=11, 21 и так далее.")
+    tool.__doc__ = (f"Прочитать {title} — страницами: не больше {PAGES_MAX} страниц и {ANSWER_MAX} знаков "
+                    "за вызов (по умолчанию с первой страницы). Страницы размечены метками вида "
+                    "<!-- стр. N -->. Задание должно быть в состоянии done. В ответе next_page — с какой "
+                    "страницы читать дальше (пусто, когда конец), note — если ответ пришлось сократить: "
+                    "там сказано, что и как дочитать.")
     return tool
 
 
