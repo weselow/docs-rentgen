@@ -49,11 +49,13 @@ RUN useradd --create-home --uid 1000 rentgen \
  && chown rentgen:rentgen /data /models
 
 # rentgen venv first: "python" is the service; mineru-kit comes from /opt/mineru.
+# CUDA_DEVICE_ORDER: CUDA numbers cards as nvidia-smi does (free_gpu picks by that index).
 # XDG_CACHE_HOME holds Hugging Face, vLLM and torch caches: the volume keeps
 # them between containers. FlashInfer's sampler needs nvcc, absent here.
 # Xet downloads from Hugging Face crawl on the test server (about 1 MB/s against
 # 11 MB/s over plain HTTPS), so the first run uses plain HTTPS.
 ENV PATH=/opt/rentgen/bin:/opt/mineru/bin:$PATH \
+    CUDA_DEVICE_ORDER=PCI_BUS_ID \
     PYTHONUNBUFFERED=1 \
     MINERU_TELEMETRY_DISABLED=1 \
     MINERU_HOME=/models/mineru \
