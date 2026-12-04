@@ -85,6 +85,9 @@ def error_response(exc):
 
 # --- keys ---------------------------------------------------------------------------------
 
+KEY_MIN = 16  # shortest accepted client key, characters
+
+
 def parse_keys(text):
     """RENTGEN_KEYS "name=key,name=key" -> {name: key}. The errors name the problem, never a key."""
     keys = {}
@@ -95,6 +98,8 @@ def parse_keys(text):
         name, key = name.strip(), key.strip()
         if not (sep and name and key):
             raise ValueError("RENTGEN_KEYS: нужно имя=ключ, через запятую")
+        if len(key) < KEY_MIN:
+            raise ValueError(f"RENTGEN_KEYS: ключ клиента {name} короче {KEY_MIN} знаков")
         if name in keys:
             raise ValueError(f"RENTGEN_KEYS: имя {name} повторяется")
         keys[name] = key

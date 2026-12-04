@@ -284,11 +284,14 @@ class ApiTests(unittest.TestCase):
                 self.assertTrue(all(isinstance(a, bytes) and len(a) == 32 for a in call.args))
 
     def test_parse_keys_reads_names_and_refuses_ambiguity(self):
-        self.assertEqual(api.parse_keys("proj=aaa, agent=b=c ,"), {"proj": "aaa", "agent": "b=c"})
-        for text in (None, "", " , ", "noequals", "=key", "name=", "a=1,a=2", "a=same,b=same"):
+        self.assertEqual(api.parse_keys("proj=aaaaaaaaaaaaaaaa, agent=b=cccccccccccccc ,"),
+                         {"proj": "aaaaaaaaaaaaaaaa", "agent": "b=cccccccccccccc"})
+        long1, long2 = "1" * 16, "2" * 16
+        for text in (None, "", " , ", "noequals", "=key", "name=", f"a={long1},a={long2}",
+                     f"a={long1},b={long1}", "a=short", f"a={long1},b={'s' * 15}"):
             with self.assertRaises(ValueError) as caught:
                 api.parse_keys(text)
-            self.assertNotIn("same", str(caught.exception))  # the text names the problem, no key
+            self.assertNotIn("1" * 16, str(caught.exception))  # the text names the problem, no key
 
     # --- other clients' jobs ------------------------------------------------------------
 
@@ -486,11 +489,12 @@ class EntryTests(unittest.TestCase):
         mock.patch("sys.stdout", new_callable=io.StringIO).start()
         self.stderr = mock.patch("sys.stderr", new_callable=io.StringIO).start()
         self.addCleanup(mock.patch.stopall)
-        self.env = {"RENTGEN_KEYS": "proj=abc,agent=def", "RENTGEN_DATA": str(self.tmp / "data")}
+        self.env = {"RENTGEN_KEYS": "proj=abcabcabcabcabcabc,agent=defdefdefdefdefdef",
+                    "RENTGEN_DATA": str(self.tmp / "data")}
 
     def test_settings_defaults_follow_the_plan(self):
         s = entry.read_settings(self.env)
-        self.assertEqual(s.keys, {"proj": "abc", "agent": "def"})
+        self.assertEqual(s.keys, {"proj": "abcabcabcabcabcabc", "agent": "defdefdefdefdefdef"})
         self.assertEqual((s.max_file_mb, s.max_files, s.max_queue), (200, 20, 50))
         self.assertEqual((s.job_timeout, s.gpu_wait, s.min_free_mib), (3600, 21600, 8000))
         self.assertEqual((s.result_hours, s.history_days, s.mcp_max_mb), (24, 30, 20))
@@ -576,7 +580,7 @@ class EntryTests(unittest.TestCase):
         self.assertIs(seen["kw"].get("access_log"), False)       # our own log lines only
         self.assertNotIn("workers", seen["kw"])                  # one process: no lock on the volume
         settings, jobs = retention_start.call_args.args
-        self.assertEqual(settings.keys["proj"], "abc")
+        self.assertEqual(settings.keys["proj"], "abcabcabcabcabcabc")
         self.assertIsInstance(jobs, Jobs)
 
     def test_main_clears_uploads_left_by_a_crash(self):

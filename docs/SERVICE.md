@@ -32,7 +32,7 @@ curl -H "Authorization: Bearer $RENTGEN_KEY" -F file=@скан.pdf -F file=@см
 202 {"id": "5f0c9a2e7b1d4c3e8a6f2b9d0e1c7a54", "state": "queued", "position": 1}
 ```
 
-Проверки до постановки в очередь: расширение из `SOURCES`; имя — только имя, без `/`, `\`, `..` и управляющих знаков; имена различаются без расширения (папки в zip названы по ним); размер и число файлов — по мере приёма, а не после. Номер задания — 32 случайных шестнадцатеричных знака.
+Проверки до постановки в очередь: расширение из `SOURCES`; имя — только имя, без `/`, `\`, `..` и управляющих знаков; имена различаются без расширения (папки в zip названы по ним); размер и число файлов — по мере приёма, а не после. Имя вида `C:\dir\x.pdf` (путь Windows) принимается как `x.pdf`: берётся последний кусок; сетевой путь `\\srv\share\y.pdf` — 400. Номер задания — 32 случайных шестнадцатеричных знака.
 
 **GET /jobs/{id}** — состояние: `curl -H "Authorization: Bearer $RENTGEN_KEY" http://gpu-host:8080/jobs/5f0c…7a54`.
 
@@ -45,20 +45,21 @@ curl -H "Authorization: Bearer $RENTGEN_KEY" -F file=@скан.pdf -F file=@см
      "error": null, "message": null, "result_until": "2026-12-05T15:02:03Z"}
 ```
 
-**GET /jobs/{id}/result** — zip потоком, `application/zip`: `curl -H "Authorization: Bearer $RENTGEN_KEY" -o result.zip http://gpu-host:8080/jobs/5f0c…7a54/result`. Внутри по папке на файл, по имени без расширения: `document.md`, `review.md`, `report.json`, `blocks.jsonl`, `mineru.zip`, `images/`. Не готово — 409, удалено — 410.
+**GET /jobs/{id}/result** — zip потоком, `application/zip`: `curl -H "Authorization: Bearer $RENTGEN_KEY" -o result.zip http://gpu-host:8080/jobs/5f0c…7a54/result`. Внутри по папке на файл, по имени без расширения: `document.md`, `review.md`, `report.json`, `blocks.jsonl`, `mineru.zip`, `images/`. Не готово — 409 `not_ready`; задание с ошибкой (`failed`) — тоже 409 `not_ready`, в `message` сказано, что результата нет из-за ошибки; удалено — 410.
 
 **DELETE /jobs/{id}** — удалить файлы задания: `curl -X DELETE -H "Authorization: Bearer $RENTGEN_KEY" http://gpu-host:8080/jobs/5f0c…7a54` → `200 {"id": "5f0c…7a54", "state": "deleted"}`. Из «в очереди», «готово» и «ошибка»; «в работе» — 409.
 
-**GET /health** — без ключа, для проверки готовности в Compose: `200 {"status": "ok", "vl": "ok"}`; `vl` — `ok`, `loading` (модель загружается в Ollama) или `unreachable`. Без PaddleOCR-VL задания идут на RapidOCR.
+**GET /health** — без ключа, для проверки готовности в Compose: `200 {"status": "ok", "vl": "ok", "gpu": "ok"}`; `vl` — `ok`, `loading` (модель загружается в Ollama) или `unreachable`; `gpu` — итог последней проверки карт обработчиком: `unknown` (проверок ещё не было), `ok` (проверка прошла; «свободной карты нет» — тоже `ok`) или `check_failed` (`nvidia-smi` не ответил). Ответ всегда 200. Без PaddleOCR-VL задания идут на RapidOCR.
 
 | Код | Когда | `error` |
 |---|---|---|
 | 400 | чужое расширение, плохое имя, одинаковые имена, нет файлов, неверный `tier` | `bad_request` |
 | 401 | нет ключа или ключ неверный | `unauthorized` |
 | 404 | нет такого задания или оно чужое: API отдаёт клиенту только его задания | `not_found` |
-| 409 | результат ещё не готов; удалить задание «в работе» | `not_ready`, `running` |
+| 405 | метод не подходит к адресу (например, GET на `/jobs`) | — |
+| 409 | результат ещё не готов или задание с ошибкой; удалить задание «в работе» | `not_ready`, `running` |
 | 410 | результат удалён по сроку или клиентом | `gone` |
-| 413 | файл больше `RENTGEN_MAX_FILE_MB` или файлов больше `RENTGEN_MAX_FILES` | `too_big` |
+| 413 | файл больше `RENTGEN_MAX_FILE_MB`, файлов больше `RENTGEN_MAX_FILES` или всё тело запроса больше допустимого (файлы по пределу плюс небольшой запас) | `too_big` |
 | 503 | в очереди уже `RENTGEN_MAX_QUEUE` заданий | `queue_full` |
 
 ## Состояния задания
@@ -128,7 +129,7 @@ curl -H "Authorization: Bearer $RENTGEN_KEY" -F file=@скан.pdf -F file=@см
 
 | Переменная | По умолчанию | Что |
 |---|---|---|
-| `RENTGEN_KEYS` | нет — без неё сервис не стартует | `имя=ключ,имя=ключ`: у каждого клиента свой ключ; в логах и базе — только имя |
+| `RENTGEN_KEYS` | нет — без неё сервис не стартует | `имя=ключ,имя=ключ`: у каждого клиента свой ключ, не короче 16 знаков (короче — сервис не стартует); в логах и базе — только имя |
 | `RENTGEN_DASHBOARD_OPEN` | `0` | `1` — дашборд без ключа |
 | `RENTGEN_PORT` | `8080` | порт API на машине (только в Compose) |
 | `RENTGEN_OLLAMA_URL` | `http://ollama:11434` | Ollama из профиля; своя служба на машине — `http://host.docker.internal:11434` |

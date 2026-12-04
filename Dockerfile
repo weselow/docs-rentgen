@@ -33,13 +33,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       transformers==5.25.0 \
       "vllm @ ${VLLM_WHEEL}"
 
-# docs_rentgen in a second venv. zap.6 adds the optional group "service" to
-# pyproject.toml: then install "/src/docs-rentgen[service]" here instead.
+# docs_rentgen in a second venv, with the optional group "service" (the HTTP API).
 COPY pyproject.toml README.md LICENSE /src/docs-rentgen/
 COPY src /src/docs-rentgen/src
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv venv --python 3.12 /opt/rentgen \
- && uv pip install --python /opt/rentgen/bin/python /src/docs-rentgen \
+ && uv pip install --python /opt/rentgen/bin/python "/src/docs-rentgen[service]" \
  && rm -rf /src
 
 # Non-root user; /data and /models are created here so that fresh named
@@ -69,5 +68,4 @@ ENV PATH=/opt/rentgen/bin:/opt/mineru/bin:$PATH \
 
 USER rentgen
 WORKDIR /data
-# zap.6 replaces this with the service command.
-CMD ["docs-rentgen", "--help"]
+CMD ["python", "-m", "docs_rentgen.service"]
