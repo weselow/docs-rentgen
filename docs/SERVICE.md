@@ -165,7 +165,7 @@ docker-compose.yml
 - Своей Ollama на машине нет: `docker compose --profile ollama up -d`, `RENTGEN_OLLAMA_URL` не задавать.
 - Ollama уже стоит службой (наш сервер): `docker compose up -d`, `RENTGEN_OLLAMA_URL=http://host.docker.internal:11434`. Служба должна слушать не только 127.0.0.1.
 - Образ (`Dockerfile`): база CUDA runtime без `nvcc`, MinerU 4.3.0 и пакет с группой `service` закреплёнными версиями, `MINERU_TELEMETRY_DISABLED=1`. Под драйвер 535 (CUDA 12.2): на сервере MinerU уже работает с torch 2.13 под CUDA 12.9 — сборки torch под CUDA 12.x подходят. Модели MinerU (около 4 ГБ) и RapidOCR — в томе, не в образе: первый запуск скачивает их сам, ход виден в `docker compose logs`.
-- Требования к машине: драйвер NVIDIA от 535, nvidia-container-toolkit, Docker Compose v2, карта с 8 ГБ свободной памяти. На нашем сервере учётной записи нужна группа `docker` — ждёт владельца сервера.
+- Требования к машине: драйвер NVIDIA от 535, nvidia-container-toolkit, Docker Compose v2, карта с 8 ГБ свободной памяти. Ollama из профиля `ollama` работает на карте только с драйвером от 550; на 535 она уходит на процессор — тогда Ollama ставится службой на саму машину (Vulkan), а `RENTGEN_OLLAMA_URL` указывает на неё. На нашем сервере учётной записи нужна группа `docker` — ждёт владельца сервера.
 
 ## Логи
 
