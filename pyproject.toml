@@ -17,6 +17,17 @@ dependencies = [
     "onnxruntime==1.31.0",
 ]
 
+[project.optional-dependencies]
+# The service (python -m docs_rentgen.service, the Docker image). The docs-rentgen command
+# does not need it. httpx: starlette.testclient, used by tests/test_api.py.
+service = [
+    "starlette==1.10.0",
+    "uvicorn==0.55.0",
+    "python-multipart==0.0.34",
+    "mcp==2.3.0",
+    "httpx==0.29.0",
+]
+
 [project.urls]
 Repository = "https://github.com/weselow/docs-rentgen"
 
