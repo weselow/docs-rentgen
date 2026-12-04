@@ -1,0 +1,544 @@
+"""Job list in SQLite on the volume and the one background worker of the service.
+
+Layout on the volume (SERVICE.md): <data>/jobs.sqlite and <data>/jobs/<id>/ with in/f0.pdf…
+(ASCII names; the real ones live only in the database and in the result), work/ (MinerU zips),
+out/ (one folder per file) and, once done, result.zip only.
+
+One process owns a data folder. A Jobs instance stamps the jobs its worker takes with its own
+owner token: recover() touches only running jobs of other (dead) owners, and a worker whose job
+was recovered meanwhile cannot finish or fail it any more.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import threading
+import time
+import zipfile
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from docs_rentgen import core
+from docs_rentgen.service import engines as engine_module
+
+STATES = ("queued", "running", "done", "failed", "deleted")
+TIERS = ("basic", "standard", "advanced")
+TEXT_OCR = ("paddle-vl", "rapidocr")
+ATTEMPTS = 2  # a job a restart caught twice is failed, not queued again
+MESSAGE_MAX = 300  # chars of an exception kept as the reason of a failed job
+JOB_ID = re.compile(r"[0-9a-f]{32}")  # secrets.token_hex(16)
+SWEEP_AGE = 3600  # s; a folder without a record younger than this may be a submit in progress
+BAD_NAME = re.compile(r"[\\/\x00-\x1f\x7f]")  # path separators and control characters
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS jobs (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,  -- queue order
+    id TEXT NOT NULL UNIQUE,
+    client TEXT NOT NULL,
+    state TEXT NOT NULL,
+    tier TEXT NOT NULL,
+    text_ocr TEXT NOT NULL,
+    files TEXT NOT NULL,                    -- JSON [{name, path, pages, blocks, doubts}]
+    steps TEXT NOT NULL DEFAULT '{}',       -- JSON {wait_s, mineru_s, blocks_s, merge_s, run_s}
+    error TEXT,
+    message TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    owner TEXT,
+    gpu_since REAL,                         -- unix time of the first GPU check for this job
+    created TEXT NOT NULL,
+    started TEXT,
+    finished TEXT,
+    result_until TEXT,
+    deleted TEXT
+)"""
+
+
+class QueueFull(Exception):
+    """RENTGEN_MAX_QUEUE jobs are already waiting."""
+
+
+class JobRunning(Exception):
+    """A running job cannot be deleted."""
+
+
+class JobTimeout(Exception):
+    """The job ran past RENTGEN_JOB_TIMEOUT."""
+
+
+class ResultError(Exception):
+    """The result zip could not be written (disk full, no rights)."""
+
+
+def log(event, **fields):
+    """One JSON line per event on stdout; never keys, file names or document text."""
+    print(json.dumps({"ts": iso(now()), "event": event, **fields}, ensure_ascii=False), flush=True)
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def iso(moment):
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def check_files(files):
+    """files: [(real name, path or bytes)]; the API checks first, this is the last guard."""
+    if not files:
+        raise ValueError("no files")
+    names = [name for name, _ in files]
+    for name in names:
+        if (BAD_NAME.search(name) or name in ("", ".", "..") or ".." in name
+                or Path(name).suffix.lower() not in core.SOURCES):
+            raise ValueError("bad file name or extension")
+    stems = [Path(name).stem for name in names]
+    if len(set(stems)) != len(stems):
+        raise ValueError("file names must differ without extension")
+
+
+def write_zip(src, dst):
+    """Zip the folder src into dst through dst.tmp and a rename: dst is whole or absent."""
+    tmp = dst.with_name(dst.name + ".tmp")
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+            for path in sorted(Path(src).rglob("*")):
+                if path.is_file():
+                    z.write(path, path.relative_to(src).as_posix())
+        with open(tmp, "rb+") as f:
+            os.fsync(f.fileno())
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def drop(*paths):
+    """Remove files and folders; a failure is logged and sweep() takes the rest later."""
+    for path in paths:
+        try:
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            log("drop_failed", path=path.name, error=type(exc).__name__)
+
+
+def reason(exc):
+    """Why a job failed, for the client: the exception's type and its first chars."""
+    text = getattr(exc, "strerror", None) or str(exc)
+    return f"{type(exc).__name__}: {text}"[:MESSAGE_MAX]
+
+
+def place(src, dst):
+    """An upload into the job folder: bytes (MCP) are written, a temporary file is moved."""
+    if isinstance(src, (bytes, bytearray)):
+        dst.write_bytes(src)
+    else:
+        shutil.move(str(src), dst)
+
+
+def count_lines(path):
+    with open(path, encoding="utf-8") as f:
+        return sum(1 for _ in f)
+
+
+def unpack(row):
+    """A database row with its JSON columns read."""
+    job = dict(row)
+    job["files"], job["steps"] = json.loads(job["files"]), json.loads(job["steps"])
+    return job
+
+
+def public(job, position):
+    """A job as the API, dashboard and MCP see it: no disk names, no owner."""
+    keys = ("id", "client", "state", "created", "started", "finished", "tier", "text_ocr",
+            "error", "message", "result_until", "deleted", "attempts", "steps")
+    files = [{k: f.get(k) for k in ("name", "pages", "blocks", "doubts")} for f in job["files"]]
+    return {**{k: job[k] for k in keys}, "position": position, "files": files}
+
+
+def ends(hours):
+    """finished and result_until of a job that ends now."""
+    t = now()
+    return {"finished": iso(t), "result_until": iso(t + timedelta(hours=hours))}
+
+
+def recovery(job, folder, hours):
+    """What a restart makes of a running job: (new columns, tails to drop; None: the folder).
+    A whole result.zip (renamed, state not yet written) -> done; inputs still there and the
+    first time -> queued; else failed 'restarted'."""
+    inputs = all((folder / "in" / f["path"]).is_file() for f in job["files"])
+    if (folder / "result.zip").is_file():
+        return {"state": "done", **ends(hours)}, ("in", "work", "out", "result.zip.tmp")
+    if inputs and job["attempts"] < ATTEMPTS:
+        return ({"state": "queued", "owner": None, "started": None, "gpu_since": None},
+                ("work", "out", "result.zip.tmp"))
+    why = ("Сервис перезапускался во время задания дважды" if inputs else
+           "Сервис перезапустился после разбора, исходных файлов уже нет")
+    return {"state": "failed", "error": "restarted", "message": why, **ends(hours)}, None
+
+
+class Jobs:
+    """The job list: every read and delete of jobs for api, retention, dashboard and mcp, and
+    the state changes of the worker. One SQLite connection shared by all threads under a lock."""
+
+    def __init__(self, data, result_hours=24, max_queue=50):
+        self.root = Path(data) / "jobs"
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.result_hours, self.max_queue = result_hours, max_queue
+        self.owner = secrets.token_hex(8)  # stamps the jobs this process's worker takes
+        self.wake = threading.Event()  # set on submit: the worker need not sleep out its poll
+        self.worker = None  # the one Worker of this list
+        self._lock = threading.Lock()
+        self._db = sqlite3.connect(Path(data) / "jobs.sqlite", timeout=30,
+                                   isolation_level=None, check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute(SCHEMA)
+
+    def close(self):
+        with self._lock:
+            self._db.close()
+
+    def dir(self, job_id):
+        return self.root / job_id
+
+    def _all(self, query, *args):
+        with self._lock:
+            return self._db.execute(query, args).fetchall()
+
+    def _update(self, job_id, cols, where, *args):
+        """UPDATE one job when where holds; True when it changed. cols are names from code."""
+        sets = ", ".join(f"{name} = ?" for name in cols)
+        with self._lock:
+            cur = self._db.execute(f"UPDATE jobs SET {sets} WHERE id = ? AND {where}",
+                                   (*cols.values(), job_id, *args))
+            return cur.rowcount > 0
+
+    # --- for the API and MCP ---------------------------------------------------------
+
+    def submit(self, client, files, tier="advanced", text_ocr="paddle-vl"):
+        """files: [(real name, temporary path or bytes)]. Returns the job id."""
+        check_files(files)
+        if tier not in TIERS or text_ocr not in TEXT_OCR:
+            raise ValueError("bad tier or text_ocr")
+        if self._all("SELECT COUNT(*) FROM jobs WHERE state = 'queued'")[0][0] >= self.max_queue:
+            raise QueueFull()
+        job_id = secrets.token_hex(16)
+        stored = [{"name": name, "path": f"f{i}{Path(name).suffix.lower()}"}
+                  for i, (name, _) in enumerate(files)]
+        try:
+            (self.dir(job_id) / "in").mkdir(parents=True)
+            for f, (_, src) in zip(stored, files):
+                place(src, self.dir(job_id) / "in" / f["path"])
+            self._insert(job_id, client, stored, tier, text_ocr)
+        except BaseException:
+            drop(self.dir(job_id))
+            raise
+        self.wake.set()
+        log("job_queued", job=job_id, client=client, state="queued", files=len(files))
+        return job_id
+
+    def _insert(self, job_id, client, stored, tier, text_ocr):
+        with self._lock:  # the count again: another submit may have filled the queue meanwhile
+            if self._db.execute("SELECT COUNT(*) FROM jobs WHERE state = 'queued'"
+                                ).fetchone()[0] >= self.max_queue:
+                raise QueueFull()
+            self._db.execute("INSERT INTO jobs (id, client, state, tier, text_ocr, files, created)"
+                             " VALUES (?, ?, 'queued', ?, ?, ?, ?)",
+                             (job_id, client, tier, text_ocr, json.dumps(stored), iso(now())))
+
+    def get(self, job_id):
+        """The job as GET /jobs/{id} shows it, or None. Clients are filtered by the caller."""
+        if not JOB_ID.fullmatch(job_id or ""):
+            return None
+        rows = self._all("SELECT * FROM jobs WHERE id = ?", job_id)
+        if not rows:
+            return None
+        job = unpack(rows[0])
+        position = None
+        if job["state"] == "queued":
+            position = self._all("SELECT COUNT(*) FROM jobs WHERE state = 'queued' AND seq <= ?",
+                                 job["seq"])[0][0]
+        return public(job, position)
+
+    def list(self, states=None, client=None):
+        """Jobs in queue order, with their place in the one queue of all clients."""
+        result, position = [], 0
+        for row in self._all("SELECT * FROM jobs ORDER BY seq"):
+            position += row["state"] == "queued"
+            if (states and row["state"] not in states) or (client and row["client"] != client):
+                continue
+            result.append(public(unpack(row), position if row["state"] == "queued" else None))
+        return result
+
+    def result_path(self, job_id):
+        """The result zip of a done job, or None."""
+        job = self.get(job_id)
+        path = self.dir(job_id) / "result.zip" if job else None
+        return path if job and job["state"] == "done" and path.is_file() else None
+
+    # --- for the API, retention and the dashboard ------------------------------------
+
+    def delete(self, job_id):
+        """Remove a job's files: 'deleted', or None for an unknown job; JobRunning if running."""
+        if not JOB_ID.fullmatch(job_id or ""):
+            return None
+        with self._lock:
+            row = self._db.execute("SELECT state, client FROM jobs WHERE id = ?",
+                                   (job_id,)).fetchone()
+            if row is None:
+                return None
+            if row["state"] == "running":
+                raise JobRunning()
+            self._db.execute("UPDATE jobs SET state = 'deleted', deleted = COALESCE(deleted, ?)"
+                             " WHERE id = ?", (iso(now()), job_id))
+        drop(self.dir(job_id))
+        if row["state"] != "deleted":
+            log("job_deleted", job=job_id, client=row["client"], state="deleted", was=row["state"])
+        return "deleted"
+
+    def purge(self, job_id):
+        """Erase the record of a deleted job (RENTGEN_HISTORY_DAYS)."""
+        with self._lock:
+            cur = self._db.execute("DELETE FROM jobs WHERE id = ? AND state = 'deleted'", (job_id,))
+            return cur.rowcount > 0
+
+    def sweep(self, min_age_s=SWEEP_AGE):
+        """Folders no live job owns: tails of a crash or of a failed delete."""
+        states = {row["id"]: row["state"] for row in self._all("SELECT id, state FROM jobs")}
+        for path in self.root.iterdir():
+            state = states.get(path.name)
+            if state in ("queued", "running"):
+                continue
+            if state == "done":
+                drop(path / "in", path / "work", path / "out", path / "result.zip.tmp")
+            elif state or time.time() - path.stat().st_mtime >= min_age_s:
+                drop(path)
+
+    # --- for the worker --------------------------------------------------------------
+
+    def next_queued(self):
+        rows = self._all("SELECT * FROM jobs WHERE state = 'queued' ORDER BY seq LIMIT 1")
+        return unpack(rows[0]) if rows else None
+
+    def gpu_wait(self, job_id):
+        """When the GPU wait of a queued job began (unix time); None if it is not queued."""
+        self._update(job_id, {"gpu_since": time.time()}, "state = 'queued' AND gpu_since IS NULL")
+        rows = self._all("SELECT gpu_since FROM jobs WHERE id = ? AND state = 'queued'", job_id)
+        return rows[0][0] if rows else None
+
+    def claim(self, job_id, steps):
+        """queued -> running for this owner; False when the job is gone or taken."""
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE jobs SET state = 'running', started = ?, owner = ?, steps = ?,"
+                " attempts = attempts + 1 WHERE id = ? AND state = 'queued'",
+                (iso(now()), self.owner, json.dumps(steps), job_id))
+            return cur.rowcount > 0
+
+    def save(self, job_id, files, steps):
+        """Counts and step times of a running job, kept before its zip is written."""
+        return self._update(job_id, {"files": json.dumps(files), "steps": json.dumps(steps)},
+                            "state = 'running' AND owner = ?", self.owner)
+
+    def drop_inputs(self, job_id):
+        drop(self.dir(job_id) / "in", self.dir(job_id) / "work")
+
+    def finish(self, job_id, files, steps):
+        cols = {"state": "done", "files": json.dumps(files), "steps": json.dumps(steps),
+                **ends(self.result_hours)}
+        done = self._update(job_id, cols, "state = 'running' AND owner = ?", self.owner)
+        if done:
+            drop(self.dir(job_id) / "out")
+        return done
+
+    def fail(self, job_id, code, message, steps, files=None):
+        """A queued or own running job -> failed; its folder goes, there is no result."""
+        cols = {"state": "failed", "error": code, "message": message,
+                "steps": json.dumps(steps), **ends(self.result_hours)}
+        if files is not None:
+            cols["files"] = json.dumps(files)
+        failed = self._update(job_id, cols,
+                              "(state = 'queued' OR (state = 'running' AND owner = ?))", self.owner)
+        if failed:
+            drop(self.dir(job_id))
+        return failed
+
+    def recover(self):
+        """Running jobs of a dead worker (a restart) by recovery(); their tails go."""
+        rows = self._all("SELECT * FROM jobs WHERE state = 'running'"
+                         " AND (owner IS NULL OR owner != ?)", self.owner)
+        for row in rows:
+            self._recover(unpack(row))
+
+    def _recover(self, job):
+        folder = self.dir(job["id"])
+        cols, tails = recovery(job, folder, self.result_hours)
+        if not self._update(job["id"], cols, "state = 'running' AND owner IS ?", job["owner"]):
+            return  # another process recovered it first
+        drop(*(folder / t for t in tails) if tails else (folder,))
+        log("job_recovered", job=job["id"], client=job["client"], state=cols["state"],
+            attempts=job["attempts"])
+
+
+@dataclass
+class WorkerSettings:
+    """What __main__ reads from the environment for the worker."""
+    gpus: set[int] | None = None  # RENTGEN_GPUS; None: all
+    min_free_mib: int = 8000  # RENTGEN_MIN_FREE_MIB
+    job_timeout: float = 3600  # RENTGEN_JOB_TIMEOUT, s
+    gpu_wait: float = 21600  # RENTGEN_GPU_WAIT, s
+    poll_s: float = 30  # between GPU checks and idle looks at the queue
+    dpi: int = 240
+
+
+@dataclass
+class Engines:
+    """What the worker calls; tests put fakes here."""
+    ocr: Any  # core.OCR(): RapidOCR
+    vl: Any = None  # engines.OllamaVL; None: RapidOCR only
+    free_gpu: Callable = engine_module.free_gpu
+    parse: Callable = engine_module.mineru_parse
+
+
+class Worker:
+    """The one background worker: one job at a time, in queue order."""
+
+    def __init__(self, jobs, engines, settings=None):
+        self.jobs, self.engines = jobs, engines
+        self.settings = settings or WorkerSettings()
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self):
+        """Recover what a restart left running, then work in a daemon thread."""
+        if self.jobs.worker is not None:
+            raise RuntimeError("this job list already has a worker")
+        self.jobs.worker = self
+        self.jobs.recover()
+        self._thread = threading.Thread(target=self.run, name="rentgen-worker", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout=None):
+        """Stop between jobs; a job under way runs to its end."""
+        self._stop.set()
+        self.jobs.wake.set()
+        if self._thread:
+            self._thread.join(timeout)
+
+    def run(self):
+        log("worker_started")
+        while not self._stop.is_set():
+            self.jobs.wake.clear()
+            try:
+                busy = self.step()
+            except Exception as exc:  # e.g. the database: the worker must outlive it
+                log("worker_error", error=type(exc).__name__)
+                busy = False
+            if not busy:
+                self.jobs.wake.wait(self.settings.poll_s)
+        log("worker_stopped")
+
+    def step(self):
+        """One look at the queue. True when a job ended (done or failed); False when there was
+        nothing to run or the oldest job waits for a free GPU."""
+        job = self.jobs.next_queued()
+        since = job and self.jobs.gpu_wait(job["id"])
+        if not since:
+            return False  # empty queue, or the job was deleted meanwhile
+        gpu = self._free_gpu()
+        waited = time.time() - since
+        if gpu is None and waited <= self.settings.gpu_wait:
+            return False
+        steps = {"wait_s": round(waited)}
+        if gpu is None:
+            message = f"Свободной видеокарты не было дольше {self.settings.gpu_wait:g} с"
+            if self.jobs.fail(job["id"], "no_free_gpu", message, steps):
+                log("job_failed", job=job["id"], client=job["client"], state="failed",
+                    error="no_free_gpu", duration_ms=round(waited * 1000))
+            return True
+        if not self.jobs.claim(job["id"], steps):
+            return False
+        log("job_started", job=job["id"], client=job["client"], state="running", gpu=gpu,
+            attempt=job["attempts"] + 1, duration_ms=round(waited * 1000))
+        self._run(job, gpu, steps)
+        return True
+
+    def _free_gpu(self):
+        try:
+            return self.engines.free_gpu(self.settings.gpus, self.settings.min_free_mib)
+        except RuntimeError as exc:  # counts as a busy card: the job waits, RENTGEN_GPU_WAIT holds
+            log("gpu_check_failed", error=type(exc).__name__, message=str(exc)[:MESSAGE_MAX])
+            return None
+
+    def _run(self, job, gpu, steps):
+        start = time.monotonic()
+        deadline = start + self.settings.job_timeout
+        files = job["files"]
+        try:
+            self._convert(job, gpu, deadline, files, steps)
+            if not self.jobs.save(job["id"], files, steps):
+                raise RuntimeError("the job was recovered by another process")
+            self._result(job["id"])
+        except Exception as exc:  # any failure of one job: failed with its reason, queue goes on
+            steps["run_s"] = round(time.monotonic() - start)
+            code, message = self._failure(exc, deadline)
+            ended = self.jobs.fail(job["id"], code, message, steps, files)
+            log("job_failed" if ended else "job_lost", job=job["id"], client=job["client"],
+                state="failed", error=code, exception=type(exc).__name__,
+                duration_ms=round((time.monotonic() - start) * 1000))
+            return
+        steps["run_s"] = round(time.monotonic() - start)
+        ended = self.jobs.finish(job["id"], files, steps)
+        log("job_done" if ended else "job_lost", job=job["id"], client=job["client"],
+            state="done", pages=sum(f.get("pages") or 0 for f in files),
+            duration_ms=round((time.monotonic() - start) * 1000))
+
+    def _convert(self, job, gpu, deadline, files, steps):
+        """core.rentgen on the job's files; the inputs go right after, whatever happened."""
+        folder = self.jobs.dir(job["id"])
+        out = folder / "out"
+
+        def parse(paths):
+            began = time.monotonic()
+            zips = self.engines.parse(paths, folder / "work", job["tier"], gpu,
+                                      max(1, round(deadline - began)))
+            steps["mineru_s"] = round(time.monotonic() - began)
+            return zips
+
+        read = self.engines.vl.read if job["text_ocr"] == "paddle-vl" and self.engines.vl else None
+        pairs = [(folder / "in" / f["path"], f["name"]) for f in files]
+        try:
+            reports = core.rentgen(pairs, out, parse, read, self.engines.ocr, self.settings.dpi)
+            for f, report in zip(files, reports):
+                f.update(pages=report["pages"], doubts=len(report["review"]),
+                         blocks=count_lines(out / Path(f["name"]).stem / "blocks.jsonl"))
+                steps["blocks_s"] = report["blocks_s"]
+                steps["merge_s"] = steps.get("merge_s", 0) + report["merge_s"]
+                if time.monotonic() > deadline:
+                    raise JobTimeout()
+        finally:
+            self.jobs.drop_inputs(job["id"])
+
+    def _result(self, job_id):
+        folder = self.jobs.dir(job_id)
+        try:
+            write_zip(folder / "out", folder / "result.zip")
+        except OSError as exc:
+            raise ResultError(reason(exc)) from exc
+
+    def _failure(self, exc, deadline):
+        """The error code and the reason for the client: the exception's first chars. Engine
+        messages name files f0.pdf and carry no document text; logs get only the type."""
+        if isinstance(exc, JobTimeout) or time.monotonic() > deadline:
+            return "timeout", f"Задание не уложилось в {self.settings.job_timeout:g} с"
+        if isinstance(exc, ResultError):
+            return "result_failed", f"Не удалось записать результат: {exc}"
+        return "parse_failed", f"Разбор не удался: {reason(exc)}"
