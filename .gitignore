@@ -13,3 +13,12 @@ dist/
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# Beads orchestration
+.worktrees/
+.claude/.upgrades/
+/issues.jsonl
+.claude/settings.local.json
+
+# Project memory
+/.memory/

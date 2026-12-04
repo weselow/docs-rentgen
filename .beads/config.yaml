@@ -73,3 +73,5 @@
 
 sync:
     remote: "git+https://github.com/weselow/docs-rentgen.git"
+export:
+    git-add: false

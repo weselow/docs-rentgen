@@ -126,3 +126,33 @@ bd prime                # Refresh Beads context
 
 **Architecture in one line:** issues live in a local Dolt DB; sync uses `refs/dolt/data` on your git remote; `.beads/issues.jsonl` is a passive export. See https://github.com/gastownhall/beads/blob/main/docs/core-concepts/sync-concepts.md for details and anti-patterns.
 <!-- END BEADS CODEX SETUP -->
+
+<!-- claude-protocol:agents-md:begin · управляемый блок · claude-protocol заменяет всё между
+     этими двумя метками · свои заметки пишите вне их -->
+
+## Указания для этого проекта — в CLAUDE.md
+
+Проект настроен под Claude Code, и указания лежат в других файлах. Прежде чем
+браться за работу, прочитай эти файлы и следуй им:
+
+1. `CLAUDE.md` в корне проекта.
+2. Все файлы `.md` в `.claude/rules/`. Файл с полем `paths:` в заголовке
+   читай, когда трогаешь файлы под эти маски.
+3. `.memory/MEMORY.md`, если он есть, — оглавление памяти проекта. Открывай
+   записи из него, когда они подходят к задаче.
+4. Пишешь код по задаче — ещё и `.claude/executor.md`.
+
+Куда записывать память: по блоку «Память: куда записывать» в
+`~/.claude/CLAUDE.md`, если такой блок там есть. Если нет — в `.memory/` этого
+проекта.
+
+Строка, которая начинается с `@`, в этих файлах — подключение файла в Claude
+Code: прочитай названный файл сам.
+
+Хуки (автоматические проверки) здесь не работают. В Claude Code они проверяют
+отчёт о готовой задаче, не дают выполнить опасные команды и показывают открытые
+задачи в начале сессии. В этом инструменте ничего этого нет, поэтому правила —
+только просьба: соблюдай их сам.
+В самом Claude Code этот блок можно пропустить: там уже работают хуки и `CLAUDE.md`.
+
+<!-- claude-protocol:agents-md:end -->

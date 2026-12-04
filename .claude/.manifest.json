@@ -1,0 +1,22 @@
+{
+  "version": "3.14.0",
+  "installed_at": "2026-12-04T13:03:38.352693+00:00",
+  "files": {
+    "rules/beads-workflow.md": "sha256:b479c6590579f94395312f6b1daba0f801584522b31803c40e613a600385ab5d",
+    "executor.md": "sha256:d43a7aa763cbaaf7b14596fa99fa30706cecc35257324bb5e1bf2db290686aa0",
+    "rules/communication-style.md": "sha256:2390a03d01ea9540e80c977886f0222c691abbb4b07b2541db5ef85d287201da",
+    "rules/debugging-standard.md": "sha256:0b06b44c51b7c7356841a3611d5235b93c351519fb10e2765696b675484318ab",
+    "rules/implementation-standard.md": "sha256:ae28edb7b61c03548105690ace40a2824e607ae1cbd33a0b6d5999c65eff9ad2",
+    "rules/logging-standard.md": "sha256:c313bd549d8d2e53e2c0019cedcb7ac70ed43c0c63e4aecbc3e921c33d6acb11",
+    "rules/pre-code-workflow.md": "sha256:12d1fbc3277746eac211fe0d42a6dc1b517e8f554dbb79156c6ba1670c4557e6",
+    "rules/resilience-standard.md": "sha256:8d94d614c4c312624695ede01d712c40757d21307e64b5b12a0aebe4f1a6fad6",
+    "rules/shell-and-files.md": "sha256:40941a42e873f7042d53937663a845ec341af382804902479cc97e94b526543b",
+    "rules/shell-windows.md": "sha256:d6e67d0bbf41e01dd2c237d7f7409cbaf15698a9b054ccd44d846cb81ae31ef1",
+    "rules/tdd-workflow.md": "sha256:3f186e2cd241bf5356177f17072725b45950462bcbde68e1cc6f7cb971111335"
+  },
+  "regions": {
+    "CLAUDE.md": "sha256:1dd44e3a24a673f34895e489a5f006cb84a8c1bd1224d759314a4c080dfd75da"
+  },
+  "lang": "ru",
+  "agents_md": true
+}
