@@ -1,0 +1,491 @@
+"""Job queue and worker on a temporary volume: the real core.rentgen, a fake MinerU, no GPU."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import tempfile
+import sqlite3
+import threading
+import time
+import types
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+from docs_rentgen import core
+from docs_rentgen.service import jobs as jobs_module
+from docs_rentgen.service.jobs import (MESSAGES, Engines, JobRunning, Jobs, QueueFull, Worker,
+                                        WorkerSettings)
+
+
+class FakeOCR:
+    """RapidOCR stand-in: office files are never rendered, so it is never asked."""
+
+    def run(self, pix):
+        return []
+
+
+def mineru_zip(path, text="Пункт 1"):
+    """A minimal MinerU zip: one page with one text block."""
+    mj = {"metadata": {"producer": {"name": "mineru", "version": "4.3.0"}},
+          "extensions": {"mineru": {"tier": "advanced"}},
+          "pages": [{"page_idx": 0, "blocks": [
+              {"type": "text", "content": [{"type": "text", "content": text}]}]}]}
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("middle_json.json", json.dumps(mj, ensure_ascii=False))
+    return path
+
+
+class FakeMinerU:
+    """engines.mineru_parse stand-in: one zip per path in out_dir; counts parses running at once."""
+
+    def __init__(self, fail=None, hold=0.0, count=None):
+        self.fail, self.hold, self.count = fail, hold, count
+        self.calls, self.active, self.peak = [], 0, 0
+        self.lock = threading.Lock()
+
+    def __call__(self, paths, out_dir, tier, gpu, timeout):
+        with self.lock:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            self.calls.append({"paths": list(paths), "tier": tier, "gpu": gpu, "timeout": timeout})
+        try:
+            time.sleep(self.hold)
+            if self.fail:
+                raise self.fail
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+            zips = [mineru_zip(Path(out_dir) / f"{Path(p).stem}.zip") for p in paths]
+            return zips[:self.count] if self.count is not None else zips
+        finally:
+            with self.lock:
+                self.active -= 1
+
+
+class JobsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.stdout = mock.patch("sys.stdout", new_callable=io.StringIO).start()  # JSON log lines
+        self.stderr = mock.patch("sys.stderr", new_callable=io.StringIO).start()  # WARNING: lines
+        self.addCleanup(mock.patch.stopall)
+        self.jobs = Jobs(self.tmp / "data", result_hours=24, max_queue=5)
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(lambda: self.jobs.close())
+
+    def src(self, name, body=b"office body"):
+        """An uploaded file the API saved to a temporary path."""
+        path = self.tmp / "upload" / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(body)
+        return name, path
+
+    def submit(self, *names, **kw):
+        return self.jobs.submit("proj", [self.src(n) for n in names or ("договор.doc",)], **kw)
+
+    def worker(self, parse=None, gpu=lambda gpus, min_free_mib: 0, vl=None, **settings):
+        self.parse = parse or FakeMinerU()
+        engines = Engines(ocr=FakeOCR(), vl=vl, free_gpu=gpu, parse=self.parse)
+        return Worker(self.jobs, engines, WorkerSettings(poll_s=0.01, **settings))
+
+    def job_dir(self, job_id):
+        return self.tmp / "data" / "jobs" / job_id
+
+    def logs(self):
+        return [json.loads(line) for line in self.stdout.getvalue().splitlines()
+                if line.startswith("{")]
+
+    def test_job_passes_all_states(self):
+        job_id = self.submit()
+        self.assertRegex(job_id, r"^[0-9a-f]{32}$")
+        queued = self.jobs.get(job_id)
+        self.assertEqual((queued["state"], queued["position"]), ("queued", 1))
+        self.assertEqual([p.name for p in (self.job_dir(job_id) / "in").iterdir()], ["f0.doc"])
+        seen = []
+        worker = self.worker()
+        parse = self.parse
+
+        def watch(*args):
+            seen.append(self.jobs.get(job_id)["state"])  # what the API sees while MinerU runs
+            return parse(*args)
+
+        worker.engines.parse = watch
+        self.assertTrue(worker.step())
+        done = self.jobs.get(job_id)
+        self.assertEqual(seen, ["running"])
+        self.assertEqual((done["state"], done["error"], done["position"]), ("done", None, None))
+        self.assertEqual(done["files"], [{"name": "договор.doc", "pages": 1, "blocks": 1, "doubts": 0}])
+        self.assertEqual(set(done["steps"]),
+                         {"wait_s", "mineru_s", "blocks_s", "merge_s", "run_s"})
+        self.assertTrue(done["started"] and done["finished"] and done["result_until"])
+        with zipfile.ZipFile(self.jobs.result_path(job_id)) as z:
+            names = set(z.namelist())
+        self.assertTrue({"договор/document.md", "договор/review.md", "договор/report.json",
+                         "договор/blocks.jsonl", "договор/mineru.zip"} <= names, names)
+        self.assertEqual([p.name for p in self.job_dir(job_id).iterdir()], ["result.zip"])
+        self.assertEqual(self.jobs.delete(job_id), "deleted")
+        self.assertEqual(self.jobs.get(job_id)["state"], "deleted")
+        self.assertIsNone(self.jobs.result_path(job_id))
+        self.assertFalse(self.job_dir(job_id).exists())
+        self.assertTrue(self.jobs.purge(job_id))
+        self.assertIsNone(self.jobs.get(job_id))
+
+    def test_two_jobs_run_one_after_another(self):
+        first, second = self.submit("а.doc"), self.submit("б.doc")
+        self.assertEqual(self.jobs.get(second)["position"], 2)
+        worker = self.worker(parse=FakeMinerU(hold=0.2))
+        worker.start()
+        self.addCleanup(worker.stop)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and self.jobs.get(second)["state"] != "done":
+            time.sleep(0.02)
+        self.assertEqual([self.jobs.get(i)["state"] for i in (first, second)], ["done", "done"])
+        self.assertEqual(self.parse.peak, 1)                 # never two parses at once
+        self.assertEqual([Path(c["paths"][0]).parent.parent.name for c in self.parse.calls],
+                         [first, second])                    # in the order they came
+        self.assertLessEqual(self.jobs.get(first)["finished"], self.jobs.get(second)["started"])
+
+    def test_second_worker_start_is_refused(self):
+        worker = self.worker()
+        worker.start()
+        self.addCleanup(worker.stop)
+        with self.assertRaises(RuntimeError):
+            self.worker().start()
+
+    def test_parse_failure_fails_with_reason_and_queue_goes_on(self):
+        bad, good = self.submit("а.doc"), self.submit("б.doc")
+        worker = self.worker(parse=FakeMinerU(fail=RuntimeError("MinerU exited with code 1: boom")))
+        self.assertTrue(worker.step())
+        failed = self.jobs.get(bad)
+        self.assertEqual((failed["state"], failed["error"]), ("failed", "parse_failed"))
+        self.assertEqual(failed["message"], MESSAGES["parse_failed"])  # not the exception's text
+        self.assertNotIn("boom", json.dumps(failed))
+        self.assertIn("run_s", failed["steps"])              # durations are kept on failure too
+        self.assertIn("wait_s", failed["steps"])
+        self.assertFalse(self.job_dir(bad).exists())         # inputs and tails are gone
+        worker.engines.parse = FakeMinerU()
+        self.assertTrue(worker.step())
+        self.assertEqual(self.jobs.get(good)["state"], "done")
+
+    def test_failure_after_parse_keeps_mineru_time(self):
+        job_id = self.submit("а.doc", "б.doc")
+        self.worker(parse=FakeMinerU(count=1)).step()        # one zip for two files: rentgen raises
+        failed = self.jobs.get(job_id)
+        self.assertEqual((failed["state"], failed["error"]), ("failed", "parse_failed"))
+        self.assertIn("mineru_s", failed["steps"])
+        self.assertFalse(self.job_dir(job_id).exists())
+
+    def test_failed_parse_and_first_file_keep_step_times(self):
+        parse_failed = self.submit("а.doc")
+        self.worker(parse=FakeMinerU(fail=RuntimeError("MinerU exited with code 1"))).step()
+        self.assertIn("mineru_s", self.jobs.get(parse_failed)["steps"])   # MinerU failed itself
+        convert_failed = self.submit("б.doc")
+        with mock.patch.object(jobs_module.core, "convert", side_effect=ValueError("x")):
+            self.worker().step()
+        steps = self.jobs.get(convert_failed)["steps"]
+        self.assertTrue({"mineru_s", "blocks_s", "run_s"} <= set(steps), steps)  # first build failed
+
+    def test_message_has_no_exception_text_and_stderr_gets_the_type(self):
+        job_id = self.submit()
+        self.worker(parse=FakeMinerU(fail=ValueError("Пункт 1: текст документа"))).step()
+        failed = self.jobs.get(job_id)
+        self.assertEqual(failed["message"], MESSAGES["parse_failed"])
+        self.assertNotIn("текст документа", json.dumps(failed, ensure_ascii=False))
+        self.assertIn("WARNING:", self.stderr.getvalue())
+        self.assertIn("ValueError", self.stderr.getvalue())
+        self.assertNotIn("текст документа", self.stderr.getvalue())  # only RuntimeError text goes there
+
+    def flaky_update(self, state, times=1):
+        """Jobs._update fails like a full disk the first times it writes the state 'state'."""
+        real, left = self.jobs._update, [times]
+
+        def update(job_id, cols, where, *args):
+            if cols.get("state") == state and left[0] > 0:
+                left[0] -= 1
+                raise sqlite3.OperationalError("database or disk is full")
+            return real(job_id, cols, where, *args)
+
+        self.jobs._update = update
+
+    def test_failed_final_write_is_repeated_not_left_running(self):
+        for state, fail in (("done", None), ("failed", RuntimeError("MinerU exited with code 1"))):
+            with self.subTest(state=state):
+                job_id = self.submit()
+                worker = self.worker(parse=FakeMinerU(fail=fail))
+                self.flaky_update(state, times=2)
+                self.assertTrue(worker.step())               # the job ran, its last write failed
+                self.assertEqual(self.jobs.get(job_id)["state"], "running")
+                with self.assertRaises(JobRunning):
+                    self.jobs.delete(job_id)
+                self.assertFalse(worker.step())              # repeated: refused again, no new job
+                self.assertEqual(self.jobs.get(job_id)["state"], "running")
+                self.assertFalse(worker.step())              # repeated: written; queue is empty
+                self.assertEqual(self.jobs.get(job_id)["state"], state)
+                self.assertEqual(self.jobs.delete(job_id), "deleted")
+                self.assertIn("settle_failed", [e["event"] for e in self.logs()])
+
+    def test_new_job_waits_until_the_last_one_is_settled(self):
+        first, second = self.submit("а.doc"), self.submit("б.doc")
+        worker = self.worker()
+        self.flaky_update("done")
+        self.assertTrue(worker.step())                       # the first job ran, its write failed
+        self.assertEqual(self.jobs.get(first)["state"], "running")
+        self.assertTrue(worker.step())                       # retried and written, then the next
+        self.assertEqual(self.jobs.get(first)["state"], "done")
+        self.assertEqual(self.jobs.get(second)["state"], "done")
+
+    def test_inputs_removed_right_after_parse(self):
+        job_id = self.submit()
+        worker = self.worker()
+        seen = {}
+        write = jobs_module.write_zip
+
+        def spy(src, dst):
+            seen["inputs"] = (self.job_dir(job_id) / "in").exists()
+            return write(src, dst)
+
+        with mock.patch.object(jobs_module, "write_zip", spy):
+            worker.step()
+        self.assertEqual(seen, {"inputs": False})            # gone before the zip is written
+        self.assertEqual(self.jobs.get(job_id)["state"], "done")
+
+    def test_full_disk_fails_job_without_partial_zip(self):
+        job_id = self.submit()
+        real = zipfile.ZipFile.write
+
+        def full(self_, *args, **kw):
+            real(self_, *args, **kw)
+            raise OSError(28, "No space left on device")
+
+        with mock.patch.object(zipfile.ZipFile, "write", full):
+            self.worker().step()
+        failed = self.jobs.get(job_id)
+        self.assertEqual((failed["state"], failed["error"]), ("failed", "result_failed"))
+        self.assertEqual(failed["message"], MESSAGES["result_failed"])
+        self.assertNotIn("No space left", json.dumps(failed))
+        self.assertFalse(self.job_dir(job_id).exists())       # no result.zip, no result.zip.tmp
+        self.assertIsNone(self.jobs.result_path(job_id))
+
+    def test_zip_is_written_to_temp_and_renamed(self):
+        src, dst = self.tmp / "out", self.tmp / "r" / "result.zip"
+        (src / "а").mkdir(parents=True)
+        (src / "а" / "document.md").write_text("x", encoding="utf-8")
+        dst.parent.mkdir()
+        with mock.patch.object(jobs_module.os, "replace", wraps=jobs_module.os.replace) as rep:
+            jobs_module.write_zip(src, dst)
+        rep.assert_called_once_with(dst.with_name("result.zip.tmp"), dst)
+        self.assertEqual(sorted(p.name for p in dst.parent.iterdir()), ["result.zip"])
+
+    def test_restart_requeues_once_then_fails(self):
+        job_id = self.submit()
+        for attempt, state in ((1, "queued"), (2, "failed")):
+            self.assertEqual(self.jobs.claim(job_id, {"wait_s": 0}), True)
+            (self.job_dir(job_id) / "out" / "договор").mkdir(parents=True)  # half-made result
+            self.jobs.close()                                 # the process dies mid-job
+            self.jobs = Jobs(self.tmp / "data", result_hours=24, max_queue=5)
+            self.jobs.recover()
+            job = self.jobs.get(job_id)
+            self.assertEqual((job["state"], job["attempts"]), (state, attempt))
+        self.assertEqual(self.jobs.get(job_id)["error"], "restarted")
+        self.assertFalse(self.job_dir(job_id).exists())
+        self.assertEqual(self.jobs.list(states=["running"]), [])
+
+    def test_requeued_job_keeps_inputs_and_drops_tails(self):
+        job_id = self.submit()
+        self.jobs.claim(job_id, {})
+        for tail in ("work", "out"):
+            (self.job_dir(job_id) / tail).mkdir()
+        self.jobs.close()
+        self.jobs = Jobs(self.tmp / "data", result_hours=24, max_queue=5)
+        self.jobs.recover()
+        self.assertEqual(sorted(p.name for p in self.job_dir(job_id).iterdir()), ["in"])
+        self.assertTrue(self.worker().step())                 # and it runs to the end
+        self.assertEqual(self.jobs.get(job_id)["state"], "done")
+
+    def test_restart_after_parse_without_inputs(self):
+        lost, zipped = self.submit("а.doc"), self.submit("б.doc")
+        for job_id in (lost, zipped):
+            self.jobs.claim(job_id, {})
+            shutil.rmtree(self.job_dir(job_id) / "in")        # inputs go right after the parse
+        (self.job_dir(zipped) / "result.zip").write_bytes(b"PK")  # renamed, state not yet written
+        self.jobs.close()
+        self.jobs = Jobs(self.tmp / "data", result_hours=24, max_queue=5)
+        self.jobs.recover()
+        self.assertEqual((self.jobs.get(lost)["state"], self.jobs.get(lost)["error"]),
+                         ("failed", "restarted"))
+        self.assertEqual(self.jobs.get(zipped)["state"], "done")
+        self.assertIsNotNone(self.jobs.result_path(zipped))
+
+    def test_recover_leaves_own_running_job(self):
+        job_id = self.submit()
+        self.jobs.claim(job_id, {})
+        self.jobs.recover()                                   # this process's worker holds it
+        self.assertEqual(self.jobs.get(job_id)["state"], "running")
+
+    def test_two_handlers_never_take_one_job(self):
+        job_id = self.submit()
+        other = Jobs(self.tmp / "data", result_hours=24, max_queue=5)
+        self.addCleanup(other.close)
+        self.assertTrue(self.jobs.claim(job_id, {}))
+        self.assertFalse(other.claim(job_id, {}))
+
+    def test_finish_by_lost_owner_is_refused(self):
+        job_id = self.submit()
+        self.jobs.claim(job_id, {})
+        other = Jobs(self.tmp / "data", result_hours=24, max_queue=5)
+        self.addCleanup(other.close)
+        other.recover()                                       # took it for a dead one: queued
+        self.assertFalse(self.jobs.finish(job_id, [], {}))    # the old worker cannot mark it done
+        self.assertEqual(other.get(job_id)["state"], "queued")
+
+    def test_busy_gpu_keeps_job_queued_and_deletable(self):
+        job_id = self.submit()
+        worker = self.worker(gpu=lambda gpus, min_free_mib: None, gpu_wait=3600)
+        self.assertFalse(worker.step())
+        self.assertEqual(self.jobs.get(job_id)["state"], "queued")
+        self.assertEqual(self.jobs.delete(job_id), "deleted")
+        self.assertFalse(worker.step())                       # nothing left to do
+        self.assertEqual(self.parse.calls, [])
+
+    def test_no_free_gpu_past_wait_fails(self):
+        job_id = self.submit()
+        worker = self.worker(gpu=lambda gpus, min_free_mib: None, gpu_wait=3600)
+        self.assertFalse(worker.step())                       # the wait starts at the first check
+        self.jobs._update(job_id, {"gpu_since": time.time() - 7200}, "state = 'queued'")
+        self.assertTrue(worker.step())                        # no clock race: the start is moved back
+        job = self.jobs.get(job_id)
+        self.assertEqual((job["state"], job["error"]), ("failed", "no_free_gpu"))
+        self.assertGreaterEqual(job["steps"]["wait_s"], 0)
+        self.assertFalse(self.job_dir(job_id).exists())
+
+    def test_gpu_check_error_waits(self):
+        job_id = self.submit()
+
+        def broken(gpus, min_free_mib):
+            raise RuntimeError("nvidia-smi unavailable: FileNotFoundError")
+
+        self.assertFalse(self.worker(gpu=broken).step())
+        self.assertEqual(self.jobs.get(job_id)["state"], "queued")
+        self.assertIn("gpu_check_failed", [e["event"] for e in self.logs()])
+
+    def test_gpu_and_settings_reach_mineru(self):
+        self.submit(tier="basic")
+        self.worker(gpu=lambda gpus, min_free_mib: 3, job_timeout=600).step()
+        call = self.parse.calls[0]
+        self.assertEqual((call["tier"], call["gpu"]), ("basic", 3))
+        self.assertTrue(0 < call["timeout"] <= 600)          # what is left of the job's time
+
+    def test_job_timeout_fails(self):
+        job_id = self.submit()
+        self.worker(parse=FakeMinerU(hold=0.05), job_timeout=0.01).step()
+        job = self.jobs.get(job_id)
+        self.assertEqual((job["state"], job["error"]), ("failed", "timeout"))
+        self.assertFalse(self.job_dir(job_id).exists())
+        self.assertEqual(job["message"], MESSAGES["timeout"])
+
+    def fake_clock(self):
+        """jobs.time with a monotonic clock the test moves by hand."""
+        clock = [1000.0]
+        fake = types.SimpleNamespace(time=time.time, monotonic=lambda: clock[0])
+        mock.patch.object(jobs_module, "time", fake).start()
+        return clock
+
+    def test_mineru_killed_at_its_limit_is_timeout(self):
+        job_id = self.submit()
+        clock = self.fake_clock()
+
+        def killed(paths, out_dir, tier, gpu, timeout):
+            clock[0] += timeout
+            raise RuntimeError(f"MinerU timed out after {timeout} s")
+
+        self.worker(parse=killed).step()
+        job = self.jobs.get(job_id)
+        self.assertEqual((job["state"], job["error"]), ("failed", "timeout"))
+        self.assertIn("mineru_s", job["steps"])
+
+    def test_disk_full_after_the_deadline_is_not_timeout(self):
+        job_id = self.submit()
+        clock = self.fake_clock()
+
+        def late_and_full(src, dst):
+            clock[0] += 10 ** 6                               # far past RENTGEN_JOB_TIMEOUT
+            raise OSError(28, "No space left on device")
+
+        with mock.patch.object(jobs_module, "write_zip", late_and_full):
+            self.worker().step()
+        job = self.jobs.get(job_id)
+        self.assertEqual((job["state"], job["error"]), ("failed", "result_failed"))
+
+    def test_text_ocr_picks_reader(self):
+        class VL:
+            def read(self, crops):
+                return {}
+
+        vl = VL()
+        for text_ocr, want in (("paddle-vl", vl.read), ("rapidocr", None)):
+            with self.subTest(text_ocr=text_ocr):
+                self.submit(text_ocr=text_ocr)
+                with mock.patch.object(jobs_module.core, "rentgen", wraps=core.rentgen) as run:
+                    self.worker(vl=vl).step()
+                self.assertEqual(run.call_args.args[3], want)
+
+    def test_logs_have_no_file_names_or_text(self):
+        name = "секретный договор.doc"
+        self.jobs.submit("proj", [self.src(name)])
+        self.worker().step()
+        self.jobs.submit("proj", [self.src(name)])
+        self.worker(parse=FakeMinerU(fail=RuntimeError("Пункт 1"))).step()
+        out = self.stdout.getvalue()
+        for secret in ("секретный", "Пункт 1"):
+            self.assertNotIn(secret, out)
+        events = [e["event"] for e in self.logs()]
+        self.assertIn("job_done", events)
+        self.assertIn("job_failed", events)
+        done = next(e for e in self.logs() if e["event"] == "job_done")
+        self.assertEqual((done["client"], done["pages"]), ("proj", 1))
+        self.assertIn("duration_ms", done)
+
+    def test_submit_checks(self):
+        for names in (["a.exe"], ["a.doc", "a.docx"], ["../a.doc"], ["a\\b.doc"], ["a\x01.doc"],
+                      [".."], []):
+            with self.subTest(names=names), self.assertRaises(ValueError):
+                self.jobs.submit("proj", [(n, self.src(f"u{i}.doc")[1]) for i, n in enumerate(names)])
+        self.assertEqual(list((self.tmp / "data" / "jobs").iterdir()), [])  # nothing left behind
+        with self.assertRaises(ValueError):
+            self.submit(tier="huge")
+        for _ in range(5):
+            self.submit()
+        with self.assertRaises(QueueFull):
+            self.submit()
+
+    def test_delete_running_is_refused(self):
+        job_id = self.submit()
+        self.jobs.claim(job_id, {})
+        with self.assertRaises(JobRunning):
+            self.jobs.delete(job_id)
+        self.assertIsNone(self.jobs.delete("0" * 32))
+
+    def test_list_and_positions(self):
+        a, b, c = self.submit(), self.submit(), self.submit()
+        self.jobs.claim(a, {})
+        listed = {j["id"]: j for j in self.jobs.list()}
+        self.assertEqual([listed[i]["position"] for i in (a, b, c)], [None, 1, 2])
+        self.assertEqual([j["id"] for j in self.jobs.list(states=["queued"])], [b, c])
+        self.assertEqual(self.jobs.list(client="other"), [])
+
+    def test_sweep_removes_orphans(self):
+        job_id = self.submit()
+        orphan, young = (self.tmp / "data" / "jobs" / (c * 32) for c in "fe")
+        orphan.mkdir()
+        young.mkdir()                                         # may be a submit under way
+        hour_ago = time.time() - 3700
+        os.utime(orphan, (hour_ago, hour_ago))
+        self.jobs.sweep()
+        self.assertFalse(orphan.exists())
+        self.assertTrue(young.exists())
+        self.assertTrue((self.job_dir(job_id) / "in" / "f0.doc").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
