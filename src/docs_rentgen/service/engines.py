@@ -18,6 +18,7 @@ from pathlib import Path
 
 OCR_PROMPT = "OCR:"  # PaddleOCR-VL transcription instruction.
 VL_MAX_TOKENS = 1024  # Maximum predicted tokens per crop.
+MINERU_READY_PREFIX = ".ready-"  # Per-tier marker for locally downloaded MinerU models.
 
 
 def free_gpu(gpus=None, min_free_mib=8000, timeout=30) -> int | None:
@@ -79,6 +80,10 @@ def mineru_parse(paths, out_dir, tier, gpu, timeout) -> list[Path]:
     cmd = ["mineru-kit", "parse", *(str(path) for path in paths), "-o", str(out_dir),
            "--tier", tier, "-f", "zip", "--disable-image-analysis"]
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu), MINERU_TELEMETRY_DISABLED="1")
+    home = os.environ.get("MINERU_HOME")
+    marker = Path(home) / f"{MINERU_READY_PREFIX}{tier}" if home else None
+    if marker and marker.is_file() and "HF_HUB_OFFLINE" not in env:
+        env["HF_HUB_OFFLINE"] = "1"
     start = time.monotonic()
     try:
         _mineru_process(cmd, env, timeout)
@@ -88,6 +93,11 @@ def mineru_parse(paths, out_dir, tier, gpu, timeout) -> list[Path]:
     missing = [path.name for path in paths if path.stem not in zips]
     if missing:
         raise RuntimeError(f"MinerU produced no zip for {missing}")
+    if marker and not marker.is_file():
+        try:
+            marker.touch()
+        except OSError as exc:
+            print(f"WARNING: MinerU ready marker could not be created: {exc}", file=sys.stderr)
     return [zips[path.stem] for path in paths]
 
 

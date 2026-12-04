@@ -72,9 +72,93 @@ class EngineTests(unittest.TestCase):
                 process.returncode = 0
                 return process
 
-            with mock.patch.dict(engines.os.environ, {}, clear=True), mock.patch.object(engines.subprocess, "Popen", side_effect=finished):
+            models = root / "models"
+            models.mkdir()
+            with mock.patch.dict(engines.os.environ, {"MINERU_HOME": str(models)}, clear=True), mock.patch.object(engines.subprocess, "Popen", side_effect=finished):
                 self.assertEqual(engines.mineru_parse(sources, root / "out", "fast", 2, 10),
                                  [root / "out" / s.stem / f"{s.stem}.zip" for s in sources])
+            self.assertTrue((models / ".ready-fast").is_file())
+
+    def test_mineru_ready_tier_sets_offline_only_for_matching_tier(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / ".ready-fast").touch()
+            source = root / "input.pdf"
+            zip_path = root / "out" / "input" / "input.zip"
+            zip_path.parent.mkdir(parents=True)
+            zip_path.touch()
+            process = mock.Mock(returncode=0)
+            process.communicate.return_value = ("", "")
+            with (mock.patch.dict(engines.os.environ, {"MINERU_HOME": str(root)}, clear=True),
+                  mock.patch.object(engines.subprocess, "Popen", return_value=process) as popen):
+                engines.mineru_parse([source], root / "out", "fast", 0, 10)
+                self.assertEqual(popen.call_args.kwargs["env"]["HF_HUB_OFFLINE"], "1")
+                engines.mineru_parse([source], root / "out", "accurate", 0, 10)
+                self.assertNotIn("HF_HUB_OFFLINE", popen.call_args.kwargs["env"])
+            self.assertTrue((root / ".ready-accurate").is_file())
+
+    def test_mineru_explicit_offline_value_takes_precedence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / ".ready-fast").touch()
+            source = root / "input.pdf"
+            zip_path = root / "out" / "input" / "input.zip"
+            zip_path.parent.mkdir(parents=True)
+            zip_path.touch()
+            process = mock.Mock(returncode=0)
+            process.communicate.return_value = ("", "")
+            with (mock.patch.dict(engines.os.environ, {"MINERU_HOME": str(root), "HF_HUB_OFFLINE": "0"}, clear=True),
+                  mock.patch.object(engines.subprocess, "Popen", return_value=process) as popen):
+                engines.mineru_parse([source], root / "out", "fast", 0, 10)
+            self.assertEqual(popen.call_args.kwargs["env"]["HF_HUB_OFFLINE"], "0")
+
+    def test_mineru_failure_does_not_create_ready_marker(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "input.pdf"
+            process = mock.Mock(returncode=7)
+            process.communicate.return_value = ("", "failed")
+            with (mock.patch.dict(engines.os.environ, {"MINERU_HOME": str(root)}, clear=True),
+                  mock.patch.object(engines.subprocess, "Popen", return_value=process)):
+                with self.assertRaises(RuntimeError):
+                    engines.mineru_parse([source], root / "out", "fast", 0, 10)
+                process.returncode = 0
+                with self.assertRaisesRegex(RuntimeError, "zip"):
+                    engines.mineru_parse([source], root / "out", "fast", 0, 10)
+            self.assertFalse((root / ".ready-fast").exists())
+
+    def test_mineru_marker_write_failure_warns_without_failing_parse(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "input.pdf"
+            zip_path = root / "out" / "input" / "input.zip"
+            zip_path.parent.mkdir(parents=True)
+            zip_path.touch()
+            process = mock.Mock(returncode=0)
+            process.communicate.return_value = ("", "")
+            with (mock.patch.dict(engines.os.environ, {"MINERU_HOME": str(root)}, clear=True),
+                  mock.patch.object(engines.subprocess, "Popen", return_value=process),
+                  mock.patch.object(engines.Path, "touch", side_effect=OSError("read only")),
+                  mock.patch("sys.stderr", new_callable=io.StringIO) as stderr):
+                self.assertEqual(engines.mineru_parse([source], root / "out", "fast", 0, 10),
+                                 [zip_path])
+            self.assertIn("WARNING:", stderr.getvalue())
+            self.assertFalse((root / ".ready-fast").exists())
+
+    def test_mineru_without_home_keeps_environment_and_creates_no_marker(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "input.pdf"
+            zip_path = root / "out" / "input" / "input.zip"
+            zip_path.parent.mkdir(parents=True)
+            zip_path.touch()
+            process = mock.Mock(returncode=0)
+            process.communicate.return_value = ("", "")
+            with (mock.patch.dict(engines.os.environ, {}, clear=True),
+                  mock.patch.object(engines.subprocess, "Popen", return_value=process) as popen):
+                engines.mineru_parse([source], root / "out", "fast", 0, 10)
+            self.assertNotIn("HF_HUB_OFFLINE", popen.call_args.kwargs["env"])
+            self.assertFalse((root / ".ready-fast").exists())
 
     def test_mineru_failures_and_missing_zip(self):
         with tempfile.TemporaryDirectory() as folder:
