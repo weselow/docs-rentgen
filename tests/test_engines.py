@@ -79,6 +79,23 @@ class EngineTests(unittest.TestCase):
                                  [root / "out" / s.stem / f"{s.stem}.zip" for s in sources])
             self.assertTrue((models / ".ready-fast").is_file())
 
+    def test_mineru_office_only_batch_runs_at_flash(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "input.docx"
+            zip_path = root / "out" / "input" / "input.zip"
+            zip_path.parent.mkdir(parents=True)
+            zip_path.touch()
+            process = mock.Mock(returncode=0)
+            process.communicate.return_value = ("", "")
+            with (mock.patch.dict(engines.os.environ, {"MINERU_HOME": str(root)}, clear=True),
+                  mock.patch.object(engines.subprocess, "Popen", return_value=process) as popen):
+                engines.mineru_parse([source], root / "out", "advanced", 0, 10)
+            cmd = popen.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("--tier") + 1], "flash")
+            self.assertTrue((root / ".ready-flash").is_file())   # marker follows the real tier
+            self.assertFalse((root / ".ready-advanced").exists())
+
     def test_mineru_ready_tier_sets_offline_only_for_matching_tier(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

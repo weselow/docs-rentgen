@@ -697,6 +697,31 @@ class RemoteParseTests(unittest.TestCase):
         self.assertEqual([z.name for z in zips], ["f0.zip", "f1.zip"])
         self.assertTrue(any("rm -rf" in c[-1] for c in commands))   # job removed from server
 
+    def test_mineru_tier_office_only_batch_uses_flash(self):
+        """MinerU accepts office files only at flash; a mixed batch keeps the chosen tier."""
+        self.assertEqual(core.mineru_tier([Path("a.docx"), Path("b.XLSX")], "advanced"), "flash")
+        self.assertEqual(core.mineru_tier([Path("a.docx"), Path("b.pdf")], "advanced"), "advanced")
+        self.assertEqual(core.mineru_tier([Path("a.pdf")], "basic"), "basic")
+
+    def test_remote_parse_office_only_sends_flash(self):
+        work = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
+        commands = []
+
+        def fake_run(cmd, **kw):
+            commands.append(cmd)
+            if cmd[0] == "scp" and cmd[-1] == "out":
+                (work / "out" / "f0").mkdir(parents=True)
+                (work / "out" / "f0" / "f0.zip").write_bytes(b"zip")
+            return ""
+
+        source = work / "a.docx"
+        source.write_bytes(b"data")
+        with mock.patch.object(core, "run", fake_run):
+            core.remote_parse([source], "host", "advanced", 0, work)
+        parse = next(c[-1] for c in commands if "mineru-kit parse" in c[-1])
+        self.assertIn("--tier flash", parse)
+
 
 def office_zip(path, files):
     with zipfile.ZipFile(path, "w") as z:

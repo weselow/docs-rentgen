@@ -16,6 +16,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from docs_rentgen import core
+
 OCR_PROMPT = "OCR:"  # PaddleOCR-VL transcription instruction.
 VL_MAX_TOKENS = 1024  # Maximum predicted tokens per crop.
 MINERU_READY_PREFIX = ".ready-"  # Per-tier marker for locally downloaded MinerU models.
@@ -77,6 +79,7 @@ def mineru_parse(paths, out_dir, tier, gpu, timeout) -> list[Path]:
     the worker decides whether and when to retry the job.
     """
     paths, out_dir = [Path(path) for path in paths], Path(out_dir)
+    tier = core.mineru_tier(paths, tier)  # office-only batch: MinerU accepts flash only
     cmd = ["mineru-kit", "parse", *(str(path) for path in paths), "-o", str(out_dir),
            "--tier", tier, "-f", "zip", "--disable-image-analysis"]
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu), MINERU_TELEMETRY_DISABLED="1")
