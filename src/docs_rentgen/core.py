@@ -755,7 +755,11 @@ class Merger:
         if not lost:
             return []
         scan = pg.info["kind"] != "text_layer"
-        return [line for group in near_groups(lost)
+        # the text layer stays one group, as before; only scans split (the model reads each frame)
+        groups = near_groups(lost) if scan else [lost]
+        if not self.collect:
+            self.uncovered.append({"page": page_no, "words": len(lost)})  # one entry per page
+        return [line for group in groups
                 for line in self.leftover_group(pg, group, free, boxes, page_no, scan)]
 
     def leftover_group(self, pg, group, free, boxes, page_no, scan):
@@ -770,7 +774,6 @@ class Merger:
                 if weakest < VL_BELOW:
                     self.wanted[key] = (page_no, bbox)
             return []
-        self.uncovered.append({"page": page_no, "words": len(group)})
         text = " ".join(t for _, t in group)
         reader = "RapidOCR" if scan else "текстовый слой"
         self.doubt(page_no, bbox, "uncovered", f"текст вне блоков MinerU, слов: {len(group)}",

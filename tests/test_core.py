@@ -311,6 +311,31 @@ class RentgenTests(unittest.TestCase):
         self.assertIn("Печать «Ромашка»", md)
         self.assertNotIn("numbers_differ", self.kinds(report))
 
+    def test_far_apart_groups_on_a_scan_count_one_page(self):
+        ocr = FakeOCR([("Шифр 12-34 лист 5", (45, 120, 300, 135), 0.6),
+                       ("Основной текст блока 250 м", (45, 405, 400, 420), 0.95),
+                       ("Печать организации Ромашка", (40, 650, 300, 665), 0.6)])
+        blocks = [text_block("text", box(40, 400, 420, 440), "Основной текст блока 250 м")]
+        out = self.tmp / "out"
+        report = convert(self.pdf, self.make_zip(blocks), out, ocr)
+        self.assertEqual(len(report["uncovered"]), 1)            # one entry per page, not per group
+        self.assertEqual(report["uncovered"][0]["page"], 1)
+        self.assertIn("страниц с текстом вне разметки: 1", (out / "document.md").read_text(encoding="utf-8"))
+
+    def test_far_apart_text_layer_outside_blocks_is_one_line(self):
+        doc = fitz.open()
+        page = doc.new_page(width=W, height=H)
+        page.insert_text((50, 60), "Native heading 1.25 " * 3)
+        page.insert_text((50, 700), "Native footer 3.50 " * 3)
+        doc.save(self.pdf)
+        doc.close()
+        out = self.tmp / "out"
+        report = convert(self.pdf, self.make_zip([]), out, FakeOCR([]))
+        md = (out / "document.md").read_text(encoding="utf-8")
+        self.assertEqual(md.count("Вне разметки MinerU"), 1)     # as in main: one line per page
+        self.assertEqual(len(report["uncovered"]), 1)
+        self.assertEqual(len([r for r in report["review"] if r["kind"] == "uncovered"]), 1)
+
     def test_text_outside_blocks_across_a_block_stays_rapidocr(self):
         ocr = FakeOCR([("Шифр 12-34", (45, 120, 300, 135), 0.6)])
         blocks = [text_block("text", box(280, 100, 420, 150), "x")]   # beside the line, but over its frame
