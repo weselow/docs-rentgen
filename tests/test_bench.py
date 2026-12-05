@@ -1,13 +1,17 @@
 """Pure functions of the OCR comparison bench (bench/metrics.py)."""
 from __future__ import annotations
 
+import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # bench/ lives next to tests/
 
-from bench import build, metrics  # noqa: E402
+from bench import build, files, metrics, score  # noqa: E402
 
 
 class NormalizeTests(unittest.TestCase):
@@ -187,6 +191,61 @@ class RebuildTests(unittest.TestCase):
         rows, lost = build.merge_references([self.item(2, box)], rows, [])
         self.assertEqual(len(lost), 1)
         self.assertFalse(rows[0]["checked"])
+
+
+class ThresholdTests(unittest.TestCase):
+    """bench/score.py: combo at several thresholds (sent_to_vl, combo_seconds, level_table)."""
+
+    RAPID = {"1": {"id": "1", "text": "тскст", "conf": 0.5},   # unsure, VL reads it right
+             "2": {"id": "2", "text": "дом", "conf": 0.9},     # sure, VL reads it wrong
+             "3": {"id": "3", "text": "река", "conf": 0.5},    # unsure, no VL answer
+             "4": {"id": "4", "text": "АССОЦИАЦИЯ", "conf": 0.5}}  # unsure, VL invents
+    VL = {"1": {"id": "1", "text": "текст"}, "2": {"id": "2", "text": "дым"},
+          "3": {"id": "3", "text": None}, "4": {"id": "4", "text": "ACCOUMAFFR"}}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = mock.patch.dict(os.environ, {files.DATA_ENV: self.tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.results = Path(self.tmp.name) / "results"
+        self.results.mkdir()
+
+    def write_meta(self, engine, seconds, pages):
+        (self.results / f"a-{engine}.meta.json").write_text(
+            json.dumps({"seconds": seconds, "pages": pages}), encoding="utf-8")
+
+    def test_sent_to_vl_counts_blocks_below_threshold_with_an_answer(self):
+        self.assertEqual(score.sent_to_vl(self.RAPID, self.VL, 0.85), (2, 1))  # 1 and 4; 4 rejected
+        self.assertEqual(score.sent_to_vl(self.RAPID, self.VL, 1.01), (3, 1))  # 2 joins; 3 has no answer
+
+    def test_combo_seconds_adds_share_of_vl_time_to_rapidocr(self):
+        self.write_meta("rapid", 20, 2)
+        self.write_meta("vl", 40, 2)
+        self.assertEqual(score.combo_seconds("a", 0.5), "20,0")  # 10 + 0.5 * 20
+        self.assertEqual(score.combo_seconds("a", 0), "10,0")
+
+    def test_combo_seconds_without_meta_is_a_dash(self):
+        self.write_meta("rapid", 20, 2)
+        self.assertEqual(score.combo_seconds("a", 0.5), "—")  # no VL time measured
+
+    def test_level_table_has_a_row_per_threshold(self):
+        files.write_jsonl(self.results / "a-rapid.jsonl", self.RAPID.values())
+        files.write_jsonl(self.results / "a-vl.jsonl", self.VL.values())
+        refs, tsv = {"1": "текст", "2": "дом"}, []
+        lines = score.level_table("a", refs, tsv)
+        self.assertEqual(lines[0], score.LEVEL_HEAD)
+        rows = [line.split(" | ") for line in lines[1:]]
+        self.assertEqual([r[0] for r in rows], ["| 0,85", "| 0,90", "| 0,95", "| все блоки"])
+        self.assertEqual([r[1] for r in rows], ["2/4", "2/4", "3/4", "3/4"])  # block 2 at 0.9
+        self.assertEqual(rows[0][3], "0,00%")  # VL fixed block 1, block 2 stays RapidOCR
+        self.assertNotEqual(rows[2][3], "0,00%")  # at 0.95 «дым» replaces «дом»
+        self.assertEqual(len(tsv), len(score.THRESHOLDS) * len(refs))
+
+    def test_level_table_without_vl_answers_is_empty(self):
+        files.write_jsonl(self.results / "a-rapid.jsonl", self.RAPID.values())
+        self.assertEqual(score.level_table("a", {"1": "текст"}, []), [])
 
 
 if __name__ == "__main__":
