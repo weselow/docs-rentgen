@@ -261,6 +261,61 @@ class RentgenTests(unittest.TestCase):
         self.assertIn("| table | 1 |", review)                        # summary by kind
         self.assertIn("| uncovered | 1 |", review)
 
+    def leftover_ocr(self, conf=0.6):
+        return FakeOCR([("Отбор: 1,20", (45, 405, 300, 420), 0.95),             # in a block, sure
+                        ("Печать организации Ромашка", (40, 170, 300, 185), conf)])   # in no block
+
+    def test_unsure_text_outside_blocks_goes_to_block_reader(self):
+        ocr, seen = self.leftover_ocr(), {}
+        blocks = [text_block("text", box(40, 400, 400, 440), ": 7")]
+
+        def reader(crops):
+            seen.update(crops)
+            return {k: "Печать организации «Ромашка»" for k in crops}
+
+        out, z, cache = self.tmp / "out", self.make_zip(blocks), {}
+        (texts,) = read_blocks([(self.pdf, z, cache)], reader, ocr)
+        report = convert(self.pdf, z, out, ocr, block_text=texts, lines_cache=cache)
+        (key,) = seen                                  # only the frame outside blocks: the block is sure
+        self.assertTrue(key.split("_", 1)[1].startswith("left_"))   # after the file index; no block_key or img_ key
+        md = (out / "document.md").read_text(encoding="utf-8")
+        self.assertIn("Вне разметки MinerU (стр. 1):** Печать организации «Ромашка»", md)
+        self.assertNotIn("Печать организации Ромашка", md)       # the VL reading replaces RapidOCR
+        self.assertIn("PaddleOCR-VL", md)                        # the head names the second model
+        (row,) = report["review"]
+        self.assertEqual(row["kind"], "uncovered")               # the doubt stays
+        self.assertEqual(row["readings"]["RapidOCR"], "Печать организации Ромашка")
+        self.assertEqual(ocr.calls, 1)
+
+    def test_sure_text_outside_blocks_is_not_sent_to_reader(self):
+        ocr, seen = self.leftover_ocr(0.95), {}
+        z, cache = self.make_zip([]), {}
+        read_blocks([(self.pdf, z, cache)], lambda crops: seen.update(crops) or {}, ocr)
+        self.assertEqual(seen, {})
+
+    def test_text_layer_outside_blocks_is_not_sent_to_reader(self):
+        doc = fitz.open()
+        doc.new_page(width=W, height=H).insert_text((50, 60), "Native heading 1.25 " * 5)
+        doc.save(self.pdf)
+        doc.close()
+        z = self.make_zip([])
+        (texts,) = read_blocks([(self.pdf, z, {})], lambda crops: self.fail("asked"), FakeOCR([]))
+        self.assertEqual(texts, {})
+
+    def test_cut_text_outside_blocks_keeps_rapidocr(self):
+        ocr = self.leftover_ocr()
+        out, z, cache = self.tmp / "out", self.make_zip([]), {}
+        (texts,) = read_blocks([(self.pdf, z, cache)], lambda crops: {k: None for k in crops}, ocr)
+        report = convert(self.pdf, z, out, ocr, block_text=texts, lines_cache=cache)
+        md = (out / "document.md").read_text(encoding="utf-8")
+        self.assertIn("Вне разметки MinerU (стр. 1):** Печать организации Ромашка", md)
+        (row,) = report["review"]
+        self.assertEqual(row["kind"], "uncovered, vl_rejected")
+        self.assertIn("оборван на пределе длины", row["reason"])
+
+    def test_vl_rejected_summary_covers_cut_answers_too(self):
+        self.assertIn("обрыв", core.KIND_RU["vl_rejected"])   # a cut answer lands here too
+
     def test_cut_scan_block_keeps_rapidocr_and_is_a_doubt(self):
         ocr = self.vl_ocr()
         z = self.make_zip(self.vl_blocks())
@@ -562,7 +617,7 @@ class RentgenTests(unittest.TestCase):
             reports = list(core.rentgen(files, out, parse, read, self.vl_ocr()))
         (f0, _), (f1, _) = files
         self.assertEqual(calls[0], [f0, f1])                            # one parse, disk paths
-        self.assertEqual([k[:2] for k in calls[1]], ["0_", "0_", "1_"])  # one read for both files
+        self.assertEqual([k[:2] for k in calls[1]], ["0_", "0_", "1_", "1_"])  # one read for both files; "1_": the late block and the unsure line outside blocks
         self.assertEqual([r["source"] for r in reports], ["отчёт.pdf", "смета.pdf"])  # files' order
         self.assertEqual((reports[0]["counts"]["mineru"], "mineru" in reports[1]["counts"]),
                          (1, False))                                    # each file gets its own zip

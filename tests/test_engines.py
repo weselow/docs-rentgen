@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from docs_rentgen.service import engines
+from docs_rentgen.service import engines, jobs
 
 
 class EngineTests(unittest.TestCase):
@@ -282,6 +282,7 @@ class OllamaTests(unittest.TestCase):
                          "done_reason": "length" if cut else "stop"}
 
         self.reply = reply
+        self.vl = engines.OllamaVL(self.vl.url, "vision:latest", threads=2, timeout=1, log=jobs.log)  # as in __main__
         with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
             got = self.vl.read({"0_cut": b"cut", "0_whole": b"whole"})
         self.assertEqual(got, {"0_cut": None, "0_whole": "half of the text"})   # None: the cut one is rejected
