@@ -42,6 +42,7 @@ MESSAGES = {  # the only text of a failed job's message: one fixed phrase per er
     "restarted": "Сервис перезапустился во время задания",
 }
 JOB_ID = re.compile(r"[0-9a-f]{32}")  # secrets.token_hex(16)
+STAMP = "%Y-%m-%dT%H:%M:%SZ"  # created, started and the other times of a job: UTC, whole seconds
 SWEEP_AGE = 3600  # s; a folder without a record younger than this may be a submit in progress
 BAD_NAME = re.compile(r"[\\/\x00-\x1f\x7f]")  # path separators and control characters
 SCHEMA = """
@@ -93,7 +94,12 @@ def now():
 
 
 def iso(moment):
-    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return moment.strftime(STAMP)
+
+
+def unix(stamp):
+    """An ISO time of iso() as unix time."""
+    return datetime.strptime(stamp, STAMP).replace(tzinfo=timezone.utc).timestamp()
 
 
 def check_files(files):
@@ -475,10 +481,11 @@ class Worker:
         if not since:
             return False  # empty queue, or the job was deleted meanwhile
         gpu = self._free_gpu()
-        waited = time.time() - since
-        if gpu is None and waited <= self.settings.gpu_wait:
+        gpu_waited = time.time() - since  # RENTGEN_GPU_WAIT counts from the first GPU check only
+        if gpu is None and gpu_waited <= self.settings.gpu_wait:
             return False
-        steps = {"wait_s": round(waited)}
+        waited = time.time() - unix(job["created"])  # the whole queue, the GPU wait included
+        steps = {"wait_s": int(waited)}  # whole seconds, as created and started are
         if gpu is None:
             if self.jobs.fail(job["id"], "no_free_gpu", MESSAGES["no_free_gpu"], steps):
                 log("job_failed", job=job["id"], client=job["client"], state="failed",
