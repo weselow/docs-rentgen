@@ -613,7 +613,9 @@ def crop_png(page, bbox, dpi, pad=3):
     """PNG of a block: bbox is normalised to the displayed page; pad in points."""
     w, h = page.rect.width, page.rect.height
     rect = fitz.Rect(bbox[0] * w - pad, bbox[1] * h - pad, bbox[2] * w + pad, bbox[3] * h + pad)
-    rect = (rect & page.rect) * page.derotation_matrix
+    rect = rect & page.rect  # get_pixmap clip is in displayed (rotated) coordinates: no derotation
+    if rect.is_empty:
+        return None
     return page.get_pixmap(dpi=dpi, clip=rect, colorspace=fitz.csRGB, alpha=False).tobytes("png")
 
 
@@ -626,7 +628,13 @@ def block_crops(pdf, mineru_zip, ocr, dpi=240, lines_cache=None):
             z.extractall(tmp)
         probe = Merger(pdf, Path(tmp), None, ocr, dpi, collect=True, lines_cache=lines_cache)
         probe.merge()
-        crops = {k: crop_png(probe.doc[n - 1], bbox, dpi) for k, (n, bbox) in probe.wanted.items()}
+        crops = {}
+        for k, (n, bbox) in probe.wanted.items():
+            png = crop_png(probe.doc[n - 1], bbox, dpi)
+            if png is None:
+                print(f"WARNING: block {k} is outside page {n}, skipped", file=sys.stderr)
+                continue
+            crops[k] = png
         probe.doc.close()
     return crops
 
