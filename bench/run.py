@@ -21,11 +21,10 @@ import yaml
 
 from bench.files import data_dir, read_jsonl, write_jsonl
 from docs_rentgen import core
-from docs_rentgen.ocr import model_dir
+from docs_rentgen.ocr import rapid_params
 from docs_rentgen.service.engines import OllamaVL
 
 DPI = 240  # pages for RapidOCR and crops for the VLM, as in docs-rentgen
-VL_PAD_PT = 6 * 72 / DPI  # 6 px margins around a crop
 VL_MODEL = "hf.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF"  # the service default
 VL_THREADS, VL_BUDGET = 8, 3600  # parallel requests; s for the whole set
 V6_DIR = "models/pp-ocrv6-medium-cyrillic"
@@ -43,24 +42,18 @@ def v6_keys(model):
 
 
 def v6_engine():
-    """RapidOCR with docs-rentgen's settings (docs_rentgen/ocr.py), PP-OCRv6 recognition."""
+    """RapidOCR with docs-rentgen's settings (ocr.rapid_params), PP-OCRv6 recognition."""
     from rapidocr import RapidOCR
-    from rapidocr.utils.typings import LangRec, ModelType, OCRVersion
+    from rapidocr.utils.typings import LangRec
     model = data_dir() / V6_DIR
     if not (model / "inference.onnx").is_file():
         sys.exit(f"нет модели {model / 'inference.onnx'}: скачайте её (bench/README.md)")
-    root = model_dir()
-    root.mkdir(parents=True, exist_ok=True)
-    return RapidOCR(params={
-        "Rec.lang_type": LangRec.CYRILLIC, "Rec.model_path": str(model / "inference.onnx"),
-        "Rec.rec_keys_path": str(v6_keys(model)), "Rec.rec_img_shape": V6_SHAPE,
-        "Det.ocr_version": OCRVersion.PPOCRV4, "Det.model_type": ModelType.MOBILE,
-        "Global.text_score": 0.0, "Det.mean": [0.485, 0.456, 0.406],
-        "Det.std": [0.229, 0.224, 0.225], "Det.limit_side_len": 1600, "Det.limit_type": "max",
-        "Rec.rec_batch_num": 1, "Global.use_cls": False, "Global.log_level": "warning",
-        "Global.max_side_len": 4000, "EngineConfig.onnxruntime.intra_op_num_threads": 4,
-        "EngineConfig.onnxruntime.inter_op_num_threads": 1, "Global.model_root_dir": str(root),
-    })
+    params = rapid_params()
+    for k in ("Rec.ocr_version", "Rec.model_type"):  # the model comes from a file, not a version
+        del params[k]
+    params.update({"Rec.lang_type": LangRec.CYRILLIC, "Rec.model_path": str(model / "inference.onnx"),
+                   "Rec.rec_keys_path": str(v6_keys(model)), "Rec.rec_img_shape": V6_SHAPE})
+    return RapidOCR(params=params)
 
 
 def pages_of(items):
@@ -92,7 +85,7 @@ def run_vl(items):
     for (pdf, page_no), its in pages:
         with fitz.open(data_dir() / pdf) as doc:
             for it in its:
-                png = core.crop_png(doc[page_no - 1], it["bbox"], DPI, pad=VL_PAD_PT)
+                png = core.crop_png(doc[page_no - 1], it["bbox"], DPI)  # default pad, as read_blocks
                 if png is not None:
                     crops[it["id"]] = png
     vl = OllamaVL(url, os.environ.get("BENCH_VL_MODEL") or VL_MODEL, threads=VL_THREADS,

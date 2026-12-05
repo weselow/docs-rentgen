@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # bench/ lives next to tests/
 
-from bench import metrics  # noqa: E402
+from bench import build, metrics  # noqa: E402
 
 
 class NormalizeTests(unittest.TestCase):
@@ -93,6 +93,34 @@ class SummaryTests(unittest.TestCase):
     def test_summary_treats_missing_answer_as_empty(self):
         s = metrics.summary({"1": "абвг"}, {})
         self.assertEqual(s["cer"], 1)
+
+
+class ReferenceKeyTests(unittest.TestCase):
+    def rec(self, page, bbox, text="т"):
+        return {"source": "ocr", "page": page, "bbox": bbox, "text": text}
+
+    def test_block_id_does_not_depend_on_its_place_in_the_answer(self):
+        a, b = self.rec(1, [0.1, 0.1, 0.5, 0.2]), self.rec(1, [0.1, 0.3, 0.5, 0.4])
+        first = {i["id"]: i["bbox"] for i in build.scan_items("a0", [a, b])}
+        # a new block before them shifts every position in the answer
+        extra = self.rec(1, [0.1, 0.5, 0.5, 0.6])
+        second = {i["id"]: i["bbox"] for i in build.scan_items("a0", [extra, a, b])}
+        self.assertEqual({k: v for k, v in second.items() if v != extra["bbox"]}, first)
+
+    def test_blocks_with_the_same_box_get_different_ids(self):
+        r = self.rec(1, [0.1, 0.1, 0.5, 0.2])
+        ids = [i["id"] for i in build.scan_items("a0", [r, dict(r)])]
+        self.assertEqual(len(set(ids)), 2)
+
+    def test_rebuild_keeps_checked_references_and_reports_the_lost(self):
+        items = [{"id": "x", "draft": "новый x"}, {"id": "y", "draft": "новый y"}]
+        old = [{"id": "x", "text": "сверено", "checked": True},
+               {"id": "gone", "text": "пропало", "checked": True},
+               {"id": "draft-only", "text": "черновик", "checked": False}]
+        refs, lost = build.merge_references(items, old)
+        self.assertEqual(refs, [{"id": "x", "text": "сверено", "checked": True},
+                                {"id": "y", "text": "новый y", "checked": False}])
+        self.assertEqual([r["id"] for r in lost], ["gone"])  # a checked one with no block now
 
 
 if __name__ == "__main__":

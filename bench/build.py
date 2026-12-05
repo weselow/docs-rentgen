@@ -9,6 +9,7 @@ The service key comes from RENTGEN_KEY; the job is deleted on the service after 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -44,9 +45,9 @@ def parse_on_service(pdfs, server, out):
     if not key:
         sys.exit(f"нет ключа сервиса: задайте {core.KEY_ENV}")
     client = core.Client(server, key)
-    job = core.wait_job(client, client.submit(pdfs, {"tier": "advanced",
-                                                     "text_ocr": "paddle-vl"}))
+    job = client.submit(pdfs, {"tier": "advanced", "text_ocr": "paddle-vl"})
     try:
+        job = core.wait_job(client, job)
         if job["state"] != "done":
             sys.exit(core.job_error(job))
         core.unpack(client, job["id"], out)
@@ -57,12 +58,32 @@ def parse_on_service(pdfs, server, out):
 
 def scan_items(name, records):
     """Set A blocks of one PDF: scan text blocks with a box, the service's text as a draft."""
-    items = []
-    for n, r in enumerate(records):
+    items, seen = [], {}
+    for r in records:
         if r.get("source") in SCAN_SOURCES and r.get("bbox"):
-            items.append({"id": f"{name}-p{r['page']}-{n}", "pdf": f"a/pdf/{name}.pdf",
-                          "page": r["page"], "bbox": r["bbox"], "draft": r["text"]})
+            key = block_key(name, r["page"], r["bbox"])
+            seen[key] = seen.get(key, 0) + 1  # two blocks in one box: told apart by order
+            items.append({"id": key if seen[key] == 1 else f"{key}-{seen[key]}",
+                          "pdf": f"a/pdf/{name}.pdf", "page": r["page"], "bbox": r["bbox"],
+                          "draft": r["text"]})
     return items
+
+
+def block_key(name, page, bbox):
+    """Id of a block from its page and box (not from its place in the answer): the same block
+    keeps its id when the set is rebuilt. The box is rounded to 0.1% of the page."""
+    box = ",".join(f"{v:.3f}" for v in bbox)
+    return f"{name}-p{page}-{hashlib.sha1(box.encode()).hexdigest()[:8]}"
+
+
+def merge_references(items, old):
+    """(rows for reference.jsonl, checked old rows with no block now). A block with an old row
+    keeps it (the checked text); a new one gets the draft, unchecked."""
+    have = {r["id"]: r for r in old}
+    rows = [have.get(it["id"]) or {"id": it["id"], "text": it["draft"], "checked": False}
+            for it in items]
+    ids = {it["id"] for it in items}
+    return rows, [r for r in old if r.get("checked") and r["id"] not in ids]
 
 
 def build_a(sources, server):
@@ -79,11 +100,13 @@ def build_a(sources, server):
             shutil.copyfile(Path(tmp) / pdf.stem / "mineru.zip", root / "a" / f"{pdf.stem}.zip")
     write_jsonl(root / "a" / "items.jsonl", items)
     ref_path = root / "a" / "reference.jsonl"
-    if ref_path.exists():
-        print(f"{ref_path} уже есть: не трогаю (сверенные эталоны)", flush=True)
-    else:
-        write_jsonl(ref_path, [{"id": it["id"], "text": it["draft"], "checked": False}
-                               for it in items])
+    rows, lost = merge_references(items, read_jsonl(ref_path))
+    write_jsonl(ref_path, rows)
+    if lost:
+        write_jsonl(root / "a" / "reference.lost.jsonl", lost)
+        print(f"ВНИМАНИЕ: {len(lost)} сверенных эталонов без блока в новой сборке, "
+              f"сохранены в a/reference.lost.jsonl: {', '.join(r['id'] for r in lost)}",
+              flush=True)
     print(f"Набор А: {len(pdfs)} файлов, {len(items)} блоков", flush=True)
 
 

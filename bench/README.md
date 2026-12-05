@@ -35,13 +35,14 @@
    RENTGEN_KEY=<ключ> python -m bench.build a --server http://gpu-host:8080
    python -m bench.build sheets   # a/review/NN.png и NN.txt — вырезки и черновики для сверки
    ```
-   Ключ лучше загрузить в переменную заранее, а не писать в команде. Задание на сервисе удаляется сразу после загрузки результата. Уже сверенный `a/reference.jsonl` повторная сборка не трогает.
+   Ключ лучше загрузить в переменную заранее, а не писать в команде. Задание на сервисе удаляется сразу после загрузки результата. Номер блока в `a/reference.jsonl` берётся из страницы и рамки, а не из места в ответе, поэтому при повторной сборке сверенные эталоны остаются при своих блоках. Сверенные эталоны, для которых блока больше нет, переносятся в `a/reference.lost.jsonl`, и сборка перечисляет их на экране.
 4. Ответы движков, каждый в `results/<набор>-<движок>.jsonl`:
    ```bash
    python -m bench.run b rapid
    python -m bench.run b v6
    BENCH_OLLAMA_URL=http://gpu-host:11434 python -m bench.run b vl
    ```
+   Ollama как служба на машине: адрес `http://gpu-host:11434`, если порт открыт. Ollama из профиля `ollama` в docker-compose портов наружу не открывает (виден только контейнеру `rentgen`): узнайте адрес контейнера на машине (`docker inspect -f "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}" <контейнер ollama>`), поднимите ssh-туннель `ssh -L 11434:<адрес контейнера>:11434 gpu-host` и задайте `BENCH_OLLAMA_URL=http://localhost:11434`. Запасной путь: временно открыть порт в локальном `docker-compose.override.yml` (в git его нет).
    То же для `a`.
 5. Счёт: `python -m bench.score`. Таблица — на экран и в `results/summary.md`, по блокам — в `results/<набор>-blocks.tsv`.
 
