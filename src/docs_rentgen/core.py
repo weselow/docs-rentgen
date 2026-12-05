@@ -1,15 +1,20 @@
-"""PDF, pictures, office files -> page-addressed Markdown: MinerU on the GPU server + local OCR.
+"""PDF, pictures, office files -> page-addressed Markdown with a list of doubts to check.
 
-MinerU 4.3 lays out the page and reads tables with its VLM well, but its line OCR
+The command sends the files to the docs-rentgen service (docs/SERVICE.md) as one job
+(--server; the client key comes from RENTGEN_KEY), waits and unpacks the result zip into
+the output folder, a folder per file. The service runs this module's pipeline next to the
+GPU: MinerU 4.3 lays out the page and reads tables with its VLM well, but its line OCR
 knows only Chinese/English: Cyrillic text on scans comes back as ": 3". So:
 - text blocks with no native text layer underneath are re-read by RapidOCR
   (the Cyrillic PP-OCRv5 model); blocks where it is unsure go to
-  PaddleOCR-VL on the same server (vlocr.py), unless that reading looks invented;
+  PaddleOCR-VL, unless that reading looks invented;
 - numbers in every table are checked against an independent reading
   (native words or OCR lines inside the table box);
 - text that MinerU left out of every block is appended to its page;
 - chart "data" guessed by the VLM is dropped, charts and images become links.
-Sources are read only. Server setup: README.md of docs-rentgen.
+Without the service, --mineru-zip assembles the folder of one file from a MinerU zip
+that is already made (RapidOCR only: nothing here reads blocks with PaddleOCR-VL).
+Sources are read only.
 """
 from __future__ import annotations
 
@@ -19,30 +24,31 @@ import bisect
 import collections
 import contextlib
 import html
+import http.client
 import json
 import os
 import re
 import secrets
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
-
-from importlib import resources
 
 import pymupdf as fitz
 
 from .ocr import OCR, page_info, render, sha256
 
-HOST_ENV = "RENTGEN_HOST"  # user@server with MinerU; no default: the server is yours
-REMOTE_HOME = "mineru"  # ~/mineru on the server: .venv with MinerU, models in ~/.mineru
-REMOTE_ENV = ("MINERU_TELEMETRY_DISABLED=1 HF_HUB_OFFLINE=1 "
-              "VLLM_USE_FLASHINFER_SAMPLER=0")  # FlashInfer sampler needs nvcc, absent there
-MIN_FREE_MIB = 8000
+KEY_ENV = "RENTGEN_KEY"  # the client key of the service; its address is --server, no variable
+POLL_S = 5      # s between two looks at the job's state
+POLL_FAILS = 3  # state requests without an answer in a row: the service is gone
+TIMEOUT_S = 60  # s per request: to connect, and for every piece of the answer
+STATE_RU = {"queued": "в очереди", "running": "в работе", "done": "готово",
+            "failed": "ошибка", "deleted": "удалено"}  # the states of docs/SERVICE.md
 VL_BELOW = 0.85  # PaddleOCR-VL re-reads a scan block whose weakest RapidOCR line is below this
 VERSION = 1
 
@@ -67,98 +73,260 @@ SUSPECT_RU = {"foreign letters": "чужие буквы",
               "Latin where RapidOCR reads Cyrillic": "латиница там, где RapidOCR читает кириллицу"}
 
 
-# --- remote MinerU -------------------------------------------------------
-
-def run(cmd, **kw):
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                         errors="replace", **kw)
-    if res.returncode:
-        raise RuntimeError(f"{' '.join(map(str, cmd[:3]))}… exit {res.returncode}\n"
-                           f"{(res.stdout + res.stderr)[-3000:]}")
-    return res.stdout
+# --- the service (docs/SERVICE.md) ---------------------------------------
 
 
-def ssh(host, command, **kw):
-    return run(["ssh", "-o", "BatchMode=yes", host, command], **kw)
+class ServiceError(Exception):
+    """The run cannot go on; the text is for the user and never holds the key."""
 
 
-def remote_vl(crops, host, gpu, work):
-    """Read text-block crops {name: png} with PaddleOCR-VL on the server (vlocr.py).
-    The job folder with the crops is deleted afterwards, like the MinerU one."""
-    job = f"{REMOTE_HOME}/jobs/{time.strftime('%Y%m%d-%H%M%S')}-vl-{secrets.token_hex(3)}"
-    up = work / "vl"
-    (up / "crops").mkdir(parents=True)
-    for name, png in crops.items():
-        (up / "crops" / f"{name}.png").write_bytes(png)
-    (up / "vlocr.py").write_bytes(resources.files(__package__).joinpath("vlocr.py").read_bytes())
-    gpu = pick_gpu(host) if gpu == "auto" else int(gpu)
-    print(f"PaddleOCR-VL on {host}, GPU {gpu}: {len(crops)} block(s)", flush=True)
-    try:
-        ssh(host, f"mkdir -p {job}")
-        run(["scp", "-q", "-r", "vlocr.py", "crops", f"{host}:{job}/"], cwd=up)
-        print(ssh(host, f"cd {REMOTE_HOME} && . .venv/bin/activate && cd ~ && "
-                        f"CUDA_VISIBLE_DEVICES={gpu} python {job}/vlocr.py "
-                        f"{job}/crops {job}/out.json").strip(), flush=True)
-        run(["scp", "-q", f"{host}:{job}/out.json", "out.json"], cwd=up)
-    finally:
+class Unavailable(ServiceError):
+    """No answer from the service: connection, name, timeout, a 5xx. Worth another look."""
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A 30x is never followed: urllib would send the key to wherever Location points."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
+class Client:
+    """The service for one run. The key is used in request() alone, in the Authorization
+    header: it gets into no message, no exception and onto no screen (so no dataclass:
+    its repr would show the key)."""
+
+    def __init__(self, address, key):
+        self.address, self.key = address.rstrip("/"), key
+
+    def submit(self, files, fields):
+        """POST /jobs with all the files: the new job {"id", "state", "position"}."""
+        body, boundary = multipart(files, fields)
+        return self.job(self.ask("POST", "/jobs", body, f"multipart/form-data; boundary={boundary}"))
+
+    def state(self, job_id):
+        """GET /jobs/{id}."""
+        return self.job(self.ask("GET", f"/jobs/{job_id}"))
+
+    def result(self, job_id, path):
+        """GET /jobs/{id}/result: the zip is written to the file path piece by piece."""
+        self.call(self.request("GET", f"/jobs/{job_id}/result"), save=path)
+
+    def job(self, answer):
+        """The answer as a job of docs/SERVICE.md: with an id and one of its states."""
+        if not isinstance(answer.get("id"), str) or not answer["id"] \
+                or answer.get("state") not in STATE_RU:
+            raise ServiceError(f"Сервис {self.address} ответил тем, что не похоже на задание "
+                               f"(id={answer.get('id')!r}, state={answer.get('state')!r})")
+        return answer
+
+    def ask(self, method, path, body=None, content_type=None):
+        """A request whose answer must be a JSON object."""
+        data = self.call(self.request(method, path, body, content_type))
         try:
-            ssh(host, f"rm -rf {job}")
-        except RuntimeError as exc:
-            print(f"WARNING: remove {host}:~/{job} by hand: {exc}", file=sys.stderr)
-    return json.loads((up / "out.json").read_text(encoding="utf-8"))
+            answer = json.loads(data)
+        except ValueError:
+            answer = None
+        if not isinstance(answer, dict):
+            raise ServiceError(f"Сервис {self.address} ответил на {method} {path} не JSON: "
+                               "это не сервис docs-rentgen или между ними другой сервер")
+        return answer
+
+    def request(self, method, path, body=None, content_type=None):
+        """A ready request; the key goes into its header here and nowhere else."""
+        headers = {"Authorization": f"Bearer {self.key}"}
+        if content_type:
+            headers["Content-Type"] = content_type
+        return urllib.request.Request(self.address + path, data=body, method=method,
+                                      headers=headers)
+
+    def call(self, request, save=None):
+        """Sends the request. Returns the body of the answer, or None when it is written to
+        the file save. Unavailable: no answer, worth another try. ServiceError: the service
+        refused, with its message."""
+        try:
+            with OPENER.open(request, timeout=TIMEOUT_S) as answer:
+                if save is None:
+                    return answer.read()
+                with open(save, "wb") as f:
+                    shutil.copyfileobj(answer, f)
+                return None
+        except urllib.error.HTTPError as exc:
+            raise refused(exc, self.address) from None
+        except (OSError, http.client.HTTPException) as exc:  # URLError wraps the first kind
+            raise Unavailable(f"Сервис {self.address} недоступен: "
+                              f"{getattr(exc, 'reason', exc)}") from exc
 
 
-def pick_gpu(host):
-    rows = ssh(host, "nvidia-smi --query-gpu=index,memory.used,memory.total "
-                     "--format=csv,noheader,nounits")
-    free = sorted(((int(t) - int(u), int(i)) for i, u, t in
-                   (r.split(",") for r in rows.strip().splitlines())), reverse=True)
-    if not free or free[0][0] < MIN_FREE_MIB:
-        raise RuntimeError(f"No GPU with {MIN_FREE_MIB} MiB free on {host}: {rows}")
-    return free[0][1]
+def multipart(files, fields):
+    """The multipart/form-data body of POST /jobs and its boundary: the fields first, then
+    the files, each under its own name."""
+    boundary = "----docs-rentgen" + secrets.token_hex(16)
+    parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
+             .encode() for name, value in fields.items()]
+    for path in files:
+        name = path.name.replace("\\", "\\\\").replace('"', '\\"')  # a quoted-string of RFC 7578
+        parts += [f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+                  f'filename="{name}"\r\nContent-Type: application/octet-stream\r\n\r\n'
+                  .encode("utf-8"), path.read_bytes(), b"\r\n"]
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), boundary
 
+
+def answer_of(exc):
+    """The JSON {"error", "message"} the service sent with an error status, or {}."""
+    try:
+        answer = json.loads(exc.read() or b"")
+    except (OSError, ValueError):  # not JSON, or the body no longer comes
+        return {}
+    return answer if isinstance(answer, dict) else {}
+
+
+def refused(exc, address):
+    """The error for a refusal with a status: the service's own message when it sent its
+    JSON (docs/SERVICE.md), else the HTTP reason. From 500 on it may pass (a restart behind
+    another server): Unavailable, so that polling may look again."""
+    answer = answer_of(exc)
+    code = f" ({answer['error']})" if answer.get("error") else ""
+    message = answer.get("message") or exc.reason
+    if 300 <= exc.code < 400:  # never followed: the key must not leave for another address
+        return ServiceError(f"Сервис {address} ответил перенаправлением на "
+                            f"{exc.headers.get('Location', '(адрес не указан)')}, перенаправления "
+                            "не поддерживаются — укажите адрес в --server точно")
+    if exc.code == 401:  # a key is always sent: the service does not know this one
+        return ServiceError(f"Сервис {address} не принял ключ из {KEY_ENV}: 401{code}. {message}")
+    text = f"Сервис {address} ответил {exc.code}{code}: {message}"
+    return Unavailable(text) if exc.code >= 500 else ServiceError(text)
+
+
+def serve(args, key):
+    """A run through the service: all the files in one job, then the job's zip into args.out,
+    a folder per file, and a JSON line per file. The job is left on the service (the dashboard
+    shows it; the term deletes it), so there is no DELETE."""
+    client = Client(args.server, key)
+    fields = {"tier": args.tier, "text_ocr": args.text_ocr}
+    job = wait_job(client, client.submit(args.pdfs, fields))
+    if job["state"] != "done":
+        raise ServiceError(job_error(job))
+    unpack(client, job["id"], args.out)
+    print_lines(reports_of(args.pdfs, args.out))
+
+
+def wait_job(client, job):
+    """Waits for the job to end and returns it, printing each new state, the place in the
+    queue included. A look that gets no answer is tried again after POLL_S with a WARNING;
+    POLL_FAILS of them in a row end the wait."""
+    shown, failures = None, 0
+    while True:
+        if (mark := (job["state"], job.get("position"))) != shown:
+            print(f"Задание {job['id']}: {state_ru(job)}", flush=True)
+            shown = mark
+        if job["state"] not in ("queued", "running"):
+            return job
+        time.sleep(POLL_S)
+        try:
+            job = client.state(job["id"])
+            failures = 0
+        except Unavailable as exc:
+            failures += 1
+            if failures >= POLL_FAILS:
+                raise ServiceError("Предел сбоев подряд при опросе состояния "
+                                   f"({POLL_FAILS}) исчерпан. {exc}") from exc
+            print(f"WARNING: no job state ({failures}/{POLL_FAILS} in a row), trying again "
+                  f"in {POLL_S} s: {exc.__cause__ or exc}", file=sys.stderr, flush=True)
+
+
+def state_ru(job):
+    """«в очереди, место 2», «в работе», «готово»: the state of a job in words."""
+    text = STATE_RU.get(job["state"], job["state"])
+    return f"{text}, место {job['position']}" if job.get("position") is not None else text
+
+
+def job_error(job):
+    """Why the job has no result: failed, with the service's code and message, or deleted."""
+    text = f"Задание {job['id']}: {state_ru(job)}"
+    return f"{text} ({job['error']}): {job['message']}" if job.get("error") else text
+
+
+def unpack(client, job_id, out):
+    """Fetches the result of the job into a temporary file and extracts it into out. A member that would land
+    outside out makes the whole zip an error: nothing is written then."""
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = Path(tmp) / "result.zip"
+        client.result(job_id, archive)
+        try:
+            with zipfile.ZipFile(archive) as z:
+                outside = [name for name in z.namelist() if not inside(name, out)]
+                if outside:
+                    raise ServiceError("Результат задания содержит путь вне папки вывода "
+                                       f"({outside[0]!r}): ничего не распаковано")
+                z.extractall(out)
+        except zipfile.BadZipFile as exc:
+            raise ServiceError(f"Результат задания {job_id} — не zip или повреждён: {exc}") from exc
+        except OSError as exc:
+            raise ServiceError(f"Не удалось распаковать результат в {out}: {exc}") from exc
+
+
+def inside(name, out):
+    """True when the zip member lands under out and nowhere else: its path is relative
+    (no leading separator, no drive letter), has no "." or ".." part ("\" is a separator
+    too) and resolves under out even through a symlink."""
+    parts = name.replace("\\", "/").split("/")
+    plain = all(part not in (".", "..") for part in parts)
+    relative = not name.startswith(("/", "\\")) and not os.path.splitdrive(name)[0]
+    return plain and relative and out.joinpath(*parts).resolve().is_relative_to(out.resolve())
+
+
+def reports_of(pdfs, out):
+    """report.json of every file of the command line, from out/<stem>/, in its order. A file
+    without a readable one gets a WARNING and no line: nothing is made up for it."""
+    found = []
+    for pdf in pdfs:
+        try:
+            report = json.loads((out / pdf.stem / "report.json").read_text(encoding="utf-8"))
+            if not isinstance(report, dict):
+                raise ValueError("not an object")
+        except (OSError, ValueError) as exc:
+            print(f"WARNING: no readable report.json for {pdf.name!r}: {exc}; no line for it",
+                  file=sys.stderr, flush=True)
+        else:
+            found.append(report)
+    return found
+
+
+def print_lines(reports):
+    """One JSON line per report."""
+    for report in reports:
+        print(json.dumps(line_of(report), ensure_ascii=False), flush=True)
+
+
+def line_of(report):
+    """The JSON line of one file: what the report has and nothing made up. merge_s is in a
+    local report only: the report.json of the service carries no step times."""
+    line = {key: report[key] for key in ("source", "pages", "counts") if key in report}
+    if "table_checks" in report:
+        line["tables"] = len(report["table_checks"])
+        line["tables_flagged"] = sum(bool(c["missing"] or c["extra"]) for c in report["table_checks"])
+    for key, name in (("uncovered", "pages_uncovered"), ("review", "review")):
+        if key in report:
+            line[name] = len(report[key])
+    if "merge_s" in report:
+        line["merge_s"] = report["merge_s"]
+    return line
+
+
+# --- MinerU batch ---------------------------------------------------------
 
 def mineru_tier(paths, tier):
     """MinerU 4.3 takes office files only at tier flash; a batch of office files alone gets it.
-    A mixed batch keeps the chosen tier (office files pass inside it)."""
+    A mixed batch keeps the chosen tier (office files pass inside it). The service's
+    engines.py calls it too."""
     if paths and all(Path(p).suffix.lower() in OFFICE for p in paths):
         return "flash"
     return tier
-
-
-def remote_parse(pdfs, host, tier, gpu, work):
-    """Upload sources, run one MinerU batch, download zips, delete the job on the server.
-    The extension stays: mineru-kit tells PDF, picture and office formats by it."""
-    job = f"{REMOTE_HOME}/jobs/{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
-    up = work / "up"
-    up.mkdir(parents=True)
-    names = []
-    for i, pdf in enumerate(pdfs):  # ASCII names: no quoting of user paths in shell
-        names.append(f"f{i}{pdf.suffix.lower()}")
-        shutil.copyfile(pdf, up / names[-1])
-    gpu = pick_gpu(host) if gpu == "auto" else int(gpu)
-    tier = mineru_tier(pdfs, tier)
-    print(f"MinerU {tier} on {host}, GPU {gpu}: {len(pdfs)} file(s)", flush=True)
-    try:
-        ssh(host, f"mkdir -p {job}/in")
-        run(["scp", "-q", *names, f"{host}:{job}/in/"], cwd=up)
-        start = time.time()
-        ssh(host, f"cd {REMOTE_HOME} && . .venv/bin/activate && cd ~ && "
-                  f"CUDA_VISIBLE_DEVICES={gpu} {REMOTE_ENV} mineru-kit parse "
-                  + " ".join(f"{job}/in/{n}" for n in names)
-                  + f" -o {job}/out --tier {tier} -f zip --disable-image-analysis")
-        print(f"MinerU done in {time.time() - start:.0f} s", flush=True)
-        run(["scp", "-q", "-r", f"{host}:{job}/out", "out"], cwd=work)
-    finally:
-        try:
-            ssh(host, f"rm -rf {job}")  # customer documents do not stay on the server
-        except RuntimeError as exc:
-            print(f"WARNING: remove {host}:~/{job} by hand: {exc}", file=sys.stderr)
-    zips = {z.stem: z for z in (work / "out").rglob("*.zip")}
-    missing = [n for n in names if Path(n).stem not in zips]
-    if missing:
-        raise RuntimeError(f"MinerU produced no zip for {missing}: {sorted(zips)}")
-    return [zips[Path(n).stem] for n in names]
 
 
 # --- MinerU JSON helpers -------------------------------------------------
@@ -1199,7 +1367,8 @@ def rentgen(files, out, parse, read, ocr, dpi=240):
         yield {**r, **steps, "merge_s": round(time.time() - start)}
 
 
-def main(argv=None):
+def parser():
+    """The command line of docs-rentgen."""
     ap = argparse.ArgumentParser(prog="docs-rentgen", description=__doc__.splitlines()[0])
     ap.add_argument("pdfs", nargs="+", type=Path, metavar="file",
                     help="PDF, picture (" + " ".join(sorted(PICTURES)) + ") or office file ("
@@ -1207,47 +1376,90 @@ def main(argv=None):
     ap.add_argument("--out", type=Path, default=Path.cwd() / "docs-rentgen",
                     help="one subfolder per PDF (named by its stem)")
     ap.add_argument("--tier", default="advanced", choices=["basic", "standard", "advanced"])
-    ap.add_argument("--host", default=os.environ.get(HOST_ENV),
-                    help=f"user@server with MinerU (default: ${HOST_ENV})")
-    ap.add_argument("--gpu", default="auto", help="GPU index on the server or 'auto'")
-    ap.add_argument("--mineru-zip", type=Path, help="reuse a MinerU zip (one PDF), skip the server")
-    ap.add_argument("--dpi", type=int, default=240)
-    ap.add_argument("--text-ocr", default="paddle-vl", choices=["paddle-vl", "rapidocr"],
-                    help="paddle-vl: PaddleOCR-VL re-reads scan blocks where RapidOCR is unsure")
-    args = ap.parse_args(argv)
-    for p in args.pdfs:
+    ap.add_argument("--server", metavar="ADDRESS",
+                    help="адрес сервиса, например http://gpu-host:8080; ключ клиента — "
+                         f"из переменной {KEY_ENV}")
+    ap.add_argument("--mineru-zip", type=Path,
+                    help="reuse a MinerU zip (one PDF), skip the server")
+    ap.add_argument("--dpi", type=int, default=240,
+                    help="разрешение страниц для локального OCR (только с --mineru-zip)")
+    ap.add_argument("--text-ocr", default=None, choices=["paddle-vl", "rapidocr"],
+                    help="как читать неуверенные блоки сканов: paddle-vl — PaddleOCR-VL на сервисе "
+                         "(по умолчанию с --server); rapidocr — один RapidOCR (по умолчанию "
+                         "с --mineru-zip)")
+    return ap
+
+
+def check_files(ap, pdfs):
+    """Only files MinerU reads, and with different stems: the folders are named by them."""
+    for p in pdfs:
         if p.suffix.lower() not in SOURCES or not p.is_file():
             ap.error(f"not a PDF, picture or office file: {p}")
-    stems = [p.stem for p in args.pdfs]
+    stems = [p.stem for p in pdfs]
     if len(set(stems)) != len(stems):
         ap.error("file names must differ: output folders are named by stem")
-    if not args.host and (not args.mineru_zip or args.text_ocr == "paddle-vl"):
-        ap.error(f"no GPU server: set {HOST_ENV}=user@server or --host "
-                 "(without a server: --mineru-zip <zip> --text-ocr rapidocr)")
+
+
+def check_mode(ap, args):
+    """One way to parse, and only one: the service, or a MinerU zip that is already made."""
+    if args.server and args.mineru_zip:
+        ap.error("--server и --mineru-zip не сочетаются: выберите одно")
+    if not args.server and not args.mineru_zip:
+        ap.error("не задано, чем разбирать файлы: --server <адрес сервиса> (разбор на сервисе, "
+                 f"ключ — из переменной {KEY_ENV}) или --mineru-zip <zip> (один файл, разбор "
+                 "MinerU уже готов, на этом компьютере)")
+    if args.server and "://" not in args.server:
+        ap.error("--server: адрес с протоколом, например http://gpu-host:8080")
     if args.mineru_zip and len(args.pdfs) != 1:
         ap.error("--mineru-zip takes exactly one file")
-    files = [(p, p.name) for p in args.pdfs]
-    ocr = OCR()
-    with tempfile.TemporaryDirectory() as work:
 
-        def parse(paths):
-            if args.mineru_zip:
-                return [args.mineru_zip]
-            return remote_parse(paths, args.host, args.tier, args.gpu, Path(work))
 
-        def read(crops):
-            return remote_vl(crops, args.host, args.gpu, Path(work))
+def text_ocr_for(ap, args):
+    """How unsure scan blocks are read, by the mode. With --server: whatever --text-ocr says,
+    paddle-vl unless said otherwise. With --mineru-zip: rapidocr, since nothing on this
+    computer reads blocks with PaddleOCR-VL — a said paddle-vl is an error, not a silent change."""
+    if args.server:
+        return args.text_ocr or "paddle-vl"
+    if args.text_ocr == "paddle-vl":
+        ap.error("с --mineru-zip блоки сканов читает только RapidOCR: уберите --text-ocr paddle-vl "
+                 "или напишите --text-ocr rapidocr; PaddleOCR-VL есть только на сервисе (--server)")
+    return "rapidocr"
 
-        reports = rentgen(files, args.out, parse,
-                          read if args.text_ocr == "paddle-vl" else None, ocr, args.dpi)
-        for (_, name), r in zip(files, reports):  # a file's line comes out right after its convert
-            flagged = sum(bool(c["missing"] or c["extra"]) for c in r["table_checks"])
-            print(json.dumps({"source": name, "pages": r["pages"], "counts": r["counts"],
-                              "tables": len(r["table_checks"]), "tables_flagged": flagged,
-                              "pages_uncovered": len(r["uncovered"]),
-                              "review": len(r["review"]),
-                              "merge_s": r["merge_s"]}, ensure_ascii=False),
-                  flush=True)
+
+def key_of(ap):
+    """The client key of RENTGEN_KEY, or ap.error. Checked here, before any request: a value
+    http.client cannot put into a header comes back inside its own error, and that error
+    quotes the whole value."""
+    key = os.environ.get(KEY_ENV)
+    if not key:
+        ap.error(f"нет ключа сервиса: задайте переменную {KEY_ENV} (ключ клиента из RENTGEN_KEYS "
+                 "на стороне сервиса)")
+    if not all(33 <= ord(c) <= 126 for c in key):
+        ap.error(f"ключ в {KEY_ENV} не годится для заголовка: нужны видимые знаки ASCII без "
+                 "пробелов и переводов строки")
+    return key
+
+
+def local(args):
+    """--mineru-zip: one file on this computer, from a MinerU zip that is already made."""
+    (pdf,) = args.pdfs
+    reports = rentgen([(pdf, pdf.name)], args.out, lambda paths: [args.mineru_zip], None,
+                      OCR(), args.dpi)
+    print_lines(reports)
+
+
+def main(argv=None):
+    ap = parser()
+    args = ap.parse_args(argv)
+    check_files(ap, args.pdfs)
+    check_mode(ap, args)
+    args.text_ocr = text_ocr_for(ap, args)
+    if not args.server:
+        return local(args)
+    try:
+        serve(args, key_of(ap))
+    except ServiceError as exc:
+        ap.exit(1, f"{ap.prog}: error: {exc}\n")
 
 
 if __name__ == "__main__":
