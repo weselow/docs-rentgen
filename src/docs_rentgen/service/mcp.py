@@ -32,7 +32,7 @@ from urllib.parse import quote, unquote, urljoin, urlsplit
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
@@ -608,23 +608,29 @@ def decode_base64(text, limit, too_big):
 
 class Endpoint:
     """/mcp: the key first (a refusal is the API's 401), then one stateless MCP exchange per request
-    with a plain JSON answer. The session manager of one request lives inside it: the application
-    has no lifespan to hold a longer one, and nothing is kept between requests."""
+    with a plain JSON answer; nothing is kept between requests. One session manager serves every
+    request: api.make_app runs it for the life of the application (lifespan)."""
 
     def __init__(self, settings, jobs):
         self.settings = settings
-        self.server = build_server(settings, jobs)
-        self.body_limit = int(settings.mcp_max_mb * MB) * 4 // 3 + BODY_SLACK
+        server = build_server(settings, jobs)
+        # The SDK's own app is not mounted (it has no key check): building it makes the session
+        # manager, which is all /mcp needs. No Host checks: the service runs behind any name.
+        server.streamable_http_app(
+            json_response=True, stateless_http=True,
+            max_request_body_size=int(settings.mcp_max_mb * MB) * 4 // 3 + BODY_SLACK,
+            transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
+        self.manager = server.session_manager
+
+    def lifespan(self):
+        """The context the application runs in: the session manager is up inside it."""
+        return self.manager.run()
 
     async def __call__(self, scope, receive, send):
         client = api.client_of(Request(scope), self.settings)  # raises the 401 answer
         token = CLIENT.set(client)
         try:
-            manager = StreamableHTTPSessionManager(
-                self.server._lowlevel_server, json_response=True, stateless=True,
-                max_request_body_size=self.body_limit)
-            async with manager.run():
-                await manager.handle_request(scope, receive, send)
+            await self.manager.handle_request(scope, receive, send)
         finally:
             CLIENT.reset(token)
 
