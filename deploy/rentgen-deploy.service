@@ -13,3 +13,4 @@ WorkingDirectory=/opt/docs-rentgen
 ExecStart=/opt/docs-rentgen/deploy/deploy.sh
 # A build with a cold cache is long; the timer does not start a second run while this one works.
 TimeoutStartSec=1h
+# Script settings (docs/SERVICE.md), for example: Environment=DEPLOY_HEALTH_WAIT=600
