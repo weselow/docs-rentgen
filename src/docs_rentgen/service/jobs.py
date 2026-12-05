@@ -298,6 +298,10 @@ class Jobs:
             result.append(public(unpack(row), position if row["state"] == "queued" else None))
         return result
 
+    def busy(self):
+        """Whether any job is running; queued jobs survive a restart."""
+        return bool(self._all("SELECT 1 FROM jobs WHERE state = 'running' LIMIT 1"))
+
     def result_path(self, job_id):
         """The result zip of a done job, or None."""
         job = self.get(job_id)
