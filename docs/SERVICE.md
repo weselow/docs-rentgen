@@ -49,7 +49,7 @@ curl -H "Authorization: Bearer $RENTGEN_KEY" -F file=@скан.pdf -F file=@см
 
 **DELETE /jobs/{id}** — удалить файлы задания: `curl -X DELETE -H "Authorization: Bearer $RENTGEN_KEY" http://gpu-host:8080/jobs/5f0c…7a54` → `200 {"id": "5f0c…7a54", "state": "deleted"}`. Из «в очереди», «готово» и «ошибка»; «в работе» — 409.
 
-**GET /health** — без ключа, для проверки готовности в Compose: `200 {"status": "ok", "vl": "ok", "gpu": "ok"}`; `vl` — `ok`, `loading` (модель загружается в Ollama) или `unreachable`; `gpu` — итог последней проверки карт обработчиком: `unknown` (проверок ещё не было), `ok` (проверка прошла; «свободной карты нет» — тоже `ok`) или `check_failed` (`nvidia-smi` не ответил). Ответ всегда 200. Без PaddleOCR-VL задания идут на RapidOCR.
+**GET /health** — без ключа, для проверки готовности в Compose: `200 {"status": "ok", "vl": "ok", "gpu": "ok", "version": "abc123", "busy": false}`; `vl` — `ok`, `loading` (модель загружается в Ollama) или `unreachable`; `gpu` — итог последней проверки карт обработчиком: `unknown` (проверок ещё не было), `ok` (проверка прошла; «свободной карты нет» — тоже `ok`) или `check_failed` (`nvidia-smi` не ответил); `version` — коммит, из которого собран образ (`dev`, если номер не задан); `busy` — `true`, когда есть задание `running`, иначе `false` (`queued` не считается), либо `null`, если базу заданий не удалось прочитать. Ответ всегда 200. Без PaddleOCR-VL задания идут на RapidOCR.
 
 | Код | Когда | `error` |
 |---|---|---|
@@ -134,6 +134,7 @@ curl -H "Authorization: Bearer $RENTGEN_KEY" -F file=@скан.pdf -F file=@см
 | Переменная | По умолчанию | Что |
 |---|---|---|
 | `RENTGEN_KEYS` | нет — без неё сервис не стартует | `имя=ключ,имя=ключ`: у каждого клиента свой ключ, не короче 16 знаков (короче — сервис не стартует); в логах и базе — только имя |
+| `RENTGEN_VERSION` | `dev` | коммит сборки образа; передаётся при сборке через Compose, вручную в контейнере не задаётся |
 | `RENTGEN_DASHBOARD_OPEN` | `0` | `1` — дашборд без ключа |
 | `RENTGEN_PORT` | `8080` | порт API на машине (только в Compose) |
 | `RENTGEN_OLLAMA_URL` | `http://ollama:11434` | Ollama из профиля; своя служба на машине — `http://host.docker.internal:11434` |

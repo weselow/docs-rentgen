@@ -123,12 +123,13 @@ class ApiTests(unittest.TestCase):
         self.stderr = mock.patch("sys.stderr", new_callable=io.StringIO).start()
         self.addCleanup(mock.patch.stopall)
         self.settings = api.Settings(keys=dict(KEYS), data=self.tmp / "data",
-                                     max_file_mb=0.01, max_files=3, max_queue=3)  # 10 KiB a file
+                                     max_file_mb=0.01, max_files=3, max_queue=3,
+                                     version="abc123")  # 10 KiB a file
         self.jobs = Jobs(self.settings.data, result_hours=24, max_queue=self.settings.max_queue)
         self.addCleanup(self.jobs.close)
         self.vl, self.gpu = FakeVL(), api.GpuWatch()
         self.app = api.make_app(api.routes(self.settings, self.jobs,
-                                           api.health_report(self.vl, self.gpu)))
+                                           api.health_report(self.vl, self.gpu, self.settings, self.jobs)))
         self.client = TestClient(self.app, raise_server_exceptions=False)
         engines = Engines(ocr=FakeOCR(), free_gpu=lambda gpus, min_free: 0, parse=fake_parse)
         self.worker = Worker(self.jobs, engines, WorkerSettings(poll_s=0.01))
@@ -473,11 +474,25 @@ class ApiTests(unittest.TestCase):
 
     def test_health_needs_no_key_and_shows_model_and_gpu(self):
         self.assertEqual(self.client.get("/health").json(),
-                         {"status": "ok", "vl": "ok", "gpu": "unknown"})
+                         {"status": "ok", "vl": "ok", "gpu": "unknown",
+                          "version": "abc123", "busy": False})
         self.vl.state = "loading"
         self.assertEqual(self.client.get("/health").json()["vl"], "loading")
         self.vl.status = mock.Mock(side_effect=OSError)
         self.assertEqual(self.client.get("/health").json()["vl"], "unreachable")
+
+    def test_health_busy_only_while_a_job_is_running(self):
+        job_id = self.submit()
+        self.assertIs(self.client.get("/health").json()["busy"], False)
+        self.assertTrue(self.jobs.claim(job_id, {}))
+        self.assertIs(self.client.get("/health").json()["busy"], True)
+
+    def test_health_keeps_answering_when_busy_check_fails(self):
+        with mock.patch.object(self.jobs, "busy", side_effect=OSError("disk unavailable")):
+            response = self.client.get("/health")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["busy"], None)
+        self.assertEqual(response.json()["version"], "abc123")
 
     def test_health_shows_a_gpu_check_that_keeps_failing(self):
         def broken(gpus, min_free):
@@ -523,15 +538,18 @@ class EntryTests(unittest.TestCase):
         self.assertFalse(s.dashboard_open)
         self.assertEqual(s.data, self.tmp / "data")
         self.assertEqual(s.max_file_bytes, 200 * 1024 * 1024)
+        self.assertEqual(s.version, "dev")
 
     def test_settings_read_what_is_set(self):
         env = {**self.env, "RENTGEN_GPUS": "0, 2", "RENTGEN_DASHBOARD_OPEN": "1",
                "RENTGEN_MAX_FILE_MB": "0.5", "RENTGEN_MAX_FILES": "3", "RENTGEN_MAX_QUEUE": "7",
                "RENTGEN_OLLAMA_URL": "http://host.docker.internal:11434"}
+        env["RENTGEN_VERSION"] = "deadbeef"
         s = entry.read_settings(env)
         self.assertEqual((s.gpus, s.dashboard_open, s.max_file_mb, s.max_files, s.max_queue),
                          ({0, 2}, True, 0.5, 3, 7))
         self.assertEqual(entry.read_settings({**self.env, "RENTGEN_GPUS": "all"}).gpus, None)
+        self.assertEqual(s.version, "deadbeef")
 
     def test_the_service_does_not_start_without_good_settings(self):
         for env in ({**self.env, "RENTGEN_KEYS": ""}, {"RENTGEN_DATA": "x"},
@@ -594,7 +612,8 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(vl_class.call_args.args[:2], ("http://ollama:11434",
                                                        "hf.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF"))
         self.assertTrue(started.wait(5))                         # the model is loaded in the background
-        self.assertEqual(seen["health"], {"status": "ok", "vl": "ok", "gpu": "unknown"})
+        self.assertEqual(seen["health"], {"status": "ok", "vl": "ok", "gpu": "unknown",
+                                          "version": "dev", "busy": False})
         self.assertEqual(seen["no_key"], 401)
         self.assertIs(seen["kw"].get("access_log"), False)       # our own log lines only
         self.assertNotIn("workers", seen["kw"])                  # one process: no lock on the volume

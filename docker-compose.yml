@@ -26,7 +26,10 @@ x-gpus: &gpus
 
 services:
   rentgen:
-    build: .
+    build:
+      context: .
+      args:
+        RENTGEN_VERSION: ${RENTGEN_VERSION:-dev}
     image: docs-rentgen:local
     env_file: .env
     ports:

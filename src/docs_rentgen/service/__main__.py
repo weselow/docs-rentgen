@@ -61,7 +61,8 @@ def read_settings(environ):
         max_queue=number(environ, "RENTGEN_MAX_QUEUE", 50, int),
         mcp_max_mb=number(environ, "RENTGEN_MCP_MAX_MB", 20, float, 0.001),
         result_hours=number(environ, "RENTGEN_RESULT_HOURS", 24),
-        history_days=number(environ, "RENTGEN_HISTORY_DAYS", 30))
+        history_days=number(environ, "RENTGEN_HISTORY_DAYS", 30),
+        version=environ.get("RENTGEN_VERSION") or "dev")
 
 
 def keep_model(vl, stop, first=MODEL_RETRY_FIRST, longest=MODEL_RETRY_LAST):
@@ -116,7 +117,7 @@ def build(settings):
     worker = Worker(jobs, engines, WorkerSettings(
         gpus=settings.gpus, min_free_mib=settings.min_free_mib, job_timeout=settings.job_timeout,
         gpu_wait=settings.gpu_wait))
-    routes = [*api.routes(settings, jobs, api.health_report(vl, gpu)),
+    routes = [*api.routes(settings, jobs, api.health_report(vl, gpu, settings, jobs)),
               *dashboard.routes(settings, jobs), *mcp.routes(settings, jobs)]
     return Service(settings, jobs, worker, vl, api.make_app(routes), threading.Event())
 

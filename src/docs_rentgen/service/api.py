@@ -62,6 +62,7 @@ class Settings:
     mcp_max_mb: float = 20
     result_hours: float = 24
     history_days: float = 30
+    version: str = "dev"  # RENTGEN_VERSION, baked into the image
 
     @property
     def max_file_bytes(self):
@@ -418,14 +419,19 @@ class GpuWatch:
         return watched
 
 
-def health_report(vl, gpu):
-    """The answer of GET /health: the model in Ollama (ok, loading, unreachable) and the GPU check."""
+def health_report(vl, gpu, settings, jobs):
+    """The answer of GET /health: model, GPU check, image version and running work."""
     def report():
         try:
             model = vl.status()
         except Exception:  # health must answer whatever the model client does
             model = "unreachable"
-        return {"status": "ok", "vl": model, "gpu": gpu.status}
+        try:
+            busy = jobs.busy()
+        except Exception:  # health must answer even when the job database cannot be read
+            busy = None
+        return {"status": "ok", "vl": model, "gpu": gpu.status,
+                "version": settings.version, "busy": busy}
 
     return report
 

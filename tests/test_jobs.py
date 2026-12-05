@@ -132,6 +132,14 @@ class JobsTests(unittest.TestCase):
         self.assertTrue(self.jobs.purge(job_id))
         self.assertIsNone(self.jobs.get(job_id))
 
+    def test_busy_counts_running_but_not_queued_jobs(self):
+        first, second = self.submit("а.doc"), self.submit("б.doc")
+        self.assertFalse(self.jobs.busy())
+        self.assertTrue(self.jobs.claim(first, {}))
+        self.assertTrue(self.jobs.busy())
+        self.assertTrue(self.jobs.finish(first, [], {}))
+        self.assertFalse(self.jobs.busy())  # second is still queued
+
     def test_two_jobs_run_one_after_another(self):
         first, second = self.submit("а.doc"), self.submit("б.doc")
         self.assertEqual(self.jobs.get(second)["position"], 2)

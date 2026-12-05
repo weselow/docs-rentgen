@@ -47,6 +47,10 @@ RUN useradd --create-home --uid 1000 rentgen \
  && mkdir -p /data /models \
  && chown rentgen:rentgen /data /models
 
+# Keep the image version after package installs and user creation to preserve their cache.
+ARG RENTGEN_VERSION=dev
+ENV RENTGEN_VERSION=$RENTGEN_VERSION
+
 # rentgen venv first: "python" is the service; mineru-kit comes from /opt/mineru.
 # CUDA_DEVICE_ORDER: CUDA numbers cards as nvidia-smi does (free_gpu picks by that index).
 # XDG_CACHE_HOME holds Hugging Face, vLLM and torch caches: the volume keeps
