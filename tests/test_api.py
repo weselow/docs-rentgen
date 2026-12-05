@@ -13,6 +13,7 @@ import tempfile
 import threading
 import unittest
 import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -204,6 +205,24 @@ class ApiTests(unittest.TestCase):
         bodies = [m["body"] for m in sent if m["type"] == "http.response.body" and m["body"]]
         self.assertGreater(len(bodies), 1)
         self.assertEqual(sum(map(len, bodies)), path.stat().st_size)
+
+    def test_result_deadline_blocks_zip_before_retention_runs(self):
+        job_id = self.submit()
+        self.assertTrue(self.worker.step())
+        path = f"/jobs/{job_id}/result"
+        at = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+        with mock.patch.object(api, "now", return_value=at, create=True):
+            for until, expected in ((at + timedelta(seconds=1), 200),
+                                    (at - timedelta(seconds=1), 410)):
+                with self.subTest(result_until=until):
+                    self.jobs._update(job_id, {"result_until": until.isoformat()}, "1 = 1")
+                    response = self.client.get(path, headers=bearer(KEYS["proj"]))
+                    if expected == 410:
+                        self.assert_error(response, 410, "gone")
+                        self.assertEqual(response.json()["message"], "Результат удалён")
+                    else:
+                        self.assertEqual(response.status_code, 200)
+                    self.assertEqual(self.jobs.get(job_id)["state"], "done")
 
     def test_failed_job_shows_error_and_has_no_result(self):
         job_id = self.submit()

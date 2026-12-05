@@ -30,6 +30,14 @@ class RetentionTests(unittest.TestCase):
         (self.jobs.dir(job_id) / "result.zip").write_bytes(b"zip")
         return job_id
 
+    def test_expired_uses_result_until_in_utc(self):
+        for until, expected in ((iso(self.at - timedelta(seconds=1)), True),
+                                (iso(self.at), True),
+                                (iso(self.at + timedelta(seconds=1)), False),
+                                (None, False), ("", False)):
+            with self.subTest(until=until):
+                self.assertEqual(retention.expired({"result_until": until}, self.at), expected)
+
     def test_old_result_is_deleted_but_record_remains(self):
         old = self.job(self.at - timedelta(seconds=1))
         fresh = self.job(self.at + timedelta(seconds=1))

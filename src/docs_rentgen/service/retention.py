@@ -14,6 +14,11 @@ def instant(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+def expired(job, at):
+    """Whether the stored result deadline has passed in UTC."""
+    return bool(job["result_until"] and instant(job["result_until"]) <= at)
+
+
 def clean(settings, jobs, at=None):
     """Delete expired files, then old deleted records; keep each failure local."""
     at = at or datetime.now(timezone.utc)
