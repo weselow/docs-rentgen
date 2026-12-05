@@ -294,6 +294,18 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("70 с и идёт", cell)
         self.assertIn('"t none"', dashboard.bar_cell(job("queued", {}), scale, at))
 
+    def test_running_tail_is_never_negative(self):
+        # Steps saved, the zip still being written: the rounded steps outrun the time since start.
+        at = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+        live = {"id": "0" * 32, "client": "c", "state": "running", "started": "2026-12-05T11:58:20Z",
+                "steps": {"wait_s": 5, "mineru_s": 60, "blocks_s": 40, "merge_s": 3},  # 108 s > 105 s
+                "files": [{"name": "a.pdf"}]}
+        self.assertEqual(dashboard.took(live, at), (108, True))           # not less than the steps
+        cell = dashboard.bar_cell(live, 108, at)
+        self.assertNotRegex(cell, r"-\d")                                  # no negative seconds or width
+        self.assertIn("идёт 0 с", cell)
+        self.assertIn("108 с и идёт", cell)
+
     def test_russian_numbers_and_shares(self):
         one, few, many = "страница", "страницы", "страниц"
         self.assertEqual([dashboard.plural(n, one, few, many) for n in (0, 1, 2, 5, 11, 21, 22, 25)],

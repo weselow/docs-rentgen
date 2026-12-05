@@ -114,10 +114,12 @@ def doubts_cell(job):
 
 def took(job, at):
     """(seconds the job took so far, whether it still runs): the wait and the run after it; a
-    running job counts until the page."""
+    running job counts until the page, and never less than its steps saved so far (they are
+    rounded, and saved before the zip is written)."""
     steps = job["steps"]
     if job["state"] == "running" and job["started"]:
-        return steps.get("wait_s", 0) + max(0, round((at - moment(job["started"])).total_seconds())), True
+        so_far = steps.get("wait_s", 0) + max(0, round((at - moment(job["started"])).total_seconds()))
+        return max(so_far, sum(steps.get(name, 0) for name, _ in STEP_WORDS)), True
     if "run_s" in steps:
         return steps.get("wait_s", 0) + steps["run_s"], False
     return sum(steps.get(name, 0) for name, _ in STEP_WORDS), False
@@ -139,7 +141,7 @@ def bar_cell(job, scale, at):
     bar = "".join(f'<i class="k{k}" style="width:{width(s, scale)}" title="{label}: {s} с"></i>'
                   for k, label, s in parts)
     if live:
-        rest = total - sum(s for _, _, s in parts)
+        rest = max(0, total - sum(s for _, _, s in parts))
         bar += f'<i class="open" style="width:{width(rest, scale)}" title="идёт: {rest} с"></i>'
         said += (", " if said else "") + f"идёт {rest} с"
     tail = " и идёт" if live else ""
