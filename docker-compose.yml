@@ -24,6 +24,20 @@ x-gpus: &gpus
           count: all
           capabilities: [gpu]
 
+# The cards stay with the container after "systemctl daemon-reload" on the
+# machine. With Docker's systemd cgroup driver the reload rebuilds the device
+# rules from what Docker asked for; the cards that --gpus adds are not in that
+# list, and nvidia-smi then fails with "Failed to initialize NVML: Unknown
+# Error" (NVIDIA Container Toolkit, Troubleshooting). So the nodes are asked for
+# here as well: the control nodes by path, every card by the NVIDIA major 195
+# (/dev/nvidia0, 1, ... and /dev/nvidiactl), whatever the number of cards.
+x-gpu-devices: &gpu-devices
+  - /dev/nvidiactl
+  - /dev/nvidia-uvm
+  - /dev/nvidia-uvm-tools
+x-gpu-rules: &gpu-rules
+  - "c 195:* rmw"
+
 services:
   rentgen:
     build:
@@ -40,6 +54,8 @@ services:
     extra_hosts:
       - host.docker.internal:host-gateway  # Ollama running as a service on this machine
     deploy: *gpus
+    devices: *gpu-devices
+    device_cgroup_rules: *gpu-rules
     restart: unless-stopped
     healthcheck:  # the API answers; /health also says whether the model in Ollama is ready
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=5)"]
@@ -58,6 +74,8 @@ services:
     volumes:
       - ollama-models:/root/.ollama
     deploy: *gpus
+    devices: *gpu-devices
+    device_cgroup_rules: *gpu-rules
     restart: unless-stopped  # no ports: only rentgen reaches it, at http://ollama:11434
     healthcheck:
       test: ["CMD", "ollama", "list"]
