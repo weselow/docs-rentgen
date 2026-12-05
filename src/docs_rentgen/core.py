@@ -84,6 +84,16 @@ class Unavailable(ServiceError):
     """No answer from the service: connection, name, timeout, a 5xx. Worth another look."""
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A 30x is never followed: urllib would send the key to wherever Location points."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
 class Client:
     """The service for one run. The key is used in request() alone, in the Authorization
     header: it gets into no message, no exception and onto no screen (so no dataclass:
@@ -138,7 +148,7 @@ class Client:
         the file save. Unavailable: no answer, worth another try. ServiceError: the service
         refused, with its message."""
         try:
-            with urllib.request.urlopen(request, timeout=TIMEOUT_S) as answer:
+            with OPENER.open(request, timeout=TIMEOUT_S) as answer:
                 if save is None:
                     return answer.read()
                 with open(save, "wb") as f:
@@ -182,6 +192,10 @@ def refused(exc, address):
     answer = answer_of(exc)
     code = f" ({answer['error']})" if answer.get("error") else ""
     message = answer.get("message") or exc.reason
+    if 300 <= exc.code < 400:  # never followed: the key must not leave for another address
+        return ServiceError(f"Сервис {address} ответил перенаправлением на "
+                            f"{exc.headers.get('Location', '(адрес не указан)')}, перенаправления "
+                            "не поддерживаются — укажите адрес в --server точно")
     if exc.code == 401:  # a key is always sent: the service does not know this one
         return ServiceError(f"Сервис {address} не принял ключ из {KEY_ENV}: 401{code}. {message}")
     text = f"Сервис {address} ответил {exc.code}{code}: {message}"
@@ -197,7 +211,8 @@ def serve(args, key):
     job = wait_job(client, client.submit(args.pdfs, fields))
     if job["state"] != "done":
         raise ServiceError(job_error(job))
-    print_lines(unpack(client, job["id"], args.out), [p.name for p in args.pdfs])
+    unpack(client, job["id"], args.out)
+    print_lines(reports_of(args.pdfs, args.out))
 
 
 def wait_job(client, job):
@@ -237,8 +252,7 @@ def job_error(job):
 
 
 def unpack(client, job_id, out):
-    """Fetches the result of the job into a temporary file and extracts it into out. Returns
-    the report.json of every folder, in the order of the zip. A member that would land
+    """Fetches the result of the job into a temporary file and extracts it into out. A member that would land
     outside out makes the whole zip an error: nothing is written then."""
     with tempfile.TemporaryDirectory() as tmp:
         archive = Path(tmp) / "result.zip"
@@ -250,9 +264,10 @@ def unpack(client, job_id, out):
                     raise ServiceError("Результат задания содержит путь вне папки вывода "
                                        f"({outside[0]!r}): ничего не распаковано")
                 z.extractall(out)
-                return reports(z)
         except zipfile.BadZipFile as exc:
             raise ServiceError(f"Результат задания {job_id} — не zip или повреждён: {exc}") from exc
+        except OSError as exc:
+            raise ServiceError(f"Не удалось распаковать результат в {out}: {exc}") from exc
 
 
 def inside(name, out):
@@ -265,28 +280,26 @@ def inside(name, out):
     return plain and relative and out.joinpath(*parts).resolve().is_relative_to(out.resolve())
 
 
-def reports(z):
-    """report.json of every folder of the result zip, in the order of the zip. A folder
+def reports_of(pdfs, out):
+    """report.json of every file of the command line, from out/<stem>/, in its order. A file
     without a readable one gets a WARNING and no line: nothing is made up for it."""
     found = []
-    for folder in dict.fromkeys(n.split("/")[0] for n in z.namelist() if "/" in n):
+    for pdf in pdfs:
         try:
-            report = json.loads(z.read(f"{folder}/report.json"))
+            report = json.loads((out / pdf.stem / "report.json").read_text(encoding="utf-8"))
             if not isinstance(report, dict):
-                raise ValueError
-        except (KeyError, ValueError):
-            print(f"WARNING: no readable report.json in the result's folder {folder!r}: "
-                  "no line for it", file=sys.stderr, flush=True)
+                raise ValueError("not an object")
+        except (OSError, ValueError) as exc:
+            print(f"WARNING: no readable report.json for {pdf.name!r}: {exc}; no line for it",
+                  file=sys.stderr, flush=True)
         else:
             found.append(report)
     return found
 
 
-def print_lines(reports, names):
-    """One JSON line per file, in the order of the command line; a report of a file that
-    was not sent goes last."""
-    order = {name: i for i, name in enumerate(names)}
-    for report in sorted(reports, key=lambda r: order.get(r.get("source"), len(order))):
+def print_lines(reports):
+    """One JSON line per report."""
+    for report in reports:
         print(json.dumps(line_of(report), ensure_ascii=False), flush=True)
 
 
@@ -1432,7 +1445,7 @@ def local(args):
     (pdf,) = args.pdfs
     reports = rentgen([(pdf, pdf.name)], args.out, lambda paths: [args.mineru_zip], None,
                       OCR(), args.dpi)
-    print_lines(reports, [pdf.name])
+    print_lines(reports)
 
 
 def main(argv=None):

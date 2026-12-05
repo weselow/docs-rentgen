@@ -1035,11 +1035,13 @@ class FakeService:
                     self.wfile.write(reply[1])
                     self.close_connection = True
                 else:
-                    status, payload, kind = reply
+                    status, payload, kind, *more = reply  # more: {header: value} to send too
                     payload = payload.encode("utf-8") if isinstance(payload, str) else payload
                     self.send_response(status)
                     self.send_header("Content-Type", kind)
                     self.send_header("Content-Length", str(len(payload)))
+                    for name, value in (more[0] if more else {}).items():
+                        self.send_header(name, value)
                     self.end_headers()
                     self.wfile.write(payload)
 
@@ -1529,6 +1531,33 @@ class ServerTests(unittest.TestCase):
                 self.assertFalse((self.out / "x").exists())
                 self.assertFalse(self.out.exists())             # «отчёт» is not written either
 
+    def test_server_redirect_is_an_error_and_is_not_followed(self):
+        """A 30x is not followed: urllib would carry the key to the other address."""
+        other = self.stand_in(FakeService({}))
+        for status in (302, 307):
+            for method, path in (("POST", "/jobs"), ("GET", f"/jobs/{JOB}")):
+                with self.subTest(status=status, method=method):
+                    where = other.url + path
+                    redirect = (status, "", JSON, {"Location": where})
+                    service = self.service(post=redirect if method == "POST" else None,
+                                           gets=[redirect])
+                    code, out, err = run_cli([self.source(), "--server", service.url,
+                                              "--out", self.out])
+                    self.assertEqual(code, 1)
+                    self.assertIn(f"перенаправлением на {where}", err)
+                    self.assertIn("перенаправления не поддерживаются", err)
+                    self.assert_key_stays_out(out, err)
+                    self.assertEqual(other.got, [])                  # nothing reached it
+
+    def test_server_out_is_a_file_is_an_error_without_traceback(self):
+        """The file system refuses the unpacking: a clear error, not a traceback."""
+        self.out.write_bytes(b"i am a file")
+        service, src = self.done()
+        code, out, err = run_cli([src, "--server", service.url, "--out", self.out])
+        self.assertEqual(code, 1)
+        self.assertIn("error:", err)
+        self.assert_key_stays_out(out, err)
+
     def test_server_zip_that_is_no_zip_is_an_error(self):
         service, src = self.done(reply=(200, bytes([0x50, 0x4B, 0x03, 0x04]) + b" broken",
                                         "application/zip"))
@@ -1548,9 +1577,10 @@ class ServerTests(unittest.TestCase):
 
     def test_server_zip_names_with_spaces_and_non_ascii_are_fine(self):
         """The names the service really writes: a stem with spaces and Cyrillic, images inside."""
-        service, src = self.done({"отчёт (копия)/report.json": '{"source": "отчёт (копия).pdf"}',
+        service, _ = self.done({"отчёт (копия)/report.json": '{"source": "отчёт (копия).pdf"}',
                                   "отчёт (копия)/document.md": "# x\n",
                                   "отчёт (копия)/images/page 0.jpg": b"jpg"})
+        src = self.source("отчёт (копия).pdf")
         code, out, err = run_cli([src, "--server", service.url, "--out", self.out])
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(out.splitlines()[-1], '{"source": "отчёт (копия).pdf"}')
