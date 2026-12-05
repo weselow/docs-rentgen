@@ -11,7 +11,7 @@
 | Слов не из эталона | слова из 3+ букв, которым в эталоне нет пары даже с ошибкой в четверть букв: грубая мера выдумок |
 | Время | секунды на страницу: RapidOCR — проход страницы, VLM — все вырезки страницы, 8 запросов разом |
 
-Движки: `rapid` — RapidOCR с кириллической PP-OCRv5, как в `docs_rentgen/ocr.py`; `rapid-tight` — RapidOCR с теми же тесными рамками (проверка, в сервис не внесено); `v6` — та же RapidOCR с моделью распознавания PP-OCRv6 medium Cyrillic и тесными рамками строк (`V6_DET` в `run.py`: без них модель теряет пробелы); `vl` — PaddleOCR-VL-1.6 через Ollama, как `engines.OllamaVL`, ответ после `clean_vl`; `combo` — то, что делает `docs-rentgen`: RapidOCR, а блоки, где самая слабая строка ниже 0,85, — PaddleOCR-VL, если `vl_suspect` её не отбросил. `combo` считается из ответов `rapid` и `vl`, отдельно не запускается.
+Движки: `rapid` — RapidOCR с кириллической PP-OCRv5, как в `docs_rentgen/ocr.py`; `rapid-tight` — RapidOCR с теми же тесными рамками (проверка, в сервис не внесено); `v6` — та же RapidOCR с моделью распознавания PP-OCRv6 medium Cyrillic и тесными рамками строк (`V6_DET` в `run.py`: без них модель теряет пробелы); `vl` — PaddleOCR-VL-1.6 через Ollama, как `engines.OllamaVL`, ответ после `clean_vl`; `combo` — то, что делает `docs-rentgen`: RapidOCR, а блоки, где самая слабая строка ниже 0,85, — PaddleOCR-VL, если `vl_suspect` её не отбросил. `combo` считается из ответов `rapid` и `vl`, отдельно не запускается; вторая таблица набора — `combo` при порогах из `THRESHOLDS` в `score.py` (сколько блоков ушло в VL, сколько ответов отбросил `vl_suspect`, оценка времени).
 
 ## Наборы
 

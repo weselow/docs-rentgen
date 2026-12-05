@@ -80,6 +80,11 @@ class ComboTests(unittest.TestCase):
     def test_missing_vl_answer_keeps_rapidocr(self):
         self.assertEqual(metrics.combo("текст", 0.5, None), "текст")
 
+    def test_threshold_is_a_parameter(self):
+        self.assertEqual(metrics.combo("тскст", 0.9, "текст"), "тскст")  # default VL_BELOW 0.85
+        self.assertEqual(metrics.combo("тскст", 0.9, "текст", below=0.95), "текст")
+        self.assertEqual(metrics.combo("тскст", 0.99, "текст", below=1.01), "текст")  # all blocks
+
 
 class SummaryTests(unittest.TestCase):
     def test_summary_counts_blocks_with_all_numbers_right(self):
