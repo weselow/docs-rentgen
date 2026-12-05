@@ -10,38 +10,40 @@ import html
 import os
 import zipfile
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
-from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse
+from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
 from starlette.routing import Route
 
 from docs_rentgen.service import api
-from docs_rentgen.service.jobs import iso, now
+from docs_rentgen.service.jobs import STAMP, now
 from docs_rentgen.service.retention import expired
 
 CHALLENGE = 'Basic realm="docs-rentgen"'  # the browser then asks for a name (free) and the key
 NO_KEY = "Нужен ключ: в окне пароля введите его паролем, имя любое"
 CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
 INLINE_REVIEW = 'inline; filename="review.md"'  # shown in the browser as text, never as a page
-STATE_WORDS = (("queued", "В очереди"), ("running", "В работе"), ("done", "Готово"),
-               ("failed", "Ошибка"), ("deleted", "Удалено"))  # every state of jobs.STATES
-GROUPS = (("В очереди", ("queued",), False), ("В работе", ("running",), False),
+THEMES = ("light", "dark")  # the first is the default and the answer to anything unknown
+THEME_COOKIE = "rentgen_theme"
+YEAR_S = 365 * 24 * 3600  # how long the browser keeps the chosen theme
+REFRESH_S = 15  # the page reloads itself this often while a job is queued or running
+HIGH_DOUBTS = 5  # percent of doubtful blocks above which the share is shown in amber
+STATE_WORDS = (("queued", "в очереди", "в очереди", "в очереди"),
+               ("running", "в работе", "в работе", "в работе"),
+               ("done", "готово", "готово", "готово"),
+               ("failed", "ошибка", "ошибки", "ошибок"),
+               ("deleted", "удалено", "удалено", "удалено"))  # every state of jobs.STATES
+GROUPS = (("В работе", ("running",), False), ("В очереди", ("queued",), False),
           ("Завершённые", ("done", "failed", "deleted"), True))  # title, states, newest first
-COLUMNS = ("Задание", "Клиент", "Создано", "Файлы", "Страницы", "Сомнения", "Шаги, с", "Итог",
-           "Результат")
-STEP_WORDS = (("wait_s", "ожидание"), ("mineru_s", "MinerU"), ("blocks_s", "блоки"),
-              ("merge_s", "сборка"), ("run_s", "всего"))
-STYLE = """body{font:15px/1.45 system-ui,sans-serif;margin:1rem 1.5rem;color:#111}
-h2{margin-top:1.5rem}
-table{border-collapse:collapse;width:100%}
-th,td{border:1px solid #bbb;padding:2px 8px;text-align:left;vertical-align:top}
-th{background:#eee}
-.id{font-family:ui-monospace,Consolas,monospace}
-.n{text-align:right;white-space:nowrap}
-.s{white-space:nowrap}"""
+STEP_WORDS = (("wait_s", "очередь"), ("mineru_s", "MinerU"), ("blocks_s", "блоки"),
+              ("merge_s", "сборка"))  # the parts of the bar, k0..k3 in the style
+MONTHS = ("янв.", "февр.", "марта", "апр.", "мая", "июня", "июля", "авг.", "сент.", "окт.",
+          "нояб.", "дек.")
+STYLE = (Path(__file__).with_name("dashboard.css")).read_text(encoding="utf-8")  # read once
 
 
 # --- the page --------------------------------------------------------------------------------
@@ -58,106 +60,190 @@ def plural(n, one, few, many):
     return f"{n} {few}" if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else f"{n} {many}"
 
 
-def file_lines(job):
-    """One line per file: its name and, once the worker counted them, pages, blocks and doubts."""
-    return [f["name"] if f.get("pages") is None else
-            f"{f['name']}: {plural(f['pages'], 'страница', 'страницы', 'страниц')}, "
-            f"{plural(f.get('blocks') or 0, 'блок', 'блока', 'блоков')}, "
-            f"{plural(f.get('doubts') or 0, 'сомнение', 'сомнения', 'сомнений')}"
-            for f in job["files"]]
+def moment(stamp):
+    """A time of jobs.iso() as an aware datetime in UTC."""
+    return datetime.strptime(stamp, STAMP).replace(tzinfo=timezone.utc)
 
 
-def pages(job):
-    """All the pages of the job; None until the worker counted them."""
-    counted = [f["pages"] for f in job["files"] if f.get("pages") is not None]
-    return str(sum(counted)) if counted else None
+def when(stamp, today):
+    """17:31 on the day of the page, 8 дек. 17:31 on another day, with the year if not this one."""
+    t = moment(stamp)
+    if t.date() == today.date():
+        return f"{t:%H:%M}"
+    year = f" {t.year}" if t.year != today.year else ""
+    return f"{t.day} {MONTHS[t.month - 1]}{year} {t:%H:%M}"
+
+
+def page_count(f):
+    return f", {plural(f['pages'], 'страница', 'страницы', 'страниц')}" if f.get("pages") is not None else ""
+
+
+def files_html(job):
+    """One file: its name and pages. Several: a fold with their count, all the pages, and a line
+    per file inside."""
+    files = job["files"]
+    if len(files) == 1:
+        return esc(files[0]["name"] + page_count(files[0]))
+    counted = [f["pages"] for f in files if f.get("pages") is not None]
+    total = page_count({"pages": sum(counted)}) if counted else ""
+    lines = "<br>".join(esc(f["name"] + page_count(f)) for f in files)
+    return (f"<details><summary>{esc(plural(len(files), 'файл', 'файла', 'файлов') + total)}"
+            f"</summary>{lines}</details>")
 
 
 def share(job):
-    """doubts / blocks over the files of the job; None while nothing is counted."""
+    """(doubts, blocks, percent text) over the files of the job; None while nothing is counted."""
     blocks = sum(f.get("blocks") or 0 for f in job["files"])
     doubts = sum(f.get("doubts") or 0 for f in job["files"])
     if not blocks:
         return None
-    percent = f"{100 * doubts / blocks:.1f}".replace(".", ",") if doubts else "0"  # 2,1
-    return f"{doubts} из {blocks} · {percent} %"
+    return doubts, blocks, f"{100 * doubts / blocks:.1f}".replace(".", ",") + "%"  # 2,1%
 
 
-def steps_text(job):
-    """The step times of the job in seconds on one line; None before the worker took it."""
-    return " · ".join(f"{label} {job['steps'][name]}" for name, label in STEP_WORDS
-                      if name in job["steps"]) or None
+def doubts_cell(job):
+    """doubts of blocks with the share under them, amber above HIGH_DOUBTS percent. A queued job
+    has nothing yet: an empty cell, hidden on a phone; a dash for the others."""
+    found = share(job)
+    if found is None:
+        return '<td class="n none"></td>' if job["state"] == "queued" else '<td class="n dash">—</td>'
+    doubts, blocks, percent = found
+    cls = "n high" if 100 * doubts > HIGH_DOUBTS * blocks else "n"
+    small = f"<small>{percent}</small>" if doubts else ""
+    return f'<td class="{cls}">{doubts} из {blocks}{small}</td>'
 
 
-def outcome(job):
-    """The lines of the text cell after the numbers: the state in words and when it happened."""
+def took(job, at):
+    """(seconds the job took so far, whether it still runs): the wait and the run after it; a
+    running job counts until the page, and never less than its steps saved so far (they are
+    rounded, and saved before the zip is written)."""
+    steps = job["steps"]
+    if job["state"] == "running" and job["started"]:
+        so_far = steps.get("wait_s", 0) + max(0, round((at - moment(job["started"])).total_seconds()))
+        return max(so_far, sum(steps.get(name, 0) for name, _ in STEP_WORDS)), True
+    if "run_s" in steps:
+        return steps.get("wait_s", 0) + steps["run_s"], False
+    return sum(steps.get(name, 0) for name, _ in STEP_WORDS), False
+
+
+def width(seconds, scale):
+    return f"{100 * seconds / scale:.1f}%"
+
+
+def bar_cell(job, scale, at):
+    """The steps as one bar on the common scale of the page, the seconds under it. Running: the
+    time no step has reported yet is a dashed tail."""
+    if job["state"] == "queued" or not job["steps"]:
+        return '<td class="t none"></td>'
+    total, live = took(job, at)
+    parts = [(k, label, job["steps"][name]) for k, (name, label) in enumerate(STEP_WORDS)
+             if name in job["steps"]]
+    said = ", ".join(f"{label} {s} с" for _, label, s in parts)
+    bar = "".join(f'<i class="k{k}" style="width:{width(s, scale)}" title="{label}: {s} с"></i>'
+                  for k, label, s in parts)
+    if live:
+        rest = max(0, total - sum(s for _, _, s in parts))
+        bar += f'<i class="open" style="width:{width(rest, scale)}" title="идёт: {rest} с"></i>'
+        said += (", " if said else "") + f"идёт {rest} с"
+    tail = " и идёт" if live else ""
+    return (f'<td class="t"><span class="bar" role="img" aria-label="{said}">{bar}</span>'
+            f'<span class="sec">{total} с{tail}</span></td>')
+
+
+def outcome(job, today):
+    """The state in words and when, as HTML: the message of an error is escaped here."""
     state = job["state"]
     if state == "queued":
-        return [f"В очереди, место {job['position']}"]
+        return f"в очереди, место {job['position']}<small>подано в {when(job['created'], today)}</small>"
     if state == "running":
-        return [f"В работе, начато {job['started']}"]
+        return f"в работе с {when(job['started'], today)}"
     if state == "done":
-        return [f"Готово, {job['finished']}"]
+        return f"готово в {when(job['finished'], today)}"
     if state == "failed":
-        return [f"Ошибка: {job['message'] or 'причина неизвестна'}",
-                f"{job['error']}, {job['finished']}"]
-    return [f"Удалено, {job['deleted']}"]
+        return (f'<b class="err">Ошибка:</b> {esc(job["message"] or "причина неизвестна")}'
+                f"<small>{esc(job['error'])}, {when(job['finished'], today)}</small>")
+    return f"результат удалён {when(job['deleted'], today)}"
 
 
 def ended(job):
-    """When the job ended, as its line says: the order of the finished table, newest on top."""
+    """When the job ended, as its line says: the order of the finished jobs, newest on top."""
     return job["deleted"] or job["finished"] or ""
 
 
-def cell(*lines, cls=""):
-    """A table cell of plain-text lines: they are escaped here and nowhere else."""
-    kind = f' class="{cls}"' if cls else ""
-    body = "<br>".join(esc(line) for line in lines if line not in (None, "")) or "—"
-    return f"<td{kind}>{body}</td>"
-
-
-def result_cell(job):
-    """The last cell: both links while the result lies, and until when; a dash for every other
-    state. The one place with markup around data: only the id goes into the address."""
+def links_cell(job, today):
+    """Both links while the result lies, and until when; an empty cell for every other state.
+    Only the id goes into the address."""
     if job["state"] != "done":
-        return cell()
+        return '<td class="l"></td>'
     base = esc(quote("/dashboard/jobs/" + job["id"] + "/", safe="/"))
-    links = f'<a href="{base}result">zip</a> · <a href="{base}review">review.md</a>'
-    until = f"<br>до {esc(job['result_until'])}" if job["result_until"] else ""
-    return f'<td class="s">{links}{until}</td>'
+    until = f"<small>хранится до {when(job['result_until'], today)}</small>" if job["result_until"] else ""
+    return f'<td class="l"><a href="{base}result">zip</a> <a href="{base}review">review.md</a>{until}</td>'
 
 
-def row(job):
-    return ("<tr>" + cell(job["id"], cls="id") + cell(job["client"]) + cell(job["created"])
-            + cell(*file_lines(job)) + cell(pages(job), cls="n") + cell(share(job), cls="n")
-            + cell(steps_text(job), cls="s") + cell(*outcome(job)) + result_cell(job) + "</tr>\n")
+ROW_CLASS = {"queued": "queue", "running": "run", "done": "done", "failed": "fail", "deleted": "gone"}
 
 
-def section(title, jobs):
-    """One table of the page under a heading with its count; a line when there is nothing."""
-    head = f"<h2>{title}: {len(jobs)}</h2>\n"
-    if not jobs:
-        return head + "<p>Заданий нет.</p>\n"
-    columns = "".join(f"<th>{name}</th>" for name in COLUMNS)
-    return head + (f"<table>\n<thead><tr>{columns}</tr></thead>\n<tbody>\n"
-                   + "".join(map(row, jobs)) + "</tbody>\n</table>\n")
+def row(job, scale, at):
+    return (f'<tr class="{ROW_CLASS[job["state"]]}"><td class="id" title="{esc(job["id"])}">{esc(job["id"][:8])}</td>'
+            f"<td>{esc(job['client'])}</td><td>{files_html(job)}</td>{doubts_cell(job)}"
+            f'{bar_cell(job, scale, at)}<td class="r">{outcome(job, at)}</td>'
+            f"{links_cell(job, at)}</tr>\n")
 
 
-def page(jobs):
-    """The whole dashboard: every job of jobs.list(), in three tables."""
-    counts = Counter(job["state"] for job in jobs)
-    summary = " · ".join(f"{label}: {counts[state]}" for state, label in STATE_WORDS)
-    text = ('<!doctype html>\n<html lang="ru">\n<head>\n<meta charset="utf-8">\n'
-            f"<title>Задания docs-rentgen</title>\n<style>{STYLE}</style>\n</head>\n<body>\n"
-            f"<h1>Задания docs-rentgen</h1>\n<p>{summary}</p>\n"
-            f"<p>Время — UTC. Страница собрана в {iso(now())} и сама не обновляется.</p>\n")
+def head():
+    key = "".join(f'<span><i class="k{k}"></i>{label}</span>' for k, (_, label) in enumerate(STEP_WORDS))
+    return ('<thead><tr><th>Задание</th><th>Клиент</th><th>Файлы</th><th class="n">Сомнения</th>'
+            f'<th><span class="key">{key}</span></th><th>Итог</th><th></th></tr></thead>\n')
+
+
+def table(jobs, at):
+    """One table, a group of rows per state; groups without jobs are left out."""
+    scale = max([took(job, at)[0] for job in jobs if job["steps"]] + [1])  # the longest job
+    text = "<table>" + head()
     for title, states, newest_first in GROUPS:
         chosen = [job for job in jobs if job["state"] in states]
+        if not chosen:
+            continue
         # newest_first: by the time a job ended; the sort is stable, so jobs that ended in one
         # second keep the order of the reversed list, the later submitted on top.
-        text += section(title, sorted(chosen[::-1], key=ended, reverse=True) if newest_first
-                        else chosen)
-    return text + "</body>\n</html>\n"
+        if newest_first:
+            chosen = sorted(chosen[::-1], key=ended, reverse=True)
+        text += (f'<tbody><tr class="g"><th colspan="7" scope="rowgroup">{title}'
+                 f"<span>{len(chosen)}</span></th></tr>"
+                 + "".join(row(job, scale, at) for job in chosen) + "</tbody>\n")
+    return text + "</table>\n"
+
+
+def summary(jobs):
+    """2 в очереди, 1 в работе, 3 готово, 1 ошибка. States without jobs are left out."""
+    counts = Counter(job["state"] for job in jobs)
+    parts = [(state, plural(counts[state], *words)) for state, *words in STATE_WORDS if counts[state]]
+    parts = [f'<span class="err">{p}</span>' if state == "failed" else p for state, p in parts]
+    return ", ".join(parts) + "." if parts else "Заданий нет."
+
+
+def switch(theme):
+    """Тема: the current one in bold, the other a link that the server turns into a cookie."""
+    words = {"light": "светлая", "dark": "тёмная"}
+    return "Тема:" + "".join(f"<b>{words[t]}</b>" if t == theme else
+                             f'<a href="/dashboard?theme={t}">{words[t]}</a>' for t in THEMES)
+
+
+def page(jobs, theme="light"):
+    """The whole dashboard: every job of jobs.list() in one table; reloads itself while any job
+    is queued or running."""
+    at = now()
+    live = any(job["state"] in ("queued", "running") for job in jobs)
+    refresh = f'<meta http-equiv="refresh" content="{REFRESH_S}">\n' if live else ""
+    dark = ' data-theme="dark"' if theme == "dark" else ""
+    update = (f"обновляется раз в {REFRESH_S} секунд, пока есть задания в работе или в очереди"
+              if live else "сама не обновляется: заданий в работе и в очереди нет")
+    return (f'<!doctype html>\n<html lang="ru"{dark}>\n<head>\n<meta charset="utf-8">\n'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">\n' + refresh
+            + f"<title>Задания docs-rentgen</title>\n<style>{STYLE}</style>\n</head>\n<body><main>\n"
+            f'<header><h1>Задания docs-rentgen</h1><p class="theme">{switch(theme)}</p></header>\n'
+            f'<p class="lead">{summary(jobs)}</p>\n'
+            f'<p class="meta">Время по UTC. Страница собрана в {at:%H:%M:%S}, {update}.</p>\n'
+            + (table(jobs, at) if jobs else "") + "</main></body>\n</html>\n")
 
 
 # --- the routes ------------------------------------------------------------------------------
@@ -219,11 +305,23 @@ def reviews(jobs, job):
     return b"\n".join(parts)
 
 
+def theme_of(value):
+    """light or dark; anything else is light."""
+    return value if value in THEMES else THEMES[0]
+
+
 def make_page(settings, jobs):
     async def dashboard(request: Request):
         await need_key(request, settings, optional=True)
+        chosen = request.query_params.get("theme")
+        if chosen is not None:  # a click on the switch: remember it and show the page clean
+            response = RedirectResponse("/dashboard", status_code=303)
+            response.set_cookie(THEME_COOKIE, theme_of(chosen), max_age=YEAR_S, path="/dashboard",
+                                httponly=True, samesite="strict")
+            return response
         items = await run_in_threadpool(jobs.list)
-        return HTMLResponse(page(items), headers={"Content-Security-Policy": CSP})
+        theme = theme_of(request.cookies.get(THEME_COOKIE))
+        return HTMLResponse(page(items, theme), headers={"Content-Security-Policy": CSP})
 
     return dashboard
 
