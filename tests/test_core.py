@@ -1,8 +1,17 @@
-"""docs-rentgen merge rules on a synthetic PDF + MinerU zip, with a fake OCR (no server, no models)."""
+"""docs-rentgen merge rules on a synthetic PDF + MinerU zip, with a fake OCR (no models, no GPU);
+the command itself against a stand-in of the service on 127.0.0.1 (no network)."""
+import contextlib
+import http.server
+import io
 import json
 import os
+import re
 import shutil
+import socket
 import tempfile
+import threading
+import time
+import traceback
 import unittest
 import zipfile
 from pathlib import Path
@@ -672,55 +681,12 @@ class CropPngTests(unittest.TestCase):
         doc.close()
 
 
-class RemoteParseTests(unittest.TestCase):
-    def test_upload_keeps_extension(self):
-        """mineru-kit tells the format by the extension: f1.docx, not f1.pdf."""
-        work = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
-        commands = []
-
-        def fake_run(cmd, **kw):
-            commands.append(cmd)
-            if cmd[0] == "scp" and cmd[-1] == "out":
-                for name in ("f0", "f1"):
-                    (work / "out" / name).mkdir(parents=True)
-                    (work / "out" / name / f"{name}.zip").write_bytes(b"zip")
-            return ""
-
-        sources = [work / "a.JPG", work / "b.docx"]
-        for p in sources:
-            p.write_bytes(b"data")
-        with mock.patch.object(core, "run", fake_run):
-            zips = core.remote_parse(sources, "host", "advanced", 0, work)
-        upload = next(c for c in commands if c[0] == "scp" and c[-1].endswith("/in/"))
-        self.assertEqual(upload[2:4], ["f0.jpg", "f1.docx"])
-        self.assertEqual([z.name for z in zips], ["f0.zip", "f1.zip"])
-        self.assertTrue(any("rm -rf" in c[-1] for c in commands))   # job removed from server
-
+class MineruTierTests(unittest.TestCase):
     def test_mineru_tier_office_only_batch_uses_flash(self):
         """MinerU accepts office files only at flash; a mixed batch keeps the chosen tier."""
         self.assertEqual(core.mineru_tier([Path("a.docx"), Path("b.XLSX")], "advanced"), "flash")
         self.assertEqual(core.mineru_tier([Path("a.docx"), Path("b.pdf")], "advanced"), "advanced")
         self.assertEqual(core.mineru_tier([Path("a.pdf")], "basic"), "basic")
-
-    def test_remote_parse_office_only_sends_flash(self):
-        work = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
-        commands = []
-
-        def fake_run(cmd, **kw):
-            commands.append(cmd)
-            if cmd[0] == "scp" and cmd[-1] == "out":
-                (work / "out" / "f0").mkdir(parents=True)
-                (work / "out" / "f0" / "f0.zip").write_bytes(b"zip")
-            return ""
-
-        source = work / "a.docx"
-        source.write_bytes(b"data")
-        with mock.patch.object(core, "run", fake_run):
-            core.remote_parse([source], "host", "advanced", 0, work)
-        parse = next(c[-1] for c in commands if "mineru-kit parse" in c[-1])
-        self.assertIn("--tier flash", parse)
 
 
 def office_zip(path, files):
@@ -998,74 +964,267 @@ class OtherInputTests(unittest.TestCase):
         self.assertIsNone(core.picture_pixmap(self.tmp / "none.svg", b"<svg/>"))
 
 
+# --- the command itself ------------------------------------------------------
+
+JOB = "5f0c9a2e7b1d4c3e8a6f2b9d0e1c7a54"  # a job id as the service hands them out
+KEY = "test-client-key-Zap9-0123456789"    # a made-up client key: what RENTGEN_KEY holds in the tests
+JSON = "application/json"
+HANG_S = 30  # s: a run that takes this long is hanging, not working
+NOWHERE = "http://127.0.0.1:9"  # where a run must stop before any request; nothing answers here
+
+
+def run_cli(argv, env=None, timeout=5):
+    """(exit code, stdout, stderr) of one docs-rentgen run. The poll pause and the request
+    timeout are cut so that no test waits on a clock. env: what to change in the environment
+    (None as a value: the variable is not set). NO_PROXY: with a system proxy set in Windows,
+    urllib would send even 127.0.0.1 through it."""
+    out, err = io.StringIO(), io.StringIO()
+    environ = {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1", "RENTGEN_KEY": KEY, **(env or {})}
+    unset = [name for name, value in environ.items() if value is None]
+    for name in unset:
+        del environ[name]
+    with mock.patch.dict(os.environ, environ), mock.patch.object(core, "POLL_S", 0), \
+            mock.patch.object(core, "TIMEOUT_S", timeout), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        for name in unset:
+            os.environ.pop(name, None)  # patch.dict puts the environment back afterwards
+        try:
+            core.main([str(a) for a in argv])
+        except SystemExit as stop:
+            return checked(stop.code or 0, out, err)
+    return checked(0, out, err)
+
+
+def checked(code, out, err):
+    """(code, stdout, stderr) of the run; the key must be in neither of the two — so every
+    test that runs the command looks for it, not only the ones about errors."""
+    if KEY in out.getvalue() + err.getvalue():
+        raise AssertionError(f"the key is in what the command printed (exit code {code})")
+    return code, out.getvalue(), err.getvalue()
+
+
+class FakeService:
+    """A stand-in for the service (docs/SERVICE.md) on 127.0.0.1. answers: {(method, path):
+    [reply, …]} answered in order, the last one repeating. A reply is (status, body, content
+    type), "drop" (the connection closes without a word) or ("raw", bytes) (an answer that
+    is not HTTP). got: every request as (method, path, headers, body); errors: the stand-in's
+    own crashes (a test fails on them instead of reading them)."""
+
+    def __init__(self, answers):
+        self.answers, self.got, self.errors = answers, [], []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.serve(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+
+            def do_GET(self):
+                self.serve(b"")
+
+            def do_DELETE(self):  # the command must never ask for it: a DELETE lands in got
+                self.serve(b"")
+
+            def serve(self, body):
+                outer.got.append((self.command, self.path,
+                                  {k.lower(): v for k, v in self.headers.items()}, body))
+                queue = outer.answers[(self.command, self.path)]
+                reply = queue.pop(0) if len(queue) > 1 else queue[0]
+                if reply == "drop":
+                    self.close_connection = True
+                elif reply[0] == "raw":
+                    self.wfile.write(reply[1])
+                    self.close_connection = True
+                else:
+                    status, payload, kind = reply
+                    payload = payload.encode("utf-8") if isinstance(payload, str) else payload
+                    self.send_response(status)
+                    self.send_header("Content-Type", kind)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+            def log_message(self, *args):  # the test's own output stays readable
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            def handle_error(self, request, client_address):  # a thread of the stand-in died
+                outer.errors.append(traceback.format_exc())
+
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        # a short poll: close() waits for serve_forever to look at its stop flag
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02},
+                         daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def requests(self):
+        return [(method, path) for method, path, *_ in self.got]
+
+
+def job_json(state, **fields):
+    """GET /jobs/{id} as the service answers it (the fields of docs/SERVICE.md)."""
+    job = {"id": JOB, "state": state, "position": None, "created": "2026-12-04T15:00:02Z",
+           "started": "2026-12-04T15:00:05Z", "finished": None, "tier": "advanced",
+           "text_ocr": "paddle-vl", "files": [], "steps": {"wait_s": 3}, "error": None,
+           "message": None, "result_until": None, **fields}
+    return json.dumps(job, ensure_ascii=False)
+
+
+def zip_bytes(files):
+    """A zip from {name: content}; a name that is not a plain path is what some tests need."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for name, content in files.items():
+            z.writestr(name, content)
+    return buf.getvalue()
+
+
+def zip_of(folder):
+    """The result zip the service makes of a job's out folder (jobs.write_zip)."""
+    return zip_bytes({p.relative_to(folder).as_posix(): p.read_bytes()
+                      for p in sorted(folder.rglob("*")) if p.is_file()})
+
+
+def multipart(body, boundary):
+    """What the service gets from a multipart body: ({field: text}, [(file name, bytes)])."""
+    fields, files = {}, []
+    for part in body.split(b"--" + boundary.encode("ascii"))[1:-1]:
+        head, _, content = part[2:].partition(b"\r\n\r\n")  # the CRLF before the boundary line
+        content = content[:-2]                              # the CRLF that ends the part
+        name = re.search(rb'name="([^"]+)"', head)[1].decode("utf-8")
+        if b"filename=" in head:
+            files.append((re.search(rb'filename="([^"]*)"', head)[1].decode("utf-8"), content))
+        else:
+            fields[name] = content.decode("utf-8")
+    return fields, files
+
+
 class MainTests(unittest.TestCase):
+    """The command with --mineru-zip: one file on this computer, no service."""
+
+    REPORT = {"source": "a.pdf", "pages": 1, "counts": {}, "table_checks": [{"missing": ["7"],
+              "extra": []}, {"missing": [], "extra": []}], "uncovered": [{"page": 1}],
+              "review": [{"kind": "table"}], "merge_s": 2}  # what rentgen hands over per file
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.pdf = self.tmp / "a.pdf"
+        self.pdf.write_bytes(b"x")
+
+    def local(self, *extra):
+        """(what the command handed to rentgen, its printed lines) of one local run;
+        rentgen itself is replaced, the OCR and the parse are not run."""
+        with mock.patch.object(core, "OCR"), \
+                mock.patch.object(core, "rentgen", return_value=iter([self.REPORT])) as run:
+            _, out, _ = run_cli([self.pdf, "--mineru-zip", "m.zip", "--out", self.tmp / "out", *extra])
+        return run.call_args.args, out.splitlines()
+
     def test_formats(self):
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         names = ["a.pdf", "b.JPG", "c.jpeg", "d.png", "e.webp", "f.bmp", "g.docx", "h.doc",
                  "i.xlsx", "j.xls"]
         for n in names:
-            (tmp / n).write_bytes(b"x")
-        (tmp / "k.txt").write_bytes(b"x")
+            (self.tmp / n).write_bytes(b"x")
+        (self.tmp / "k.txt").write_bytes(b"x")
         with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
-            core.main([str(tmp / "k.txt"), "--mineru-zip", "m.zip"])
+            core.main([str(self.tmp / "k.txt"), "--mineru-zip", "m.zip"])
         with mock.patch.object(core, "OCR"), \
                 mock.patch.object(core, "convert", return_value={
                     "pages": 1, "counts": {}, "table_checks": [], "uncovered": [],
                     "review": []}) as conv, mock.patch("builtins.print"):
             for n in names:
-                core.main([str(tmp / n), "--mineru-zip", "m.zip", "--text-ocr", "rapidocr",
-                               "--out", str(tmp / "out")])
+                core.main([str(self.tmp / n), "--mineru-zip", "m.zip", "--text-ocr", "rapidocr",
+                               "--out", str(self.tmp / "out")])
         self.assertEqual(conv.call_count, len(names))
 
-    def test_prints_each_file_right_after_its_convert(self):
-        """As before the parse became a function: a file's line is out before the next one
-        is converted, not after the whole batch."""
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
-        names = ["a.pdf", "b.pdf"]
-        for n in names:
-            (tmp / n).write_bytes(b"x")
-        calls = []
+    def test_local_line_has_the_report_and_the_step_time(self):
+        """A local run prints the line as before: the file's numbers and merge_s, which only
+        a local report has."""
+        (args, lines) = self.local()
+        self.assertEqual([(p.name, name) for p, name in args[0]], [("a.pdf", "a.pdf")])
+        self.assertEqual(lines, [json.dumps({
+            "source": "a.pdf", "pages": 1, "counts": {}, "tables": 2, "tables_flagged": 1,
+            "pages_uncovered": 1, "review": 1, "merge_s": 2}, ensure_ascii=False)])
 
-        def convert(pdf, *args, **kw):
-            calls.append(("convert", pdf.name))
-            return {"pages": 1, "counts": {}, "table_checks": [], "uncovered": [], "review": []}
+    def test_local_run_without_text_ocr_reads_with_rapidocr_only(self):
+        """Nothing on this computer reads blocks with PaddleOCR-VL: a local run does without
+        it. The given MinerU zip is the parse; --dpi is for this mode."""
+        files, out, parse, read, ocr, dpi = self.local("--dpi", "300")[0]
+        self.assertEqual(out, self.tmp / "out")
+        self.assertEqual(parse([self.pdf]), [Path("m.zip")])
+        self.assertIsNone(read)                # no reader: the RapidOCR text stays
+        self.assertEqual(dpi, 300)
 
-        def print_(line, **kw):
-            calls.append(("print", json.loads(line)["source"]))
+    def test_local_run_with_text_ocr_rapidocr_is_the_same(self):
+        self.assertIsNone(self.local("--text-ocr", "rapidocr")[0][3])
 
-        with mock.patch.object(core, "OCR"), \
-                mock.patch.object(core, "remote_parse", return_value=[tmp / "m.zip"] * 2), \
-                mock.patch.object(core, "convert", convert), \
-                mock.patch("builtins.print", print_):
-            core.main([str(tmp / n) for n in names] + ["--host", "u@h", "--text-ocr", "rapidocr",
-                                                        "--out", str(tmp / "out")])
-        self.assertEqual(calls, [("convert", "a.pdf"), ("print", "a.pdf"),
-                                 ("convert", "b.pdf"), ("print", "b.pdf")])
+    def test_local_run_with_text_ocr_paddle_vl_is_an_error_with_a_hint(self):
+        code, _, err = run_cli([self.pdf, "--mineru-zip", "m.zip", "--text-ocr", "paddle-vl"])
+        self.assertEqual(code, 2)
+        self.assertIn("--mineru-zip", err)
+        self.assertIn("--server", err)         # where PaddleOCR-VL is to be had …
+        self.assertIn("rapidocr", err)          # … and what to do without it
+        self.assertNotIn("Traceback", err)
+
+    def test_mineru_zip_takes_one_file(self):
+        code, _, err = run_cli([self.pdf, self.tmp / "b.pdf", "--mineru-zip", "m.zip"])
+        self.assertEqual(code, 2)
+        self.assertIn("--mineru-zip", err)
 
 
 class SetupTests(unittest.TestCase):
-    def test_no_host_is_a_clear_error(self):
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
-        (tmp / "a.pdf").write_bytes(b"x")
-        env = {k: v for k, v in os.environ.items() if k != "RENTGEN_HOST"}
-        with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stderr") as err, \
-                self.assertRaises(SystemExit):
-            core.main([str(tmp / "a.pdf")])
-        self.assertIn("RENTGEN_HOST", "".join(c.args[0] for c in err.write.call_args_list))
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.pdf = self.tmp / "a.pdf"
+        self.pdf.write_bytes(b"x")
 
-    def test_host_from_env(self):
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
-        (tmp / "a.pdf").write_bytes(b"x")
-        with mock.patch.dict(os.environ, {"RENTGEN_HOST": "u@h"}), \
-                mock.patch.object(core, "OCR"), \
-                mock.patch.object(core, "remote_parse", side_effect=RuntimeError("stop")) as rp, \
-                self.assertRaises(RuntimeError):
-            core.main([str(tmp / "a.pdf")])
-        self.assertEqual(rp.call_args.args[1], "u@h")
+    def test_no_server_and_no_zip_is_a_clear_error(self):
+        """Without the service's address and without a ready MinerU zip there is nothing to
+        parse with: the error names both ways."""
+        code, _, err = run_cli([self.pdf])
+        self.assertEqual(code, 2)
+        self.assertIn("--server", err)
+        self.assertIn("--mineru-zip", err)
+        self.assertIn("RENTGEN_KEY", err)
+
+    def test_server_without_key_is_a_clear_error(self):
+        code, _, err = run_cli([self.pdf, "--server", NOWHERE], env={"RENTGEN_KEY": None})
+        self.assertEqual(code, 2)
+        self.assertIn("RENTGEN_KEY", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_server_with_empty_key_is_a_clear_error(self):
+        code, _, err = run_cli([self.pdf, "--server", NOWHERE], env={"RENTGEN_KEY": ""})
+        self.assertEqual((code, "RENTGEN_KEY" in err), (2, True))
+
+    def test_server_key_unfit_for_a_header_is_refused_without_a_word_of_it(self):
+        """A value http.client cannot put into a header comes back inside its own error —
+        with a line break in it, the whole key in plain text. So such a key is refused before
+        any request, and the message keeps quiet."""
+        for bad in ("abiwz-кириллица-qpfm", "abiwz\tqpfmz", "abiwz qpfmz", "abiwz\r\nX-Other: qpfmz"):
+            with self.subTest(bad=bad):
+                code, out, err = run_cli([self.pdf, "--server", NOWHERE], env={"RENTGEN_KEY": bad})
+                self.assertEqual(code, 2)
+                self.assertIn("RENTGEN_KEY", err)
+                self.assertNotIn("Traceback", err)
+                for piece in filter(None, bad.split()):
+                    self.assertNotIn(piece, out + err)   # not a word of the key gets out
+
+    def test_server_and_zip_together_is_an_error(self):
+        code, _, err = run_cli([self.pdf, "--server", NOWHERE, "--mineru-zip", "m.zip"])
+        self.assertEqual(code, 2)
+        self.assertIn("--server", err)
+        self.assertIn("--mineru-zip", err)
+
+    def test_server_without_scheme_is_an_error_with_a_hint(self):
+        code, _, err = run_cli([self.pdf, "--server", "gpu-host:8080"])
+        self.assertEqual(code, 2)
+        self.assertIn("--server", err)
+        self.assertIn("http://", err)
 
     def test_model_dir(self):
         with mock.patch.dict(os.environ, {"RENTGEN_MODELS": "/m"}):
@@ -1074,6 +1233,327 @@ class SetupTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(ocr_module.model_dir().parts[-2:], ("docs-rentgen", "rapidocr"))
 
-    def test_vlocr_ships_with_package(self):
-        from importlib import resources
-        self.assertIn(b"PaddleOCR-VL", resources.files("docs_rentgen").joinpath("vlocr.py").read_bytes())
+
+class ServerTests(unittest.TestCase):
+    """docs-rentgen --server against the stand-in: what goes over the wire and what comes out."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.out = self.tmp / "out"
+        self.services = []
+
+    def tearDown(self):
+        self.assertEqual([s.errors for s in self.services], [[] for _ in self.services],
+                         "the stand-in itself crashed")
+
+    def stand_in(self, service):
+        self.services.append(service)
+        self.addCleanup(service.close)
+        return service
+
+    def service(self, post=None, gets=(), result=None, reply=None):
+        """A started stand-in. post: the answer to POST /jobs; gets: the answers of
+        GET /jobs/{id} in order (the last one repeats); result: the zip, as bytes or as
+        {member: content}; reply: what GET /jobs/{id}/result answers instead of the zip."""
+        data = zip_bytes(result) if isinstance(result, dict) else (result or b"")
+        return self.stand_in(FakeService({
+            ("POST", "/jobs"): [post or (202, job_json("queued", position=2), JSON)],
+            ("GET", f"/jobs/{JOB}"): [*gets],
+            ("GET", f"/jobs/{JOB}/result"): [reply or (200, data, "application/zip")]}))
+
+    def done(self, files=None, reply=None):
+        """(service, source) for a job that is done at the first look, with one report."""
+        return self.service(gets=[(200, job_json("done"), JSON)], reply=reply,
+                            result=files or {"отчёт/report.json": '{"source": "отчёт.jpg"}'}), \
+            self.source()
+
+    def source(self, name="отчёт.jpg"):
+        """A file to send: the command does not look inside it."""
+        src = self.tmp / "in" / name
+        src.parent.mkdir(exist_ok=True)
+        src.write_bytes(b"the bytes of " + name.encode("utf-8"))
+        return src
+
+    def converted(self, name):
+        """What the service makes of one picture: its source file and the folder convert()
+        writes for it (a table that agrees, one that does not, text outside the blocks)."""
+        src = self.source(name)
+        pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 60, 80), False)
+        pix.clear_with(255)
+        src.write_bytes(pix.tobytes("jpg"))
+
+        def table(html, top):
+            return {"type": "table", "bbox": box(40, top, 500, top + 40), "content": [
+                {"type": "table_body", "bbox": box(40, top, 500, top + 40), "content": html}]}
+
+        mj = {"metadata": {"producer": {"name": "mineru", "version": "4.3.0"}},
+              "extensions": {"mineru": {"tier": "advanced"}},
+              "pages": [{"page_idx": 0, "blocks": [
+                  text_block("text", box(40, 120, 400, 160), ": 3"),
+                  table("<table><tr><td>1,90</td></tr></table>", 200),
+                  table("<table><tr><td>2,69</td></tr></table>", 300)]}]}
+        (self.tmp / "zips").mkdir(exist_ok=True)
+        z = office_zip(self.tmp / "zips" / (name + ".zip"), {"middle_json.json": json.dumps(mj)})
+        ocr = FakeOCR([("Номер помещения 3", (45, 125, 300, 140)), ("1,90", (50, 210, 90, 225)),
+                       ("2,70", (50, 310, 90, 325)), ("Надпись вне блоков", (40, 420, 300, 435))])
+        return src, convert(src, z, self.tmp / "service" / Path(name).stem, ocr)
+
+    def assert_key_stays_out(self, out, err):
+        """The key is in no message, errors included; and no error is a traceback."""
+        self.assertNotIn(KEY, out)
+        self.assertNotIn(KEY, err)
+        self.assertNotIn("Traceback", err)
+
+    # --- the good path ------------------------------------------------------
+
+    def test_server_one_job_then_zip_in_out_and_a_line_per_file(self):
+        """All the files go in one job, with the key, tier and text_ocr; the zip's folders
+        land in --out as they are; each file gets its JSON line, in the order of the command
+        line, made of the report.json in its folder."""
+        first, first_report = self.converted("отчёт.jpg")
+        second, second_report = self.converted("план.png")
+        service = self.service(gets=[(200, job_json("running"), JSON), (200, job_json("done"), JSON)],
+                               result=zip_of(self.tmp / "service"))
+        code, out, err = run_cli([second, first, "--server", service.url + "/", "--out", self.out,
+                                  "--tier", "standard", "--text-ocr", "rapidocr"])
+        self.assertEqual((code, err), (0, ""))
+        self.assert_key_stays_out(out, err)
+        method, path, headers, body = service.got[0]
+        self.assertEqual((method, path), ("POST", "/jobs"))
+        kind, _, boundary = headers["content-type"].partition("boundary=")
+        self.assertTrue(kind.startswith("multipart/form-data"), headers["content-type"])
+        self.assertEqual(int(headers["content-length"]), len(body))
+        self.assertEqual(multipart(body, boundary),
+                         ({"tier": "standard", "text_ocr": "rapidocr"},
+                          [(p.name, p.read_bytes()) for p in (second, first)]))
+        for _, _, headers, _ in service.got:
+            self.assertEqual(headers["authorization"], f"Bearer {KEY}")     # every request
+        self.assertEqual(service.requests(), [  # the job stays on the service: no DELETE
+            ("POST", "/jobs"), ("GET", f"/jobs/{JOB}"), ("GET", f"/jobs/{JOB}"),
+            ("GET", f"/jobs/{JOB}/result")])
+        self.assertEqual(out.splitlines()[:3], [f"Задание {JOB}: в очереди, место 2",
+                                                f"Задание {JOB}: в работе", f"Задание {JOB}: готово"])
+        line = {"pages": 1, "counts": {"ocr": 1, "ocr_pages": 1}, "tables": 2, "tables_flagged": 1,
+                "pages_uncovered": 1, "review": 2}
+        self.assertEqual([json.loads(text) for text in out.splitlines()[3:]], [
+            {"source": "план.png", **line}, {"source": "отчёт.jpg", **line}])
+        for report in (first_report, second_report):      # the fixtures are as counted above
+            self.assertEqual((report["pages"], len(report["table_checks"]), len(report["review"])),
+                             (1, 2, 2))
+        self.assertNotIn("merge_s", out)         # report.json has no step times: none invented
+        made = sorted(p.relative_to(self.tmp / "service").as_posix()
+                      for p in (self.tmp / "service").rglob("*") if p.is_file())
+        self.assertIn("отчёт/report.json", made)
+        for rel in made:                         # the same folder as before, file for file
+            self.assertEqual((self.out / rel).read_bytes(),
+                             (self.tmp / "service" / rel).read_bytes(), rel)
+        self.assertEqual(sorted(p.relative_to(self.out).as_posix()
+                                for p in self.out.rglob("*") if p.is_file()), made)
+
+    def test_server_sends_default_tier_and_text_ocr(self):
+        service, src = self.done()
+        code, _, err = run_cli([src, "--server", service.url, "--out", self.out])
+        self.assertEqual((code, err), (0, ""))
+        _, _, headers, body = service.got[0]
+        self.assertEqual(multipart(body, headers["content-type"].partition("boundary=")[2]),
+                         ({"tier": "advanced", "text_ocr": "paddle-vl"}, [(src.name, src.read_bytes())]))
+
+    def test_server_line_has_only_what_report_json_has(self):
+        """Numbers the report does not carry are not made up."""
+        report = {"schema_version": 1, "source": "отчёт.pdf", "pages": 2}
+        service, src = self.done({"отчёт/report.json": json.dumps(report, ensure_ascii=False),
+                                  "отчёт/document.md": "# отчёт\n"})
+        code, out, err = run_cli([src, "--server", service.url, "--out", self.out])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.splitlines()[-1], '{"source": "отчёт.pdf", "pages": 2}')
+
+    # --- the job ends without a result --------------------------------------
+
+    def test_server_failed_job_is_exit_1_with_the_code_and_the_message(self):
+        for state, fields, printed, text in (
+                ("failed", {"error": "parse_failed", "message": "Не удалось разобрать документ"},
+                 "ошибка", "ошибка (parse_failed): Не удалось разобрать документ"),
+                ("deleted", {}, "удалено", "удалено")):  # deleted on the dashboard while we waited
+            with self.subTest(state=state):
+                service = self.service(gets=[(200, job_json("running"), JSON),
+                                             (200, job_json(state, **fields), JSON)])
+                code, out, err = run_cli([self.source(), "--server", service.url, "--out", self.out])
+                self.assertEqual(code, 1)
+                self.assertIn(text, err)       # the service's code and message, as they are
+                self.assert_key_stays_out(out, err)
+                self.assertEqual(out.splitlines()[-1], f"Задание {JOB}: {printed}")
+                self.assertFalse(any(line.startswith("{") for line in out.splitlines()))
+                self.assertEqual(service.requests()[-1], ("GET", f"/jobs/{JOB}"))  # no result asked
+                self.assertFalse(self.out.exists())
+
+    def test_server_answer_that_is_no_job_is_an_error(self):
+        """No id, or a state docs/SERVICE.md does not have: the run stops with an error, not
+        with a question to a job that has no number."""
+        for answer in ({"state": "queued", "position": 1}, {"id": JOB, "state": "finished"},
+                       [JOB, "queued"]):
+            with self.subTest(answer=answer):
+                service = self.service(post=(202, json.dumps(answer), JSON))
+                code, out, err = run_cli([self.source(), "--server", service.url, "--out", self.out])
+                self.assertEqual((code, self.out.exists()), (1, False))
+                self.assertIn(str(service.url), err)
+                self.assert_key_stays_out(out, err)
+                self.assertEqual(service.requests(), [("POST", "/jobs")])
+
+    # --- the service refuses, or does not answer ----------------------------
+
+    def test_server_refusal_carries_the_message_of_the_service(self):
+        """400, 401, 409, 413, 503: the service's own words are the error; 401 also says
+        where the key comes from."""
+        for status, error in ((400, "bad_request"), (401, "unauthorized"), (409, "not_ready"),
+                              (413, "too_big"), (503, "queue_full")):
+            with self.subTest(status=status):
+                message = f"Сообщение сервиса для {status}"
+                service = self.service(post=(status, json.dumps(
+                    {"error": error, "message": message}, ensure_ascii=False), JSON))
+                code, out, err = run_cli([self.source(), "--server", service.url, "--out", self.out])
+                self.assertEqual(code, 1)
+                self.assertIn(message, err)
+                self.assertIn(str(status), err)
+                self.assertIn(error, err)
+                self.assertEqual("RENTGEN_KEY" in err, status == 401)
+                self.assert_key_stays_out(out, err)
+                self.assertEqual(service.requests(), [("POST", "/jobs")])  # nothing is retried
+                self.assertFalse(self.out.exists())
+
+    def test_server_result_refused_after_done_carries_the_message(self):
+        """The zip is gone between «готово» and the download (410): the message, no retry."""
+        service, src = self.done(reply=(410, json.dumps(
+            {"error": "gone", "message": "Результат удалён"}, ensure_ascii=False), JSON))
+        code, out, err = run_cli([src, "--server", service.url, "--out", self.out])
+        self.assertEqual((code, self.out.exists()), (1, False))
+        self.assertIn("Результат удалён", err)
+        self.assert_key_stays_out(out, err)
+
+    def test_server_unreachable_is_a_clear_error_at_once(self):
+        """Nobody listens on that port: no waiting, no traceback, the address in the error."""
+        with socket.socket() as probe:           # a port that is free now
+            probe.bind(("127.0.0.1", 0))
+            url = f"http://127.0.0.1:{probe.getsockname()[1]}"
+        began = time.monotonic()
+        code, out, err = run_cli([self.source(), "--server", url, "--out", self.out])
+        self.assertEqual(code, 1)
+        self.assertIn(url, err)
+        self.assertIn("недоступен", err)
+        self.assert_key_stays_out(out, err)
+        self.assertLess(time.monotonic() - began, 10)
+
+    def test_server_that_is_not_http_is_a_clear_error(self):
+        """Something listens, but it does not speak HTTP (a wrong port): an error too."""
+        service = self.stand_in(FakeService({("POST", "/jobs"): [("raw", b"not HTTP\r\n\r\n")]}))
+        code, out, err = run_cli([self.source(), "--server", service.url, "--out", self.out])
+        self.assertEqual(code, 1)
+        self.assertIn(service.url, err)
+        self.assert_key_stays_out(out, err)
+
+    def test_server_that_never_answers_is_an_error_at_the_timeout(self):
+        """A connection that is accepted and then silence: the request ends at TIMEOUT_S."""
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))          # listens, but nobody accepts or answers
+        listener.listen()
+        began = time.monotonic()
+        code, out, err = run_cli([self.source(), "--server",
+                                  f"http://127.0.0.1:{listener.getsockname()[1]}", "--out", self.out],
+                                 timeout=0.5)
+        self.assertEqual(code, 1)
+        self.assertIn("недоступен", err)
+        self.assert_key_stays_out(out, err)
+        self.assertLess(time.monotonic() - began, HANG_S)
+
+    # --- polling: a look at the job fails -----------------------------------
+
+    def test_server_one_failed_look_is_tried_again(self):
+        """One state request without an answer: a WARNING, the next look goes on."""
+        for silent in ("drop", (503, '{"error": "unavailable", "message": "Рестарт"}', JSON)):
+            with self.subTest(silent=silent):
+                service = self.service(gets=[(200, job_json("running"), JSON), silent,
+                                             (200, job_json("done"), JSON)],
+                                       result={"отчёт/report.json": '{"source": "отчёт.jpg"}'})
+                code, out, err = run_cli([self.source(), "--server", service.url, "--out", self.out])
+                self.assertEqual(code, 0)
+                self.assertEqual(err.count("WARNING"), 1)
+                self.assertEqual(out.splitlines(), [f"Задание {JOB}: в очереди, место 2",
+                                                    f"Задание {JOB}: в работе", f"Задание {JOB}: готово",
+                                                    '{"source": "отчёт.jpg"}'])
+                self.assertEqual(service.requests().count(("GET", f"/jobs/{JOB}")), 3)
+                self.assert_key_stays_out(out, err)
+
+    def test_server_three_failed_looks_in_a_row_end_the_wait(self):
+        service = self.service(gets=["drop", "drop", "drop", (200, job_json("done"), JSON)])
+        code, out, err = run_cli([self.source(), "--server", service.url, "--out", self.out])
+        self.assertEqual((code, self.out.exists()), (1, False))
+        self.assertEqual(service.requests(), [("POST", "/jobs"),
+                                              *(("GET", f"/jobs/{JOB}"),) * 3])   # stopped at three
+        self.assertEqual(err.count("WARNING"), 2)              # the first two are told about …
+        self.assertIn(f"({core.POLL_FAILS})", err)             # … and the third: that the limit is hit
+        self.assertEqual(out.splitlines(), [f"Задание {JOB}: в очереди, место 2"])
+        self.assert_key_stays_out(out, err)
+
+    def test_server_two_failed_looks_then_the_job_goes_on(self):
+        """Failures in a row are counted, not all failures: one good look resets the count."""
+        service = self.service(gets=["drop", "drop", (200, job_json("running"), JSON), "drop",
+                                     "drop", (200, job_json("done"), JSON)],
+                               result={"отчёт/report.json": '{"source": "отчёт.jpg"}'})
+        code, out, err = run_cli([self.source(), "--server", service.url, "--out", self.out])
+        self.assertEqual((code, err.count("WARNING")), (0, 4))
+        self.assertEqual(out.splitlines()[-1], '{"source": "отчёт.jpg"}')
+
+    # --- the result zip -----------------------------------------------------
+
+    def test_server_zip_with_a_path_outside_out_is_an_error_nothing_written(self):
+        """A member that would leave --out makes the whole zip an error: not one member of
+        it is written, inside or out."""
+        escape = self.tmp / "x"
+        names = ["../x", "/x", "a/../../x", *(["C:/x"] if os.name == "nt" else [])]
+        zips = [zip_bytes({"отчёт/document.md": "# отчёт\n", name: b"written outside"})
+                for name in names]
+        # a member with a backslash, as a zip tool on Windows may write it (zipfile itself
+        # turns "\" into "/"): the same 4 bytes, so they go in place of the name
+        zips.append(zip_bytes({"отчёт/document.md": "# отчёт\n", "..#x": b"written outside"})
+                    .replace(b"..#x", b"..\\x"))
+        for data in zips:
+            member = zipfile.ZipFile(io.BytesIO(data)).namelist()[1]
+            with self.subTest(member=member):
+                service = self.service(gets=[(200, job_json("done"), JSON)], result=data)
+                code, out, err = run_cli([self.source(), "--server", service.url, "--out", self.out])
+                self.assertEqual(code, 1)
+                self.assertIn(repr(member), err)                  # the member is named
+                self.assert_key_stays_out(out, err)
+                self.assertFalse(escape.exists())
+                self.assertFalse((self.out / "x").exists())
+                self.assertFalse(self.out.exists())             # «отчёт» is not written either
+
+    def test_server_zip_that_is_no_zip_is_an_error(self):
+        service, src = self.done(reply=(200, bytes([0x50, 0x4B, 0x03, 0x04]) + b" broken",
+                                        "application/zip"))
+        code, out, err = run_cli([src, "--server", service.url, "--out", self.out])
+        self.assertEqual((code, self.out.exists()), (1, False))
+        self.assertIn("zip", err)
+        self.assert_key_stays_out(out, err)
+
+    def test_server_folder_without_report_is_a_warning_not_a_line(self):
+        service, src = self.done({"отчёт/document.md": "# отчёт\n"})
+        code, out, err = run_cli([src, "--server", service.url, "--out", self.out])
+        self.assertEqual(code, 0)
+        self.assertTrue((self.out / "отчёт" / "document.md").exists())
+        self.assertNotIn('{"source"', out)                     # no report: no line made up
+        self.assertEqual(err.count("WARNING"), 1)
+        self.assertIn("отчёт", err)
+
+    def test_server_zip_names_with_spaces_and_non_ascii_are_fine(self):
+        """The names the service really writes: a stem with spaces and Cyrillic, images inside."""
+        service, src = self.done({"отчёт (копия)/report.json": '{"source": "отчёт (копия).pdf"}',
+                                  "отчёт (копия)/document.md": "# x\n",
+                                  "отчёт (копия)/images/page 0.jpg": b"jpg"})
+        code, out, err = run_cli([src, "--server", service.url, "--out", self.out])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.splitlines()[-1], '{"source": "отчёт (копия).pdf"}')
+        self.assertEqual((self.out / "отчёт (копия)" / "images" / "page 0.jpg").read_bytes(), b"jpg")
+
+
