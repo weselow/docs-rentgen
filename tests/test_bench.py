@@ -117,10 +117,67 @@ class ReferenceKeyTests(unittest.TestCase):
         old = [{"id": "x", "text": "сверено", "checked": True},
                {"id": "gone", "text": "пропало", "checked": True},
                {"id": "draft-only", "text": "черновик", "checked": False}]
-        refs, lost = build.merge_references(items, old)
+        refs, lost = build.merge_references(items, old, [])
         self.assertEqual(refs, [{"id": "x", "text": "сверено", "checked": True},
                                 {"id": "y", "text": "новый y", "checked": False}])
         self.assertEqual([r["id"] for r in lost], ["gone"])  # a checked one with no block now
+
+
+class RebuildTests(unittest.TestCase):
+    PT = 0.3 / 800  # a shift of 0.3 pt on a page 800 pt high, in shares of the page
+
+    def item(self, page, bbox, draft="чер"):
+        iid = build.block_key("a0", page, bbox)
+        return {"id": iid, "pdf": "a/pdf/a0.pdf", "page": page, "bbox": bbox, "draft": draft}
+
+    def shifted(self, bbox, k):
+        return [v + self.PT * k for v in bbox]
+
+    def test_two_rebuilds_with_shifted_boxes_lose_no_checked_reference(self):
+        boxes = [[0.1, 0.1, 0.5, 0.2], [0.1, 0.3, 0.5, 0.4]]
+        rows, lost = build.merge_references([self.item(1, b) for b in boxes], [], [])
+        for r in rows:
+            r["text"], r["checked"] = "сверено " + r["id"], True
+        ids = [r["id"] for r in rows]
+        for k in (1, 2):  # two rebuilds in a row
+            items = [self.item(1, self.shifted(b, k)) for b in boxes]
+            rows, lost = build.merge_references(items, rows, lost)
+            self.assertEqual(lost, [])
+            self.assertEqual([r["id"] for r in rows], ids)
+            self.assertEqual([i["id"] for i in items], ids)  # items.jsonl keeps the ids too
+            self.assertTrue(all(r["checked"] for r in rows))
+
+    def test_one_box_serves_one_reference(self):
+        box = [0.1, 0.1, 0.5, 0.2]
+        old, _ = build.merge_references([self.item(1, box), self.item(1, self.shifted(box, 1))], [], [])
+        for r in old:
+            r["checked"] = True
+        items = [self.item(1, box)]
+        rows, lost = build.merge_references(items, old, [])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(lost), 1)
+
+    def test_block_without_a_pair_goes_to_lost_and_comes_back(self):
+        a, b = [0.1, 0.1, 0.5, 0.2], [0.1, 0.3, 0.5, 0.4]
+        rows, lost = build.merge_references([self.item(1, a), self.item(1, b)], [], [])
+        for r in rows:
+            r["text"], r["checked"] = "сверено", True
+        rows, lost = build.merge_references([self.item(1, a)], rows, lost)
+        self.assertEqual([r["id"] for r in lost], [build.block_key("a0", 1, b)])
+        rows, lost = build.merge_references([self.item(1, a)], rows, lost)  # lost kept, no dupes
+        self.assertEqual(len(lost), 1)
+        items = [self.item(1, a), self.item(1, self.shifted(b, 1))]
+        rows, lost = build.merge_references(items, rows, lost)
+        self.assertEqual(lost, [])
+        self.assertEqual([r["text"] for r in rows], ["сверено", "сверено"])
+
+    def test_other_page_is_not_a_pair(self):
+        box = [0.1, 0.1, 0.5, 0.2]
+        rows, _ = build.merge_references([self.item(1, box)], [], [])
+        rows[0]["checked"] = True
+        rows, lost = build.merge_references([self.item(2, box)], rows, [])
+        self.assertEqual(len(lost), 1)
+        self.assertFalse(rows[0]["checked"])
 
 
 if __name__ == "__main__":

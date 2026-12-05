@@ -76,14 +76,55 @@ def block_key(name, page, bbox):
     return f"{name}-p{page}-{hashlib.sha1(box.encode()).hexdigest()[:8]}"
 
 
-def merge_references(items, old):
-    """(rows for reference.jsonl, checked old rows with no block now). A block with an old row
-    keeps it (the checked text); a new one gets the draft, unchecked."""
-    have = {r["id"]: r for r in old}
-    rows = [have.get(it["id"]) or {"id": it["id"], "text": it["draft"], "checked": False}
-            for it in items]
-    ids = {it["id"] for it in items}
-    return rows, [r for r in old if r.get("checked") and r["id"] not in ids]
+MATCH_IOU = 0.9  # boxes of one block in two builds overlap at least this much
+
+
+def iou(a, b):
+    """Intersection over union of two boxes [x0, y0, x1, y1]."""
+    w = min(a[2], b[2]) - max(a[0], b[0])
+    h = min(a[3], b[3]) - max(a[1], b[1])
+    inter = max(w, 0) * max(h, 0)
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def overlap(item, row):
+    """How well an old row fits a new block: IoU on the same file and page; rows without a
+    box (old format) fit only the block with the same id."""
+    if row.get("bbox") and item.get("bbox"):
+        same = row.get("pdf") == item.get("pdf") and row.get("page") == item.get("page")
+        return iou(item["bbox"], row["bbox"]) if same else 0.0
+    return 1.0 if row["id"] == item["id"] else 0.0
+
+
+def merge_references(items, old, lost_before):
+    """(rows for reference.jsonl, checked rows with no block, to keep in reference.lost.jsonl).
+    A block takes the nearest old row on its page with IoU of MATCH_IOU or more, one row to one
+    block; the row keeps its id and checked text and the block takes the id (items change
+    in place). Checked rows from earlier builds that found no block are tried again."""
+    pool = list(old) + [r for r in lost_before if r["id"] not in {o["id"] for o in old}]
+    pairs = sorted(((overlap(it, r), i, j) for i, it in enumerate(items)
+                    for j, r in enumerate(pool)), reverse=True)
+    taken, used = {}, set()
+    for score, i, j in pairs:
+        if score >= MATCH_IOU and i not in taken and j not in used:
+            taken[i] = j
+            used.add(j)
+    out, ids = [], set()
+    for i, it in enumerate(items):
+        row = dict(pool[taken[i]]) if i in taken else {"text": it["draft"], "checked": False}
+        row["id"] = pool[taken[i]]["id"] if i in taken else it["id"]
+        while row["id"] in ids:  # a new block in the box of an old one
+            row["id"] += "-n"
+        ids.add(row["id"])
+        it["id"] = row["id"]
+        for k in ("pdf", "page", "bbox"):
+            if k in it:
+                row[k] = it[k]
+        out.append({k: row[k] for k in ("id", "pdf", "page", "bbox", "text", "checked",
+                                        "excluded") if k in row})
+    lost = [r for j, r in enumerate(pool) if j not in used and r.get("checked")]
+    return out, lost
 
 
 def build_a(sources, server):
@@ -98,15 +139,17 @@ def build_a(sources, server):
         for pdf in pdfs:
             items += scan_items(pdf.stem, read_jsonl(Path(tmp) / pdf.stem / "blocks.jsonl"))
             shutil.copyfile(Path(tmp) / pdf.stem / "mineru.zip", root / "a" / f"{pdf.stem}.zip")
-    write_jsonl(root / "a" / "items.jsonl", items)
     ref_path = root / "a" / "reference.jsonl"
-    rows, lost = merge_references(items, read_jsonl(ref_path))
+    lost_path = root / "a" / "reference.lost.jsonl"
+    rows, lost = merge_references(items, read_jsonl(ref_path), read_jsonl(lost_path))
+    write_jsonl(root / "a" / "items.jsonl", items)  # ids may have changed to the old ones
     write_jsonl(ref_path, rows)
+    if lost or lost_path.exists():
+        write_jsonl(lost_path, lost)
     if lost:
-        write_jsonl(root / "a" / "reference.lost.jsonl", lost)
         print(f"ВНИМАНИЕ: {len(lost)} сверенных эталонов без блока в новой сборке, "
-              f"сохранены в a/reference.lost.jsonl: {', '.join(r['id'] for r in lost)}",
-              flush=True)
+              f"хранятся в a/reference.lost.jsonl, вернутся при подходящем блоке: "
+              f"{', '.join(r['id'] for r in lost)}", flush=True)
     print(f"Набор А: {len(pdfs)} файлов, {len(items)} блоков", flush=True)
 
 
