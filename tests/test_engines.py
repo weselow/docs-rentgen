@@ -284,9 +284,10 @@ class OllamaTests(unittest.TestCase):
         self.reply = reply
         with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
             got = self.vl.read({"0_cut": b"cut", "0_whole": b"whole"})
-        self.assertEqual(list(got), ["0_whole"])                   # RapidOCR stays for the cut one
+        self.assertEqual(got, {"0_cut": None, "0_whole": "half of the text"})   # None: the cut one is rejected
         event = [json.loads(l) for l in out.getvalue().splitlines() if l.startswith("{")]
         self.assertEqual([e["event"] for e in event], ["vl_truncated"])
+        self.assertIn("ts", event[0])                              # same shape as the other journal events
         self.assertNotIn("half", out.getvalue())
 
     def test_untagged_model_uses_latest_for_chat_tags_and_pull(self):

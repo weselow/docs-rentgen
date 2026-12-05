@@ -74,7 +74,9 @@ ID_LABEL = re.compile(r"(огрнип|огрн|инн)(?:\W{0,3}кпп)?\W{0,3}$
 ID_LENGTHS = {"инн": (10, 12), "огрн": (13,), "огрнип": (15,)}
 ACCOUNT_LABEL = re.compile(r"(?:[рк]\s*/\s*сч?|расч\S*|корр?\S*|сч[её]т\S*)\W{0,3}$")
 SOURCE = {"ocr": "RapidOCR", "ocr-vl": "PaddleOCR-VL", "table": "MinerU VLM"}
-SUSPECT_RU = {"foreign letters": "чужие буквы",
+VL_CUT = "cut at the token limit"  # vl_rejected for an answer the reader did not finish
+SUSPECT_RU = {VL_CUT: "оборван на пределе длины",
+              "foreign letters": "чужие буквы",
               "Latin where RapidOCR reads Cyrillic": "латиница там, где RapidOCR читает кириллицу"}
 
 
@@ -646,10 +648,10 @@ class Merger:
 
     def read_vl(self, raw, rapid, page_no, place):
         """PaddleOCR-VL's reading of a scan block or an office picture unless it looks
-        invented; numbers checked against rapid, RapidOCR's text of the same place.
+        invented or was cut off; numbers checked against rapid, RapidOCR's text of the same place.
         Returns (text, source, extra for blocks.jsonl); doubts go to one review row."""
-        vl = clean_vl(raw)
-        suspect = vl_suspect(vl, rapid)
+        vl = clean_vl(raw)  # raw is None when the reader's answer was cut off
+        suspect = VL_CUT if raw is None else vl_suspect(vl, rapid)
         if suspect:
             text, source, extra = rapid, "ocr", {"vl_text": vl, "vl_rejected": suspect}
         else:

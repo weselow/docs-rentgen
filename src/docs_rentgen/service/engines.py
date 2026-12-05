@@ -141,30 +141,32 @@ class OllamaVL:
             result = json.load(response)
         content = result["message"]["content"]
         if result.get("done_reason") == "length":
-            return None  # the caller logs it and RapidOCR's text stays
+            return None  # the caller logs it; the key goes on as None (rejected)
         if not isinstance(content, str) or not content.strip():
             raise ValueError("empty response")
         return content
 
     def _read_one(self, item, deadline):
+        """(key, text, late, cut): cut means the answer hit the token limit and was dropped."""
         key, png = item
         for attempt in range(2):
             if time.monotonic() >= deadline:
-                return key, None, True
+                return key, None, True, False
             try:
                 text = self._chat(png)
                 if text is None:  # cut at the token limit: half a text would replace RapidOCR's whole text
-                    print(json.dumps({"event": "vl_truncated", "block": key, "limit": VL_MAX_TOKENS}),
-                          flush=True)
-                return key, text, False
+                    from docs_rentgen.service.jobs import log  # jobs imports this module
+                    log("vl_truncated", block=key, limit=VL_MAX_TOKENS)
+                return key, text, False, text is None
             except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as exc:
                 reason = _failure_reason(exc)
                 if attempt:
                     print(f"WARNING: Ollama block {key} failed: {reason}", file=sys.stderr)
-        return key, None, False
+        return key, None, False, False
 
-    def read(self, crops: dict[str, bytes]) -> dict[str, str]:
-        """Retry each failed crop once; missing keys retain RapidOCR in Merger."""
+    def read(self, crops: dict[str, bytes]) -> dict[str, str | None]:
+        """Retry each failed crop once; missing keys retain RapidOCR in Merger; a cut answer
+        comes back as None (Merger keeps RapidOCR and raises a doubt)."""
         if not crops:
             return {}
         start = time.monotonic()
@@ -172,11 +174,11 @@ class OllamaVL:
         try:
             with ThreadPoolExecutor(max_workers=self.threads) as pool:
                 results = list(pool.map(lambda item: self._read_one(item, deadline), crops.items()))
-            skipped = sum(late for _, _, late in results)
+            skipped = sum(r[2] for r in results)
             if skipped:
                 print(f"WARNING: Ollama read budget expired: {skipped} block(s) skipped",
                       file=sys.stderr)
-            texts = {key: text for key, text, _ in results if text is not None}
+            texts = {key: text for key, text, _, cut in results if text is not None or cut}
             if not texts:
                 raise RuntimeError("Ollama did not read any blocks")
             return texts

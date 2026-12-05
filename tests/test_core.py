@@ -261,6 +261,15 @@ class RentgenTests(unittest.TestCase):
         self.assertIn("| table | 1 |", review)                        # summary by kind
         self.assertIn("| uncovered | 1 |", review)
 
+    def test_cut_scan_block_keeps_rapidocr_and_is_a_doubt(self):
+        ocr = self.vl_ocr()
+        z = self.make_zip(self.vl_blocks())
+        cache = {}
+        (texts,) = read_blocks([(self.pdf, z, cache)], lambda crops: {k: None for k in crops}, ocr)
+        report = convert(self.pdf, z, self.tmp / "out", ocr, block_text=texts, lines_cache=cache)
+        self.assertEqual(self.kinds(report), ["vl_rejected", "vl_rejected"])
+        self.assertTrue(all("оборван на пределе длины" in d["reason"] for d in report["review"]))
+
     def test_review_numbers_differ_and_vl_rejected(self):
         def reader(crops):
             first, second = sorted(crops)
@@ -872,6 +881,16 @@ class OtherInputTests(unittest.TestCase):
         (row,) = report["review"]
         self.assertEqual(row["kind"], "vl_rejected")               # same doubt as for scan blocks
         self.assertEqual(row["where"], "рисунок images/page_0_image_5.jpg")
+
+    def test_cut_docx_picture_keeps_rapidocr_and_is_a_doubt(self):
+        _, _, out = self.docx_picture(0.6, None)                   # the reader's answer was cut: None
+        md, recs, report = self.read(out)
+        self.assertIn("> **Текст на рисунке (RapidOCR):** Печать организации", md)
+        (row,) = report["review"]
+        self.assertEqual(row["kind"], "vl_rejected")
+        self.assertIn("оборван на пределе длины", row["reason"])
+        (rec,) = [r for r in recs if r["type"] == "image"]
+        self.assertEqual((rec["vl_text"], rec["vl_rejected"]), ("", core.VL_CUT))
 
     def test_word_pages_next_block_not_inside_previous(self):
         body = (para("Вступление") + para("Состав работ: Приложение 1, таблица")
