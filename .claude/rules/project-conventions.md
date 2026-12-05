@@ -3,7 +3,7 @@
 ## Стек
 - Python >= 3.11 (`from __future__ import annotations` в каждом модуле)
 - Сборка: hatchling >= 1.26; установка и venv — `uv`
-- Зависимости команды (точные версии в `pyproject.toml`): pymupdf==1.28.2 (импорт `import pymupdf as fitz`), rapidocr==3.10.0, onnxruntime==1.31.0
+- Зависимости команды (точные версии в `pyproject.toml`): pymupdf==1.28.2 (импорт `import pymupdf as fitz`), rapidocr==3.10.0, onnxruntime==1.31.0, xlrd==2.0.2 (сверка чисел XLS; формул у XLS нет)
 - Зависимости сервиса — необязательная группа `service`: starlette, uvicorn, python-multipart, mcp, httpx (httpx нужен тестам). Команде они не нужны
 - Остальное — стандартная библиотека (argparse, zipfile, xml.etree, urllib, sqlite3, subprocess)
 - Внешнее: сервис docs-rentgen (Docker Compose на машине с видеокартой: MinerU 4.3, RapidOCR, PaddleOCR-VL через Ollama). Адрес — только аргумент `--server`, ключ клиента — переменная `RENTGEN_KEY`; по умолчанию их нет
@@ -49,7 +49,7 @@ docs/ARCHITECTURE.md, docs/SERVICE.md, docs/WORKFLOW.md, docs/OCR-COMPARISON.md,
 - Сервер, видеокарта, Docker и сеть в тестах не нужны (кроме первой загрузки моделей RapidOCR).
 
 ## Не использовать
-- Новые зависимости без нужды — команда держится на трёх пакетах и стандартной библиотеке; пакеты сервиса живут только в группе `service`.
+- Новые зависимости без нужды — команда держится на четырёх пакетах и стандартной библиотеке; пакеты сервиса живут только в группе `service`.
 - pytest-специфичные фикстуры и `assert` вместо `unittest`.
 - Адрес сервиса и ключи по умолчанию в коде; ключи, имена файлов и тексты документов в логах и ответах об ошибках.
 - Данные графиков, «угаданные» VLM, — выбрасываются, не возвращать.

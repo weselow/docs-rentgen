@@ -635,10 +635,10 @@ class PackagingTests(unittest.TestCase):
     ROOT = Path(__file__).resolve().parent.parent
 
     @unittest.skipUnless(sys.version_info >= (3, 11), "tomllib")
-    def test_the_command_keeps_three_dependencies_and_the_service_has_a_group(self):
+    def test_the_command_keeps_four_dependencies_and_the_service_has_a_group(self):
         import tomllib
         project = tomllib.loads((self.ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-        self.assertEqual(len(project["dependencies"]), 3)
+        self.assertEqual(len(project["dependencies"]), 4)
         service = " ".join(project["optional-dependencies"]["service"])
         for name in ("starlette", "uvicorn", "python-multipart", "mcp"):
             self.assertIn(name, service)

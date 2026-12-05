@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import tempfile
 import threading
 import time
@@ -834,17 +835,67 @@ class OtherInputTests(unittest.TestCase):
         self.assertIn("сверка с файлом не сделана", (self.tmp / "corrupt_docx" / "review.md").read_text(encoding="utf-8"))
         self.assertTrue(err.write.called)
 
-    def test_doc_and_xls_inputs(self):
-        for suffix, mark in (("doc", "<!-- раздел 1 -->"), ("xls", "<!-- лист 1 -->")):
-            src = self.tmp / f"old.{suffix}"
-            src.write_bytes(b"\xd0\xcf\x11\xe0 not parsed here")
-            z = self.mineru([[text_block("text", None, "Старый формат 12,5")]], suffix)
-            out = self.tmp / suffix
-            report = convert(src, z, out, FakeOCR([]))
-            md = (out / "document.md").read_text(encoding="utf-8")
-            self.assertIn(mark, md)
-            self.assertIn("Старый формат 12,5", md)
-            self.assertEqual(report["review"], [])
+    def test_doc_input_is_not_checked(self):
+        src = self.tmp / "old.doc"
+        src.write_bytes(b"\xd0\xcf\x11\xe0 not parsed here")
+        z = self.mineru([[text_block("text", None, "Старый формат 12,5")]], "doc")
+        out = self.tmp / "doc"
+        report = convert(src, z, out, FakeOCR([]))
+        md = (out / "document.md").read_text(encoding="utf-8")
+        self.assertIn("<!-- раздел 1 -->", md)
+        self.assertIn("Старый формат 12,5", md)
+        self.assertEqual(report["review"], [])
+
+    @staticmethod
+    def xls(path, cells):
+        """A real BIFF4 workbook (one sheet, a bare record stream xlrd reads): no xlwt here.
+        cells: [(row, col, number or text)]."""
+        def rec(code, data):
+            return struct.pack("<HH", code, len(data)) + data
+        out = rec(0x0409, struct.pack("<HHHH", 0, 0x10, 0, 0)) + rec(0x0042, struct.pack("<H", 1251))
+        for row, col, v in cells:
+            if isinstance(v, str):
+                raw = v.encode("cp1251")
+                out += rec(0x0204, struct.pack("<HHHH", row, col, 0, len(raw)) + raw)
+            else:
+                out += rec(0x0203, struct.pack("<HHHd", row, col, 0, v))
+        path.write_bytes(out + rec(0x000A, b""))
+        return path
+
+    def test_xls_checked_against_file(self):
+        src = self.xls(self.tmp / "old.xls", [(0, 0, "Итого по главе 12"), (0, 1, 12345.678),
+                                              (0, 2, 777.0), (0, 3, 3.0)])
+        z = self.mineru([[text_block("text", None, "Итого по главе 12 12,345.68 999")]], "xls")
+        out = self.tmp / "xls_out"
+        report = convert(src, z, out, FakeOCR([]))
+        (row,) = report["review"]
+        self.assertEqual((row["page"], row["kind"]), (1, "xls"))
+        self.assertIn("нет в выводе MinerU: 777; лишние: 999", row["reason"])
+        self.assertNotIn("формулы без сохранённого значения", row["reason"])
+        self.assertEqual((report["table_checks"][0]["reference"], report["table_checks"][0]["missing"]),
+                         ("xls", ["777"]))
+        md = (out / "document.md").read_text(encoding="utf-8")
+        self.assertIn("Листов сверено с файлом: 1, с расхождениями: 1.", md)
+        self.assertIn("У XLS сверяются только числа", md)  # honest: no formulas in .xls
+
+    def test_xls_all_numbers_match(self):
+        src = self.xls(self.tmp / "ok.xls", [(0, 1, 12345.678), (0, 2, 777.0)])
+        z = self.mineru([[text_block("text", None, "12,345.68 777")]], "xls")
+        report = convert(src, z, self.tmp / "xls_ok", FakeOCR([]))
+        self.assertEqual(report["review"], [])
+        self.assertEqual(len(report["table_checks"]), 1)
+
+    def test_xls_broken_file_is_a_review_row(self):
+        src = self.tmp / "junk.xls"
+        src.write_bytes(b"\xd0\xcf\x11\xe0 not parsed here")
+        z = self.mineru([[text_block("text", None, "Смета 777")]], "xls")
+        with mock.patch("sys.stderr") as err:
+            report = convert(src, z, self.tmp / "xls_junk", FakeOCR([]))
+        (row,) = report["review"]
+        self.assertEqual((row["where"], row["kind"]), ("книга", "xls"))
+        self.assertIn("сверка с файлом не сделана", row["reason"])
+        self.assertTrue(err.write.called)
+        self.assertNotIn("Смета", err.write.call_args_list[0].args[0])  # no document text in the log
 
     def xlsx(self):
         sheet = ('<sheetData><row r="1">'
