@@ -7,6 +7,7 @@ every job is looked at through its owner: a client sees its own jobs, the others
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -494,8 +495,22 @@ async def on_crash(request, exc):
     return error_response(ApiError(500, "internal", "Внутренняя ошибка сервиса"))
 
 
+def lifespan_of(route_list):
+    """The lifespan of the application: every endpoint that has one (mcp's session manager) runs
+    from the start of the application to its end."""
+    parts = [route.endpoint.lifespan for route in route_list if hasattr(route.endpoint, "lifespan")]
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app):
+        async with contextlib.AsyncExitStack() as stack:
+            for part in parts:
+                await stack.enter_async_context(part())
+            yield
+    return lifespan
+
+
 def make_app(route_list):
     """All routes (api, dashboard, mcp) behind the access log; every error answers in JSON."""
-    return Starlette(routes=route_list, middleware=[Middleware(AccessLog)],
+    return Starlette(routes=route_list, middleware=[Middleware(AccessLog)], lifespan=lifespan_of(route_list),
                      exception_handlers={ApiError: on_api_error, HTTPException: on_http_error,
                                          Exception: on_crash})

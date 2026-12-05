@@ -24,6 +24,7 @@ HAVE_SERVICE = all(importlib.util.find_spec(name) for name in
                    ("starlette", "uvicorn", "python_multipart", "httpx", "mcp"))
 
 if HAVE_SERVICE:  # an ImportError here is a failure, not a skip
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
     from starlette.testclient import TestClient
 
     from docs_rentgen.service import api, mcp
@@ -164,6 +165,8 @@ class McpTests(unittest.TestCase):
         self.addCleanup(self.jobs.close)
         self.app = api.make_app(mcp.routes(self.settings, self.jobs))
         self.client = TestClient(self.app, raise_server_exceptions=False)
+        self.client.__enter__()  # the lifespan: the session manager of /mcp runs inside it
+        self.addCleanup(self.client.__exit__, None, None, None)
         self.web = FakeWeb()
         self.web.dns.update({"files.example": [PUBLIC], "localhost": ["127.0.0.1", "::1"],
                              "2130706433": ["127.0.0.1"]})
@@ -229,6 +232,20 @@ class McpTests(unittest.TestCase):
         self.assertEqual(self.rpc("tools/list", key="key-wrong-0123456789").status_code, 401)
         answer = self.rpc("tools/call", {"name": "job_status", "arguments": {"id": "x"}}, key=None)
         self.assertEqual(answer.json()["error"], "unauthorized")
+
+    def test_one_session_manager_serves_every_request(self):
+        runs, real = [], StreamableHTTPSessionManager.run
+
+        def counted(manager):
+            runs.append(manager)
+            return real(manager)
+        with mock.patch.object(StreamableHTTPSessionManager, "run", counted):
+            app = api.make_app(mcp.routes(self.settings, self.jobs))
+            with TestClient(app) as client:
+                self.client = client
+                for _ in range(3):
+                    self.assertEqual(self.rpc("tools/list").status_code, 200)
+        self.assertEqual(len(runs), 1)  # started once by the lifespan, not once per request
 
     def test_the_key_is_checked_by_the_function_of_the_api(self):
         with mock.patch.object(api, "authenticate", wraps=api.authenticate) as check:  # same function as API
