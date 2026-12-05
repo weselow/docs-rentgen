@@ -634,7 +634,7 @@ class Merger:
                 self.wanted[key] = (page_no, bbox)
             return ""
         elif key in self.block_text:
-            text, source, extra = self.vl_text(pg, bbox, page_no, self.block_text[key])
+            text, source, extra = self.read_vl(self.block_text[key], pg.ocr_in(bbox), page_no, bbox)
         else:
             text, source = pg.ocr_in(bbox), "ocr"
             self.check_requisites(page_no, bbox, {SOURCE[source]: text})
@@ -643,10 +643,11 @@ class Merger:
                              "source": source, "text": text, "mineru_text": mineru, **extra})
         return text.strip()
 
-    def vl_text(self, pg, bbox, page_no, raw):
-        """PaddleOCR-VL's reading unless it looks invented; numbers checked against RapidOCR.
+    def read_vl(self, raw, rapid, page_no, place):
+        """PaddleOCR-VL's reading of a scan block or an office picture unless it looks
+        invented; numbers checked against rapid, RapidOCR's text of the same place.
         Returns (text, source, extra for blocks.jsonl); doubts go to one review row."""
-        vl, rapid = clean_vl(raw), pg.ocr_in(bbox)  # RapidOCR lines cached from the first pass
+        vl = clean_vl(raw)
         suspect = vl_suspect(vl, rapid)
         if suspect:
             text, source, extra = rapid, "ocr", {"vl_text": vl, "vl_rejected": suspect}
@@ -661,8 +662,8 @@ class Merger:
         doubt = vl_doubt(extra)
         if doubt:
             self.counts[doubt[0]] += 1
-            self.doubt(page_no, bbox, *doubt, readings=readings)
-        self.check_requisites(page_no, bbox, readings)
+            self.doubt(page_no, place, *doubt, readings=readings)
+        self.check_requisites(page_no, place, readings)
         return text, source, extra
 
     def check_table(self, pg, block, body, page_no):
@@ -801,22 +802,28 @@ def crop_png(page, bbox, dpi, pad=3):
 
 
 def block_crops(pdf, mineru_zip, ocr, dpi=240, lines_cache=None):
-    """{block_key: png} of the scan text blocks where RapidOCR is unsure."""
-    if Path(pdf).suffix.lower() in OFFICE:
-        return {}  # MinerU read the file itself: no scan blocks
+    """{block_key: png} of the scan text blocks, or of the pictures inside an office file,
+    where RapidOCR is unsure (MinerU read the text of an office file itself)."""
+    office = Path(pdf).suffix.lower() in OFFICE
     with tempfile.TemporaryDirectory() as tmp:
         with zipfile.ZipFile(mineru_zip) as z:
             z.extractall(tmp)
-        probe = Merger(pdf, Path(tmp), None, ocr, dpi, collect=True, lines_cache=lines_cache)
+        probe = (OfficeMerger if office else Merger)(pdf, Path(tmp), None, ocr, dpi, collect=True,
+                                                     lines_cache=lines_cache)
         probe.merge()
         crops = {}
-        for k, (n, bbox) in probe.wanted.items():
+        for k, want in probe.wanted.items():
+            if office:
+                crops[k] = want  # a picture is cut out by now: its png
+                continue
+            n, bbox = want
             png = crop_png(probe.doc[n - 1], bbox, dpi)
             if png is None:
                 print(f"WARNING: block {k} is outside page {n}, skipped", file=sys.stderr)
                 continue
             crops[k] = png
-        probe.doc.close()
+        if probe.doc:
+            probe.doc.close()
     return crops
 
 
@@ -1116,7 +1123,8 @@ def picture_pixmap(path, data=None):
 
 class OfficeMerger(Merger):
     """DOCX, DOC, XLSX, XLS: MinerU reads the file itself, so its text is exact and there
-    is no page image to OCR or to check tables against. Pictures inside go to RapidOCR;
+    is no page image to OCR or to check tables against. Pictures inside go to RapidOCR,
+    the unsure ones also to PaddleOCR-VL (collect=True lists them in self.wanted as pngs);
     DOCX gets Word's page marks, XLSX a check of numbers and formulas against the file."""
     PLACE = "where"  # no frame: rows are told apart by a picture or a sheet
 
@@ -1150,7 +1158,7 @@ class OfficeMerger(Merger):
                     self.md.append(f"<!-- стр. {page_no} -->")
                 self.md.extend(p for p in self.office_block(block, page_no) if p)
             self.sheet_words.append(" ".join(words))
-        if self.suffix in (".xlsx", ".xls"):
+        if self.suffix in (".xlsx", ".xls") and not self.collect:
             self.check_book()
         return "\n\n".join(self.md) + "\n"
 
@@ -1188,31 +1196,49 @@ class OfficeMerger(Merger):
                 parts.append(self.office_text(el, page_no, el.get("type")))
         return parts
 
+    def picture_lines(self, key, path):
+        """RapidOCR lines of a picture file (cached by key) and its raster for the reader."""
+        pix = picture_pixmap(path)
+        if key not in self.lines_cache:
+            self.lines_cache[key] = reading_order(ocr_lines(self.ocr, pix)) if pix else []
+        return self.lines_cache[key], pix
+
     def picture(self, el, page_no):
-        """Link to the picture and its text read by RapidOCR: MinerU leaves pictures
-        inside office files unread (scans of passports, stamps)."""
+        """Link to the picture and its text read by RapidOCR, or by PaddleOCR-VL where
+        RapidOCR was unsure: MinerU leaves pictures inside office files unread (scans of
+        passports, stamps)."""
         path = el.get("image_path")
         if not path or not (self.mineru_dir / path).exists():
+            return []
+        key = f"img_{Path(path).name}"
+        if self.collect:
+            lines, pix = self.picture_lines(key, self.mineru_dir / path)
+            if lines and min(ln[5] for ln in lines) < VL_BELOW:
+                self.wanted[key] = pix.tobytes("png")
             return []
         dest = self.out / "images" / Path(path).name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(self.mineru_dir / path, dest)
         parts, where = [f"![рисунок](images/{dest.name})"], f"рисунок images/{dest.name}"
-        pix = picture_pixmap(dest)
-        lines = reading_order(ocr_lines(self.ocr, pix)) if pix else []
+        lines, _ = self.picture_lines(key, dest)
         text = " ".join(ln[4] for ln in lines)
         if not text:
             return parts
         weakest = min(ln[5] for ln in lines)
-        self.counts["ocr"] += 1
-        self.records.append({"page": page_no, "type": "image", "bbox": None, "source": "ocr",
-                             "image": f"images/{dest.name}", "text": text,
-                             "confidence": round(weakest, 3)})
-        if weakest < VL_BELOW:
-            self.doubt(page_no, where, "picture", "текст рисунка прочитан RapidOCR, самая "
-                       f"слабая строка {weakest:.2f}", {"RapidOCR": text})
-        self.check_requisites(page_no, where, {"RapidOCR": text})
-        return parts + [f"> **Текст на рисунке (RapidOCR):** {text}"]
+        extra, source = {"confidence": round(weakest, 3)}, "ocr"
+        if key in self.block_text:
+            text, source, more = self.read_vl(self.block_text[key], text, page_no, where)
+            extra = {**extra, **more}
+        else:
+            if weakest < VL_BELOW:
+                self.doubt(page_no, where, "picture", "текст рисунка прочитан RapidOCR, самая "
+                           f"слабая строка {weakest:.2f}", {"RapidOCR": text})
+            self.check_requisites(page_no, where, {"RapidOCR": text})
+        self.counts[source] += 1
+        self.records.append({"page": page_no, "type": "image", "bbox": None, "source": source,
+                             "image": f"images/{dest.name}", "text": text, **extra})
+        reader = "PaddleOCR-VL" if source == "ocr-vl" else "RapidOCR"
+        return parts + [f"> **Текст на рисунке ({reader}):** {text}"]
 
     def check_book(self):
         kind = self.suffix[1:]
@@ -1272,7 +1298,7 @@ def office_head(src, m, engine, doubts, name):
     return [f"# {name}", "",
             f"Источник: `{name}`, sha256 `{sha256(Path(src))[:16]}…`. Разбор: MinerU "
             f"{meta.get('producer', {}).get('version', '?')} читает текст и таблицы из самого "
-            f"файла, без OCR; текст рисунков — RapidOCR. Метки `<!-- {m.unit} N -->` — {marks}.",
+            f"файла, без OCR; текст рисунков — {engine}. Метки `<!-- {m.unit} N -->` — {marks}.",
             "", f"{checked}Сомнения разбора — [review.md](review.md): {rows_ru(len(doubts))}.", ""]
 
 
@@ -1350,12 +1376,12 @@ def convert(pdf, mineru_zip, out, ocr=None, dpi=240, block_text=None, lines_cach
     name = Path(pdf).name if name is None else name
     out.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(mineru_zip, out / "mineru.zip")
+    office = Path(pdf).suffix.lower() in OFFICE
     engine = ("RapidOCR" if block_text is None else
-              f"RapidOCR, неуверенные блоки (< {VL_BELOW}) — PaddleOCR-VL")
+              f"RapidOCR, неуверенные {'рисунки' if office else 'блоки'} (< {VL_BELOW}) — PaddleOCR-VL")
     with tempfile.TemporaryDirectory() as tmp:
         with zipfile.ZipFile(mineru_zip) as z:
             z.extractall(tmp)
-        office = Path(pdf).suffix.lower() in OFFICE
         m = (OfficeMerger if office else Merger)(pdf, Path(tmp), out, ocr or OCR(), dpi,
                                                  block_text=block_text, lines_cache=lines_cache)
         body = m.merge()

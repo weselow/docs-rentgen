@@ -801,6 +801,54 @@ class OtherInputTests(unittest.TestCase):
         review = (out / "review.md").read_text(encoding="utf-8")
         self.assertIn("| 2 | рисунок images/page_0_image_5.jpg | picture, requisite |", review)
 
+    def docx_picture(self, conf, vl):
+        """A DOCX with one picture, RapidOCR reading it at conf; returns (ocr, calls of the reader,
+        out folder) after the two passes with a reader that answers vl."""
+        src = office_zip(self.tmp / "scan.docx", {"word/document.xml": f"<w:document {WORD}><w:body>"
+                                                  f"{para('Вступление')}</w:body></w:document>"})
+        blocks = [{"type": "text", "content": [{"type": "text", "content": "Вступление"}]},
+                  {"type": "image", "content": [{"type": "image_body", "content": "",
+                                                 "image_path": "images/page_0_image_5.jpg"}]}]
+        z = self.mineru([blocks], "docx", {"images/page_0_image_5.jpg": self.jpg()})
+        ocr, seen, out = FakeOCR([("Печать организации", (10, 10, 300, 40), conf)]), [], self.tmp / "out"
+
+        def reader(crops):
+            seen.append(crops)
+            return {k: vl for k in crops}
+
+        cache = {}
+        (texts,) = read_blocks([(src, z, cache)], reader, ocr)
+        convert(src, z, out, ocr, block_text=texts, lines_cache=cache)
+        return ocr, seen, out
+
+    def test_unsure_docx_picture_goes_to_vl_reader(self):
+        ocr, seen, out = self.docx_picture(0.6, "Печать организации Москва")
+        (crops,) = seen
+        (key,) = crops
+        self.assertEqual(key, "0_img_page_0_image_5.jpg")         # one unsure picture: job number + its file
+        self.assertTrue(crops[key].startswith(b"\x89PNG"))
+        self.assertEqual(ocr.calls, 1)                             # RapidOCR lines carried to pass two
+        md, recs, report = self.read(out)
+        self.assertIn("> **Текст на рисунке (PaddleOCR-VL):** Печать организации Москва", md)
+        self.assertIn("PaddleOCR-VL", md.split("Метки")[0])        # the head names the second model
+        (pic,) = [r for r in recs if r["type"] == "image"]
+        self.assertEqual((pic["source"], pic["rapidocr_text"]), ("ocr-vl", "Печать организации"))
+        self.assertEqual(report["review"], [])                     # the second model settled the doubt
+
+    def test_sure_docx_picture_stays_with_rapidocr(self):
+        ocr, seen, out = self.docx_picture(0.95, "не нужно")
+        self.assertEqual(seen, [])                                 # nothing unsure: reader not called
+        md, recs, _ = self.read(out)
+        self.assertIn("> **Текст на рисунке (RapidOCR):** Печать организации", md)
+
+    def test_invented_docx_picture_text_is_rejected(self):
+        _, _, out = self.docx_picture(0.6, "MALL ORTHOPEDICAL MEDICAL HOSPITAL")
+        md, recs, report = self.read(out)
+        self.assertIn("> **Текст на рисунке (RapidOCR):** Печать организации", md)
+        (row,) = report["review"]
+        self.assertEqual(row["kind"], "vl_rejected")               # same doubt as for scan blocks
+        self.assertEqual(row["where"], "рисунок images/page_0_image_5.jpg")
+
     def test_word_pages_next_block_not_inside_previous(self):
         body = (para("Вступление") + para("Состав работ: Приложение 1, таблица")
                 + para("Приложение 1", True))
