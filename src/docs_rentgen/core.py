@@ -26,6 +26,7 @@ import contextlib
 import html
 import http.client
 import json
+import math
 import os
 import re
 import secrets
@@ -36,6 +37,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+import zlib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -894,6 +896,8 @@ def read_part(z, name):
         raise OfficeTooBig(f"{name}: распаковка {size} байт, предел {PART_MAX}")
     try:
         return ET.fromstring(z.read(name))
+    except (zlib.error, zipfile.BadZipFile) as exc:
+        raise OfficeFileError(f"часть {name} повреждена: {exc}") from exc
     except ET.ParseError as exc:
         raise OfficeFileError(f"{name}: {exc}") from exc
 
@@ -911,16 +915,9 @@ class WordPages:
 
     @classmethod
     def read(cls, docx):
-        """None when the file has no page marks (not saved by Word) or is not readable;
-        OfficeFileError when it is too big to unpack."""
-        try:
-            with office_parts(docx) as z:
-                root = read_part(z, "word/document.xml")
-        except OfficeTooBig:
-            raise
-        except OfficeFileError as exc:
-            print(f"WARNING: no Word page marks in {Path(docx).name}: {exc}", file=sys.stderr)
-            return None
+        """None when the file has no page marks; OfficeFileError when it cannot be read."""
+        with office_parts(docx) as z:
+            root = read_part(z, "word/document.xml")
         word = cls(root)
         return word if word.page > 1 else None
 
@@ -977,7 +974,8 @@ def cell_value(c, strings, dates):
     if kind == "str":
         return "t", v.text
     if kind == "n" and int(c.get("s", 0)) not in dates:
-        return "n", float(v.text)
+        number = float(v.text)
+        return ("n", number) if math.isfinite(number) else (None, None)
     return None, None
 
 
@@ -1028,7 +1026,9 @@ def excel_numbers(text, lone=False):
         mantissa, _, exp = token.upper().partition("E")
         whole, _, frac = mantissa.partition(".")
         if lone or frac or exp or len(whole) > 1:
-            found.append((float(token), len(frac) - int(exp or 0)))
+            number = float(token)
+            if math.isfinite(number):
+                found.append((number, len(frac) - int(exp or 0)))
     return found
 
 
@@ -1134,9 +1134,11 @@ class OfficeMerger(Merger):
     def word_pages(self):
         try:
             return WordPages.read(self.src)
-        except OfficeTooBig as exc:
+        except OfficeFileError as exc:
+            print(f"WARNING: {self.src.name}: no check against the file: {type(exc).__name__}",
+                  file=sys.stderr)
             self.doubt(1, "файл", "office", f"файл не распакован, страницы Word не "
-                       f"определены, рисунки — только что выдал MinerU: {exc}", {})
+                       f"определены, сверка с файлом не сделана: {exc}", {})
             return None
 
     def office_text(self, el, page_no, kind):
@@ -1206,8 +1208,15 @@ class OfficeMerger(Merger):
 
     def check_sheet(self, page_no, sheet, words):
         name, values, texts, empty = sheet
-        missing, extra = sheet_diff(values, texts, words)
         where = f"лист «{name}»"
+        try:
+            missing, extra = sheet_diff(values, texts, words)
+        except (ValueError, OverflowError) as exc:
+            print(f"WARNING: {self.src.name}: no number check for sheet {page_no}: "
+                  f"{type(exc).__name__}", file=sys.stderr)
+            self.doubt(page_no, where, "xlsx",
+                       f"сверка чисел с файлом не сделана: {type(exc).__name__}", {})
+            return
         self.checks.append({"page": page_no, "bbox": None, "where": where, "reference": "xlsx",
                             "numbers": len(values), "missing": missing, "extra": extra})
         reasons = []

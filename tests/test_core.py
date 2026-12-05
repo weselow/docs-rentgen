@@ -696,6 +696,19 @@ def office_zip(path, files):
     return path
 
 
+def corrupt_office_part(path, files, name):
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        for part, data in files.items():
+            z.writestr(part, data)
+    with zipfile.ZipFile(path) as z:
+        info = z.getinfo(name)
+        start = info.header_offset + 30 + len(info.filename.encode()) + len(info.extra)
+    data = bytearray(path.read_bytes())
+    data[start + info.compress_size // 2] ^= 0xFF
+    path.write_bytes(data)
+    return path
+
+
 WORD = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
 SHEET = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
 RELS = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
@@ -808,6 +821,19 @@ class OtherInputTests(unittest.TestCase):
         self.assertIn("<!-- раздел 2 -->", md)
         self.assertEqual(report["pages"], 2)
 
+    def test_docx_corrupt_compressed_part_is_a_review_row(self):
+        src = corrupt_office_part(self.tmp / "corrupt.docx", {
+            "word/document.xml": f"<w:document {WORD}><w:body>{para('Текст', True)}</w:body></w:document>"
+        }, "word/document.xml")
+        z = self.mineru([[text_block("text", None, "Текст")]], "docx")
+        with mock.patch("sys.stderr") as err:
+            report = convert(src, z, self.tmp / "corrupt_docx", FakeOCR([]))
+        self.assertIn("сверка с файлом не сделана", report["review"][0]["reason"])
+        self.assertIn("word/document.xml", report["review"][0]["reason"])
+        self.assertIn("повреждена", report["review"][0]["reason"])
+        self.assertIn("сверка с файлом не сделана", (self.tmp / "corrupt_docx" / "review.md").read_text(encoding="utf-8"))
+        self.assertTrue(err.write.called)
+
     def test_doc_and_xls_inputs(self):
         for suffix, mark in (("doc", "<!-- раздел 1 -->"), ("xls", "<!-- лист 1 -->")):
             src = self.tmp / f"old.{suffix}"
@@ -884,6 +910,43 @@ class OtherInputTests(unittest.TestCase):
         self.assertEqual(core.sheet_diff([1.5e10], [], "1.50E+10"), ([], []))
         self.assertEqual(core.sheet_diff([2.5e-5], [], "2.5E-05 и 7"), ([], []))
         self.assertEqual(core.excel_numbers("1.50E+10"), [(1.5e10, -8)])
+
+    def test_xlsx_nonfinite_numbers_are_ignored(self):
+        src = self.broken_xlsx("nonfinite", lambda f: f.update({
+            "xl/worksheets/sheet1.xml": f["xl/worksheets/sheet1.xml"].replace(
+                b'<v>777</v>', b'<v>7E400</v>'),
+            "xl/sharedStrings.xml": f["xl/sharedStrings.xml"].replace(
+                "Итого по главе 12".encode(), b"7E400")
+        }))
+        z = self.mineru([[text_block("text", None, "7E400 -7E400 7e+400 12,345.68 15%")]], "xlsx")
+        report = convert(src, z, self.tmp / "nonfinite", FakeOCR([]))
+        self.assertEqual(report["review"][0]["where"], "лист «Смета»")
+        self.assertNotIn("inf", str(report["review"]))
+        self.assertEqual(report["table_checks"][0]["missing"], [])
+        self.assertEqual(report["table_checks"][0]["extra"], [])
+        self.assertEqual(core.excel_numbers("7E400 -7E400 7e+400"), [])
+        nan_cell = core.ET.fromstring(f'<c xmlns="{core.X_NS[1:-1]}"><v>NaN</v></c>')
+        self.assertEqual(core.cell_value(nan_cell, [], set()), (None, None))
+
+    def test_xlsx_sheet_diff_error_is_a_sheet_doubt(self):
+        z = self.mineru([[text_block("text", None, "Смета 777")]], "xlsx")
+        with mock.patch.object(core, "sheet_diff", side_effect=OverflowError("number too large")):
+            with mock.patch("sys.stderr") as err:
+                report = convert(self.xlsx(), z, self.tmp / "diff_error", FakeOCR([]))
+        (row,) = report["review"]
+        self.assertEqual(row["where"], "лист «Смета»")
+        self.assertIn("сверка чисел с файлом не сделана: OverflowError", row["reason"])
+        self.assertIn("сверка чисел с файлом не сделана", (self.tmp / "diff_error" / "review.md").read_text(encoding="utf-8"))
+        self.assertTrue(err.write.called)
+
+    def test_xlsx_corrupt_compressed_part_is_a_review_row(self):
+        with zipfile.ZipFile(self.xlsx()) as z:
+            files = {name: z.read(name) for name in z.namelist()}
+        src = corrupt_office_part(self.tmp / "corrupt.xlsx", files, "xl/worksheets/sheet1.xml")
+        self.assert_not_checked(src, "xl/worksheets/sheet1.xml")
+        review = (self.tmp / "out" / src.stem / "review.md").read_text(encoding="utf-8")
+        self.assertIn("сверка с файлом не сделана", review)
+        self.assertIn("повреждена", review)
 
     def broken_xlsx(self, name, change):
         with zipfile.ZipFile(self.xlsx()) as f:
@@ -1585,5 +1648,3 @@ class ServerTests(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(out.splitlines()[-1], '{"source": "отчёт (копия).pdf"}')
         self.assertEqual((self.out / "отчёт (копия)" / "images" / "page 0.jpg").read_bytes(), b"jpg")
-
-
