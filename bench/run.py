@@ -1,6 +1,7 @@
 """Runs one engine over one set and saves its answers to results/<set>-<engine>.jsonl.
 
   python -m bench.run a rapid   # RapidOCR as in docs-rentgen: Cyrillic PP-OCRv5, whole page
+  python -m bench.run a rapid-tight  # RapidOCR with the tight detector boxes of V6_DET (a check, not the service)
   python -m bench.run a v6      # the same RapidOCR with PP-OCRv6 medium Cyrillic recognition
   python -m bench.run a vl      # PaddleOCR-VL through Ollama, a crop per block
 
@@ -29,6 +30,10 @@ VL_MODEL = "hf.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF"  # the service default
 VL_THREADS, VL_BUDGET = 8, 3600  # parallel requests; s for the whole set
 V6_DIR = "models/pp-ocrv6-medium-cyrillic"
 V6_SHAPE = [3, 48, 640]  # RecResizeImg of the model's inference.yml
+# Tight detector boxes for v6: with RapidOCR's dilation and unclip 1.6 a line crop catches the
+# strokes of its neighbours, and PP-OCRv6 medium drops spaces and most letters of such a line
+# (set B: 23.2% CER -> 1.1%, docs-rentgen-7tm.3). PP-OCRv5 mobile does not care.
+V6_DET = {"Det.use_dilation": False, "Det.unclip_ratio": 1.2}
 
 
 def v6_keys(model):
@@ -42,7 +47,7 @@ def v6_keys(model):
 
 
 def v6_engine():
-    """RapidOCR with docs-rentgen's settings (ocr.rapid_params), PP-OCRv6 recognition."""
+    """RapidOCR with docs-rentgen's settings (ocr.rapid_params), PP-OCRv6 recognition, V6_DET."""
     from rapidocr import RapidOCR
     from rapidocr.utils.typings import LangRec
     model = data_dir() / V6_DIR
@@ -52,7 +57,8 @@ def v6_engine():
     for k in ("Rec.ocr_version", "Rec.model_type"):  # the model comes from a file, not a version
         del params[k]
     params.update({"Rec.lang_type": LangRec.CYRILLIC, "Rec.model_path": str(model / "inference.onnx"),
-                   "Rec.rec_keys_path": str(v6_keys(model)), "Rec.rec_img_shape": V6_SHAPE})
+                   "Rec.rec_keys_path": str(v6_keys(model)), "Rec.rec_img_shape": V6_SHAPE,
+                   **V6_DET})
     return RapidOCR(params=params)
 
 
@@ -99,7 +105,7 @@ def run_vl(items):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m bench.run", description=__doc__.splitlines()[0])
     ap.add_argument("set", choices=["a", "b"])
-    ap.add_argument("engine", choices=["rapid", "v6", "vl"])
+    ap.add_argument("engine", choices=["rapid", "rapid-tight", "v6", "vl"])
     args = ap.parse_args(argv)
     items = read_jsonl(data_dir() / args.set / "items.jsonl")
     if not items:
@@ -110,6 +116,9 @@ def main(argv=None):
         ocr = core.OCR()
         if args.engine == "v6":
             ocr.engine = v6_engine()  # OCR.run builds its own engine only when there is none
+        elif args.engine == "rapid-tight":
+            from rapidocr import RapidOCR
+            ocr.engine = RapidOCR(params={**rapid_params(), **V6_DET})
         rows, seconds, pages = run_ocr(items, ocr)
     out = data_dir() / "results" / f"{args.set}-{args.engine}"
     write_jsonl(out.with_suffix(".jsonl"), rows)
