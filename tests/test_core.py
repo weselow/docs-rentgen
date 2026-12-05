@@ -631,6 +631,47 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class CropPngTests(unittest.TestCase):
+    def _page(self, rotate):
+        doc = fitz.open()
+        page = doc.new_page(width=842, height=595)
+        page.draw_rect(fitz.Rect(40, 30, 140, 80), color=(0, 0, 0), fill=(0, 0, 0))  # black mark, unrotated coords
+        page.set_rotation(rotate)
+        return doc, page
+
+    def _dark(self, png):
+        pix = fitz.Pixmap(png)
+        s = pix.samples
+        n = pix.n
+        dark = sum(1 for i in range(0, len(s), n) if s[i] < 100)
+        return pix.width, pix.height, dark / (pix.width * pix.height)
+
+    def test_crop_hits_the_mark_on_every_rotation(self):
+        for rotate in (0, 90, 180, 270):
+            with self.subTest(rotate=rotate):
+                doc, page = self._page(rotate)
+                vis = fitz.Rect(40, 30, 140, 80) * page.rotation_matrix  # where the mark is shown
+                w, h = page.rect.width, page.rect.height
+                bbox = [vis.x0 / w, vis.y0 / h, vis.x1 / w, vis.y1 / h]
+                cw, ch, dark = self._dark(core.crop_png(page, bbox, 72, pad=0))
+                self.assertGreater(dark, 0.95)  # the cut is the mark, not another place
+                self.assertEqual((cw, ch), (round(vis.width), round(vis.height)))
+                doc.close()
+
+    def test_crop_at_page_edge_does_not_fail(self):
+        for rotate in (0, 90, 180, 270):
+            with self.subTest(rotate=rotate):
+                doc, page = self._page(rotate)
+                png = core.crop_png(page, [0.536, 0.925, 0.895, 0.981], 240)
+                self.assertTrue(png.startswith(b"\x89PNG"))
+                doc.close()
+
+    def test_crop_outside_page_is_none(self):
+        doc, page = self._page(90)
+        self.assertIsNone(core.crop_png(page, [1.2, 1.2, 1.4, 1.4], 72, pad=0))
+        doc.close()
+
+
 class RemoteParseTests(unittest.TestCase):
     def test_upload_keeps_extension(self):
         """mineru-kit tells the format by the extension: f1.docx, not f1.pdf."""
