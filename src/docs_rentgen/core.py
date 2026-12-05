@@ -741,26 +741,46 @@ class Merger:
         return styled(kind, block, self.text_of(pg, block, page_no), self.edge_seen)
 
     def leftovers(self, pg, blocks, page_no):
-        """Text under no MinerU block at all: native words if any, OCR on scans."""
-        if self.collect:
-            return []
+        """Text under no MinerU block at all: native words if any, OCR on scans. Far-apart
+        groups of it are separate frames; a scan frame where RapidOCR is unsure and that meets no
+        block goes to PaddleOCR-VL too (key left_<block_key>, never a block's)."""
         boxes = [b["bbox"] for b in blocks]
         for b in blocks:
             boxes += [s["bbox"] for s in sub_blocks(b)]
-        lost = pg.lost(lambda x, y: not any(Page.inside(bx, x, y) for bx in boxes))
+        free = lambda x, y: not any(Page.inside(bx, x, y) for bx in boxes)
+        lost = pg.lost(free)
         lost = [w for w in lost if any(ch.isalnum() for ch in w[1])]  # not lone dashes
         if len(lost) == 1 and lost[0][1].strip(" -–—.") == str(page_no):
             lost = []  # the page number MinerU left out
         if not lost:
             return []
-        self.uncovered.append({"page": page_no, "words": len(lost)})
-        bbox = [min(b[0] for b, _ in lost), min(b[1] for b, _ in lost),
-                max(b[2] for b, _ in lost), max(b[3] for b, _ in lost)]
-        text = " ".join(t for _, t in lost)
-        reader = "текстовый слой" if pg.info["kind"] == "text_layer" else "RapidOCR"
-        self.doubt(page_no, bbox, "uncovered", f"текст вне блоков MinerU, слов: {len(lost)}",
+        scan = pg.info["kind"] != "text_layer"
+        # the text layer stays one group, as before; only scans split (the model reads each frame)
+        groups = near_groups(lost) if scan else [lost]
+        if not self.collect:
+            self.uncovered.append({"page": page_no, "words": len(lost)})  # one entry per page
+        return [line for group in groups
+                for line in self.leftover_group(pg, group, free, boxes, page_no, scan)]
+
+    def leftover_group(self, pg, group, free, boxes, page_no, scan):
+        """One group of far-apart leftovers: its own frame, its own reader key, its own line."""
+        bbox = [min(b[0] for b, _ in group), min(b[1] for b, _ in group),
+                max(b[2] for b, _ in group), max(b[3] for b, _ in group)]
+        key = "left_" + block_key(page_no, bbox)
+        if self.collect:
+            if scan and not any(overlap(bbox, bx) for bx in boxes):  # a frame over a block is not sent
+                weakest = min(ln[5] for ln in pg.lines if Page.inside(bbox, ln[0], ln[1])
+                              and free(ln[0], ln[1]) and any(ch.isalnum() for ch in ln[4]))
+                if weakest < VL_BELOW:
+                    self.wanted[key] = (page_no, bbox)
+            return []
+        text = " ".join(t for _, t in group)
+        reader = "RapidOCR" if scan else "текстовый слой"
+        self.doubt(page_no, bbox, "uncovered", f"текст вне блоков MinerU, слов: {len(group)}",
                    {reader: text})
-        if reader == "RapidOCR":  # the text layer is exact; scans: stamps MinerU left out
+        if scan and key in self.block_text:
+            text = self.read_vl(self.block_text[key], text, page_no, bbox)[0].strip()
+        elif scan:  # the text layer is exact; scans: stamps MinerU left out
             self.check_requisites(page_no, bbox, {reader: text})
         return [f"> **Вне разметки MinerU (стр. {page_no}):** {text}"]
 
@@ -777,6 +797,27 @@ class Merger:
             self.md.extend(self.leftovers(pg, mp["blocks"], page_no))
             self.counts["ocr_pages"] += pg.ocr_ran
         return "\n\n".join(self.md) + "\n"
+
+
+def overlap(a, b):
+    """Do two [x0, y0, x1, y1] boxes share any area?"""
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def near_groups(found):
+    """[(edges, text)] split into groups by height: a new group starts where the gap above is
+    over two line heights. Each group keeps the order of the input; groups go top to bottom."""
+    groups, bottom, tall = [], 0.0, 0.0
+    for i in sorted(range(len(found)), key=lambda i: found[i][0][1]):
+        top, low = found[i][0][1], found[i][0][3]
+        height = low - top
+        if groups and top - bottom <= 2 * max(height, tall):
+            groups[-1].append(i)
+            bottom, tall = max(bottom, low), max(tall, height)
+        else:
+            groups.append([i])
+            bottom, tall = low, height
+    return [[found[i] for i in sorted(g)] for g in groups]
 
 
 def styled(kind, block, text, edge_seen):
@@ -1318,7 +1359,7 @@ KIND_RU = {"office": "офисный файл слишком велик для �
            "xlsx": "числа или формулы XLSX не сошлись с самим файлом",
            "xls": "числа XLS не сошлись с самим файлом (формулы у XLS не сверяются)",
            "numbers_differ": "PaddleOCR-VL и RapidOCR прочли разные числа",
-           "vl_rejected": "ответ PaddleOCR-VL похож на выдумку, оставлен RapidOCR",
+           "vl_rejected": "ответ PaddleOCR-VL отброшен (выдумка или обрыв), оставлен RapidOCR",
            "table": "числа таблицы VLM не сошлись с текстовым слоем или OCR",
            "uncovered": "текст вне блоков MinerU, дописан в конец страницы",
            "requisite": "ИНН, ОГРН, КПП, БИК, счета: ошибаются обе модели"}
@@ -1397,7 +1438,7 @@ def convert(pdf, mineru_zip, out, ocr=None, dpi=240, block_text=None, lines_cach
     # an office head names the second model only when it read at least one picture
     read_by_vl = block_text is not None and (not office or any(
         r["source"] == "ocr-vl" or "vl_rejected" in r for r in m.records))
-    engine = (f"RapidOCR, неуверенные {'рисунки' if office else 'блоки'} (< {VL_BELOW}) — PaddleOCR-VL"
+    engine = (f"RapidOCR, неуверенные {'рисунки' if office else 'блоки и текст вне блоков'} (< {VL_BELOW}) — PaddleOCR-VL"
               if read_by_vl else "RapidOCR")
     doubts = sorted(m.doubts, key=lambda d: (d["page"], d["bbox"][1] if d["bbox"] else 0))
     head = (office_head if office else document_head)(pdf, m, engine, doubts, name)

@@ -118,7 +118,8 @@ class OllamaVL:
     """Read PNG crops through Ollama while keeping the model ready in background."""
 
     def __init__(self, url, model, keep_alive="60s", num_ctx=4096, threads=8,
-                 timeout=120, budget=900):
+                 timeout=120, budget=900, log=None):
+        self.log = log or (lambda event, **fields: None)  # jobs.log from __main__ (jobs imports this module)
         self.url = url.rstrip("/")
         self.model = model if ":" in model.rsplit("/", 1)[-1] else model + ":latest"
         self.keep_alive, self.num_ctx = keep_alive, num_ctx
@@ -155,8 +156,7 @@ class OllamaVL:
             try:
                 text = self._chat(png)
                 if text is None:  # cut at the token limit: half a text would replace RapidOCR's whole text
-                    from docs_rentgen.service.jobs import log  # jobs imports this module
-                    log("vl_truncated", block=key, limit=VL_MAX_TOKENS)
+                    self.log("vl_truncated", block=key, limit=VL_MAX_TOKENS)
                 return key, text, False, text is None
             except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as exc:
                 reason = _failure_reason(exc)

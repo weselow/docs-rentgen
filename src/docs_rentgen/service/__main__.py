@@ -112,7 +112,7 @@ def build(settings):
     incoming = settings.data / "incoming"  # uploads of a crashed process: no one will move them
     shutil.rmtree(incoming, ignore_errors=True)
     incoming.mkdir(parents=True, exist_ok=True)
-    vl, gpu = OllamaVL(settings.ollama_url, settings.vl_model, settings.vl_keep_alive), api.GpuWatch()
+    vl, gpu = OllamaVL(settings.ollama_url, settings.vl_model, settings.vl_keep_alive, log=log), api.GpuWatch()
     engines = Engines(ocr=core.OCR(), vl=vl, free_gpu=gpu.wrap(engine_module.free_gpu))
     worker = Worker(jobs, engines, WorkerSettings(
         gpus=settings.gpus, min_free_mib=settings.min_free_mib, job_timeout=settings.job_timeout,

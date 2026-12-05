@@ -261,6 +261,119 @@ class RentgenTests(unittest.TestCase):
         self.assertIn("| table | 1 |", review)                        # summary by kind
         self.assertIn("| uncovered | 1 |", review)
 
+    def leftover_ocr(self, conf=0.6):
+        return FakeOCR([("Отбор: 1,20", (45, 405, 300, 420), 0.95),             # in a block, sure
+                        ("Печать организации Ромашка", (40, 170, 300, 185), conf)])   # in no block
+
+    def test_unsure_text_outside_blocks_goes_to_block_reader(self):
+        ocr, seen = self.leftover_ocr(), {}
+        blocks = [text_block("text", box(40, 400, 400, 440), ": 7")]
+
+        def reader(crops):
+            seen.update(crops)
+            return {k: "Печать организации «Ромашка»" for k in crops}
+
+        out, z, cache = self.tmp / "out", self.make_zip(blocks), {}
+        (texts,) = read_blocks([(self.pdf, z, cache)], reader, ocr)
+        report = convert(self.pdf, z, out, ocr, block_text=texts, lines_cache=cache)
+        (key,) = seen                                  # only the frame outside blocks: the block is sure
+        self.assertTrue(key.split("_", 1)[1].startswith("left_"))   # after the file index; no block_key or img_ key
+        md = (out / "document.md").read_text(encoding="utf-8")
+        self.assertIn("Вне разметки MinerU (стр. 1):** Печать организации «Ромашка»", md)
+        self.assertNotIn("Печать организации Ромашка", md)       # the VL reading replaces RapidOCR
+        self.assertIn("PaddleOCR-VL", md)                        # the head names the second model
+        (row,) = report["review"]
+        self.assertEqual(row["kind"], "uncovered")               # the doubt stays
+        self.assertEqual(row["readings"]["RapidOCR"], "Печать организации Ромашка")
+        self.assertEqual(ocr.calls, 1)
+
+    def test_far_apart_text_outside_blocks_goes_as_small_frames(self):
+        ocr = FakeOCR([("Шифр 12-34 лист 5", (45, 120, 300, 135), 0.6),            # in no block, unsure
+                       ("Основной текст блока 250 м", (45, 405, 400, 420), 0.95),   # in a block
+                       ("Печать организации Ромашка", (40, 650, 300, 665), 0.6)])   # in no block, unsure
+        blocks = [text_block("text", box(40, 400, 420, 440), "Основной текст блока 250 м")]
+        seen = {}
+
+        def reader(crops):
+            seen.update(crops)
+            return {k: "Шифр 12-34 лист 5" if float(k.split("_")[4]) < 0.5 else "Печать «Ромашка»"
+                    for k in crops}
+
+        out, z, cache = self.tmp / "out", self.make_zip(blocks), {}
+        (texts,) = read_blocks([(self.pdf, z, cache)], reader, ocr)
+        self.assertEqual(len(seen), 2)                  # two small frames, not one of the whole page
+        for k in seen:                                  # key: file, left, page, x0, y0, x1, y1
+            y0, y1 = float(k.split("_")[4]), float(k.split("_")[6])
+            self.assertFalse(y0 < 440 / H and y1 > 400 / H, k)    # no frame crosses the block
+        report = convert(self.pdf, z, out, ocr, block_text=texts, lines_cache=cache)
+        md = (out / "document.md").read_text(encoding="utf-8")
+        self.assertEqual(md.count("Основной текст блока"), 1)   # the block is not repeated outside
+        self.assertIn("Печать «Ромашка»", md)
+        self.assertNotIn("numbers_differ", self.kinds(report))
+
+    def test_far_apart_groups_on_a_scan_count_one_page(self):
+        ocr = FakeOCR([("Шифр 12-34 лист 5", (45, 120, 300, 135), 0.6),
+                       ("Основной текст блока 250 м", (45, 405, 400, 420), 0.95),
+                       ("Печать организации Ромашка", (40, 650, 300, 665), 0.6)])
+        blocks = [text_block("text", box(40, 400, 420, 440), "Основной текст блока 250 м")]
+        out = self.tmp / "out"
+        report = convert(self.pdf, self.make_zip(blocks), out, ocr)
+        self.assertEqual(len(report["uncovered"]), 1)            # one entry per page, not per group
+        self.assertEqual(report["uncovered"][0]["page"], 1)
+        self.assertIn("страниц с текстом вне разметки: 1", (out / "document.md").read_text(encoding="utf-8"))
+
+    def test_far_apart_text_layer_outside_blocks_is_one_line(self):
+        doc = fitz.open()
+        page = doc.new_page(width=W, height=H)
+        page.insert_text((50, 60), "Native heading 1.25 " * 3)
+        page.insert_text((50, 700), "Native footer 3.50 " * 3)
+        doc.save(self.pdf)
+        doc.close()
+        out = self.tmp / "out"
+        report = convert(self.pdf, self.make_zip([]), out, FakeOCR([]))
+        md = (out / "document.md").read_text(encoding="utf-8")
+        self.assertEqual(md.count("Вне разметки MinerU"), 1)     # as in main: one line per page
+        self.assertEqual(len(report["uncovered"]), 1)
+        self.assertEqual(len([r for r in report["review"] if r["kind"] == "uncovered"]), 1)
+
+    def test_text_outside_blocks_across_a_block_stays_rapidocr(self):
+        ocr = FakeOCR([("Шифр 12-34", (45, 120, 300, 135), 0.6)])
+        blocks = [text_block("text", box(280, 100, 420, 150), "x")]   # beside the line, but over its frame
+        z, cache = self.make_zip(blocks), {}
+        seen = {}
+        read_blocks([(self.pdf, z, cache)], lambda crops: seen.update(crops) or {}, ocr)
+        self.assertEqual([k for k in seen if "left_" in k], [])
+
+    def test_sure_text_outside_blocks_is_not_sent_to_reader(self):
+        ocr, seen = self.leftover_ocr(0.95), {}
+        z, cache = self.make_zip([]), {}
+        read_blocks([(self.pdf, z, cache)], lambda crops: seen.update(crops) or {}, ocr)
+        self.assertEqual(seen, {})
+
+    def test_text_layer_outside_blocks_is_not_sent_to_reader(self):
+        doc = fitz.open()
+        doc.new_page(width=W, height=H).insert_text((50, 60), "Native heading 1.25 " * 5)
+        doc.save(self.pdf)
+        doc.close()
+        z = self.make_zip([])
+        (texts,) = read_blocks([(self.pdf, z, {})], lambda crops: self.fail("asked"), FakeOCR([]))
+        self.assertEqual(texts, {})
+
+    def test_cut_text_outside_blocks_keeps_rapidocr(self):
+        ocr = self.leftover_ocr()
+        blocks = [text_block("text", box(40, 400, 400, 440), ": 7")]
+        out, z, cache = self.tmp / "out", self.make_zip(blocks), {}
+        (texts,) = read_blocks([(self.pdf, z, cache)], lambda crops: {k: None for k in crops}, ocr)
+        report = convert(self.pdf, z, out, ocr, block_text=texts, lines_cache=cache)
+        md = (out / "document.md").read_text(encoding="utf-8")
+        self.assertIn("Вне разметки MinerU (стр. 1):** Печать организации Ромашка", md)
+        (row,) = report["review"]
+        self.assertEqual(row["kind"], "uncovered, vl_rejected")
+        self.assertIn("оборван на пределе длины", row["reason"])
+
+    def test_vl_rejected_summary_covers_cut_answers_too(self):
+        self.assertIn("обрыв", core.KIND_RU["vl_rejected"])   # a cut answer lands here too
+
     def test_cut_scan_block_keeps_rapidocr_and_is_a_doubt(self):
         ocr = self.vl_ocr()
         z = self.make_zip(self.vl_blocks())
@@ -562,7 +675,7 @@ class RentgenTests(unittest.TestCase):
             reports = list(core.rentgen(files, out, parse, read, self.vl_ocr()))
         (f0, _), (f1, _) = files
         self.assertEqual(calls[0], [f0, f1])                            # one parse, disk paths
-        self.assertEqual([k[:2] for k in calls[1]], ["0_", "0_", "1_"])  # one read for both files
+        self.assertEqual([k[:2] for k in calls[1]], ["0_", "0_", "1_", "1_"])  # one read for both files; "1_": the late block and the unsure line outside blocks
         self.assertEqual([r["source"] for r in reports], ["отчёт.pdf", "смета.pdf"])  # files' order
         self.assertEqual((reports[0]["counts"]["mineru"], "mineru" in reports[1]["counts"]),
                          (1, False))                                    # each file gets its own zip
