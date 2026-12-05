@@ -22,8 +22,8 @@ ARG UV_PYTHON_INSTALL_DIR=/opt/python \
     UV_EXCLUDE_NEWER=2026-12-04T00:00:00Z
 RUN uv python install 3.12
 
-# MinerU in its own venv, as on the SSH server (README, "Сервер"): its OpenCV,
-# onnxruntime and torch pins do not mix with those of docs_rentgen.
+# MinerU in its own venv: its OpenCV, onnxruntime and torch pins do not mix
+# with those of docs_rentgen, so the service calls it as a separate process.
 ARG VLLM_WHEEL=https://github.com/vllm-project/vllm/releases/download/v0.30.0/vllm-0.30.0+cu129-cp38-abi3-manylinux_2_28_x86_64.whl
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv venv --python 3.12 /opt/mineru \
