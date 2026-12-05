@@ -12,6 +12,7 @@ import time
 import types
 import unittest
 import zipfile
+from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -358,6 +359,37 @@ class JobsTests(unittest.TestCase):
         self.assertEqual((job["state"], job["error"]), ("failed", "no_free_gpu"))
         self.assertGreaterEqual(job["steps"]["wait_s"], 0)
         self.assertFalse(self.job_dir(job_id).exists())
+
+    def accepted(self, job_id, ago):
+        """As if the job had been accepted a timedelta ago: its created is moved back."""
+        created = jobs_module.iso(jobs_module.now() - ago)
+        self.jobs._update(job_id, {"created": created}, "state = 'queued'")
+
+    def test_wait_s_is_the_time_from_created_to_started(self):
+        job_id = self.submit()
+        self.accepted(job_id, timedelta(seconds=120))        # two minutes behind other jobs
+        self.assertTrue(self.worker().step())
+        job = self.jobs.get(job_id)
+        self.assertEqual(job["state"], "done")
+        self.assertAlmostEqual(job["steps"]["wait_s"], 120, delta=5)  # the queue, not the last check
+
+    def test_gpu_wait_limit_is_not_extended_by_the_time_in_queue(self):
+        job_id = self.submit()
+        self.accepted(job_id, timedelta(hours=8))            # far past RENTGEN_GPU_WAIT already
+        worker = self.worker(gpu=lambda gpus, min_free_mib: None, gpu_wait=3600)
+        self.assertFalse(worker.step())                      # its GPU wait began at this check
+        self.assertEqual(self.jobs.get(job_id)["state"], "queued")
+
+    def test_no_free_gpu_wait_s_is_the_time_in_queue(self):
+        job_id = self.submit()
+        self.accepted(job_id, timedelta(hours=8))
+        worker = self.worker(gpu=lambda gpus, min_free_mib: None, gpu_wait=3600)
+        self.assertFalse(worker.step())                      # the wait starts at the first check
+        self.jobs._update(job_id, {"gpu_since": time.time() - 7200}, "state = 'queued'")
+        self.assertTrue(worker.step())                       # past RENTGEN_GPU_WAIT: failed
+        job = self.jobs.get(job_id)
+        self.assertEqual((job["state"], job["error"]), ("failed", "no_free_gpu"))
+        self.assertAlmostEqual(job["steps"]["wait_s"], 8 * 3600, delta=5)  # to the failure
 
     def test_gpu_check_error_waits(self):
         job_id = self.submit()
