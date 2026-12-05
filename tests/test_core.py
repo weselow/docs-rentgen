@@ -835,6 +835,30 @@ class OtherInputTests(unittest.TestCase):
         self.assertEqual((pic["source"], pic["rapidocr_text"]), ("ocr-vl", "Печать организации"))
         self.assertEqual(report["review"], [])                     # the second model settled the doubt
 
+    def test_picture_head_does_not_name_vl_and_is_rasterised_once(self):
+        with mock.patch.object(core, "picture_pixmap", wraps=core.picture_pixmap) as pixmap:
+            _, seen, out = self.docx_picture(0.95, "не нужно")
+        self.assertEqual(pixmap.call_count, 1)                     # pass two reads the cached lines
+        md, _, _ = self.read(out)
+        self.assertNotIn("PaddleOCR-VL", md.split("Метки")[0])     # the reader read nothing
+
+    def test_broken_docx_warns_once(self):
+        src = office_zip(self.tmp / "bad.docx", {"word/document.xml": "<w:document"})
+        z = self.mineru([[text_block("text", None, "Текст")]], "docx")
+        cache = {}
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            (texts,) = read_blocks([(src, z, cache)], lambda crops: {}, FakeOCR([]))
+            convert(src, z, self.tmp / "out", FakeOCR([]), block_text=texts, lines_cache=cache)
+        self.assertEqual(err.getvalue().count("no check against the file"), 1)
+
+    def test_big_picture_is_shrunk_before_the_reader(self):
+        pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 5000, 3000), False)
+        pix.clear_with(255)
+        png = core.shrunk_png(pix)
+        got = fitz.Pixmap(png)
+        self.assertLessEqual(max(got.width, got.height), core.VL_MAX_SIDE)
+        self.assertGreater(max(got.width, got.height), core.VL_MAX_SIDE // 2)   # halved, not crushed
+
     def test_sure_docx_picture_stays_with_rapidocr(self):
         ocr, seen, out = self.docx_picture(0.95, "не нужно")
         self.assertEqual(seen, [])                                 # nothing unsure: reader not called

@@ -53,6 +53,7 @@ POLL_FAILS = 3  # state requests without an answer in a row: the service is gone
 TIMEOUT_S = 60  # s per request: to connect, and for every piece of the answer
 STATE_RU = {"queued": "в очереди", "running": "в работе", "done": "готово",
             "failed": "ошибка", "deleted": "удалено"}  # the states of docs/SERVICE.md
+VL_MAX_SIDE = 2000  # office pictures are halved to this long side (an A4 block at 240 dpi is ~1950 px)
 VL_BELOW = 0.85  # PaddleOCR-VL re-reads a scan block whose weakest RapidOCR line is below this
 VERSION = 1
 
@@ -801,6 +802,13 @@ def crop_png(page, bbox, dpi, pad=3):
     return page.get_pixmap(dpi=dpi, clip=rect, colorspace=fitz.csRGB, alpha=False).tobytes("png")
 
 
+def shrunk_png(pix, side=VL_MAX_SIDE):
+    """PNG of a pixmap, halved until its long side is at most side (the reader's input limit)."""
+    while max(pix.width, pix.height) > side:
+        pix.shrink(1)
+    return pix.tobytes("png")
+
+
 def block_crops(pdf, mineru_zip, ocr, dpi=240, lines_cache=None):
     """{block_key: png} of the scan text blocks, or of the pictures inside an office file,
     where RapidOCR is unsure (MinerU read the text of an office file itself)."""
@@ -1144,7 +1152,8 @@ class OfficeMerger(Merger):
         return "лист" if self.suffix in (".xlsx", ".xls") else "раздел"
 
     def merge(self):
-        self.word = self.word_pages() if self.suffix == ".docx" else None
+        # pass one only collects picture crops: the warning and the doubt wait for pass two
+        self.word = self.word_pages() if self.suffix == ".docx" and not self.collect else None
         self.sheet_words, page_no = [], 0
         for mp in self.mj["pages"]:
             if not self.word:
@@ -1197,11 +1206,11 @@ class OfficeMerger(Merger):
         return parts
 
     def picture_lines(self, key, path):
-        """RapidOCR lines of a picture file (cached by key) and its raster for the reader."""
-        pix = picture_pixmap(path)
+        """RapidOCR lines of a picture file, cached by key (rasterised only on a miss)."""
         if key not in self.lines_cache:
+            pix = picture_pixmap(path)
             self.lines_cache[key] = reading_order(ocr_lines(self.ocr, pix)) if pix else []
-        return self.lines_cache[key], pix
+        return self.lines_cache[key]
 
     def picture(self, el, page_no):
         """Link to the picture and its text read by RapidOCR, or by PaddleOCR-VL where
@@ -1212,15 +1221,15 @@ class OfficeMerger(Merger):
             return []
         key = f"img_{Path(path).name}"
         if self.collect:
-            lines, pix = self.picture_lines(key, self.mineru_dir / path)
+            lines = self.picture_lines(key, self.mineru_dir / path)
             if lines and min(ln[5] for ln in lines) < VL_BELOW:
-                self.wanted[key] = pix.tobytes("png")
+                self.wanted[key] = shrunk_png(picture_pixmap(self.mineru_dir / path))
             return []
         dest = self.out / "images" / Path(path).name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(self.mineru_dir / path, dest)
         parts, where = [f"![рисунок](images/{dest.name})"], f"рисунок images/{dest.name}"
-        lines, _ = self.picture_lines(key, dest)
+        lines = self.picture_lines(key, dest)
         text = " ".join(ln[4] for ln in lines)
         if not text:
             return parts
@@ -1377,14 +1386,17 @@ def convert(pdf, mineru_zip, out, ocr=None, dpi=240, block_text=None, lines_cach
     out.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(mineru_zip, out / "mineru.zip")
     office = Path(pdf).suffix.lower() in OFFICE
-    engine = ("RapidOCR" if block_text is None else
-              f"RapidOCR, неуверенные {'рисунки' if office else 'блоки'} (< {VL_BELOW}) — PaddleOCR-VL")
     with tempfile.TemporaryDirectory() as tmp:
         with zipfile.ZipFile(mineru_zip) as z:
             z.extractall(tmp)
         m = (OfficeMerger if office else Merger)(pdf, Path(tmp), out, ocr or OCR(), dpi,
                                                  block_text=block_text, lines_cache=lines_cache)
         body = m.merge()
+    # an office head names the second model only when it read at least one picture
+    read_by_vl = block_text is not None and (not office or any(
+        r["source"] == "ocr-vl" or "vl_rejected" in r for r in m.records))
+    engine = (f"RapidOCR, неуверенные {'рисунки' if office else 'блоки'} (< {VL_BELOW}) — PaddleOCR-VL"
+              if read_by_vl else "RapidOCR")
     doubts = sorted(m.doubts, key=lambda d: (d["page"], d["bbox"][1] if d["bbox"] else 0))
     head = (office_head if office else document_head)(pdf, m, engine, doubts, name)
     (out / "document.md").write_text("\n".join(head) + "\n" + body, encoding="utf-8")

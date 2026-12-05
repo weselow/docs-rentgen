@@ -140,6 +140,8 @@ class OllamaVL:
         with self._open("/api/chat", body) as response:
             result = json.load(response)
         content = result["message"]["content"]
+        if result.get("done_reason") == "length":
+            return None  # the caller logs it and RapidOCR's text stays
         if not isinstance(content, str) or not content.strip():
             raise ValueError("empty response")
         return content
@@ -150,7 +152,11 @@ class OllamaVL:
             if time.monotonic() >= deadline:
                 return key, None, True
             try:
-                return key, self._chat(png), False
+                text = self._chat(png)
+                if text is None:  # cut at the token limit: half a text would replace RapidOCR's whole text
+                    print(json.dumps({"event": "vl_truncated", "block": key, "limit": VL_MAX_TOKENS}),
+                          flush=True)
+                return key, text, False
             except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as exc:
                 reason = _failure_reason(exc)
                 if attempt:

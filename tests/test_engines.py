@@ -275,6 +275,20 @@ class OllamaTests(unittest.TestCase):
         self.assertEqual(body["messages"], [{"role": "user", "content": "OCR:", "images": [base64.b64encode(b"PNG").decode()]}])
         self.assertEqual((engines.OCR_PROMPT, engines.VL_MAX_TOKENS), ("OCR:", 1024))
 
+    def test_truncated_answer_is_dropped_and_logged_without_text(self):
+        def reply(method, path, body):
+            cut = base64.b64encode(b"cut").decode() in body["messages"][0]["images"]
+            return 200, {"message": {"content": "half of the text"},
+                         "done_reason": "length" if cut else "stop"}
+
+        self.reply = reply
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            got = self.vl.read({"0_cut": b"cut", "0_whole": b"whole"})
+        self.assertEqual(list(got), ["0_whole"])                   # RapidOCR stays for the cut one
+        event = [json.loads(l) for l in out.getvalue().splitlines() if l.startswith("{")]
+        self.assertEqual([e["event"] for e in event], ["vl_truncated"])
+        self.assertNotIn("half", out.getvalue())
+
     def test_untagged_model_uses_latest_for_chat_tags_and_pull(self):
         self.vl = engines.OllamaVL(self.vl.url, "hf.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF", timeout=1)
         full = "hf.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF:latest"
