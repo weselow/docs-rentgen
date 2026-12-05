@@ -118,6 +118,14 @@ def pick_gpu(host):
     return free[0][1]
 
 
+def mineru_tier(paths, tier):
+    """MinerU 4.3 takes office files only at tier flash; a batch of office files alone gets it.
+    A mixed batch keeps the chosen tier (office files pass inside it)."""
+    if paths and all(Path(p).suffix.lower() in OFFICE for p in paths):
+        return "flash"
+    return tier
+
+
 def remote_parse(pdfs, host, tier, gpu, work):
     """Upload sources, run one MinerU batch, download zips, delete the job on the server.
     The extension stays: mineru-kit tells PDF, picture and office formats by it."""
@@ -129,6 +137,7 @@ def remote_parse(pdfs, host, tier, gpu, work):
         names.append(f"f{i}{pdf.suffix.lower()}")
         shutil.copyfile(pdf, up / names[-1])
     gpu = pick_gpu(host) if gpu == "auto" else int(gpu)
+    tier = mineru_tier(pdfs, tier)
     print(f"MinerU {tier} on {host}, GPU {gpu}: {len(pdfs)} file(s)", flush=True)
     try:
         ssh(host, f"mkdir -p {job}/in")

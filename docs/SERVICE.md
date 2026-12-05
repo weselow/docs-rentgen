@@ -25,7 +25,7 @@
 
 Ключ — в заголовке `Authorization: Bearer <ключ>`. Ответы — JSON, ошибка всегда `{"error": "<код>", "message": "<по-русски>"}`. Время — UTC, ISO 8601.
 
-**POST /jobs** — отправить файлы. `multipart/form-data`: одно или несколько полей `file`; `tier` — `basic`, `standard`, `advanced` (по умолчанию); `text_ocr` — `paddle-vl` (по умолчанию) или `rapidocr`.
+**POST /jobs** — отправить файлы. `multipart/form-data`: одно или несколько полей `file`; `tier` — `basic`, `standard`, `advanced` (по умолчанию); `text_ocr` — `paddle-vl` (по умолчанию) или `rapidocr`. Если все файлы задания офисные (docx, xlsx и т. п.), MinerU разбирает их на уровне `flash` вместо выбранного: другие уровни он для офисных файлов не принимает. Задание, где есть хотя бы один PDF или картинка, идёт на выбранном уровне.
 
 ```text
 curl -H "Authorization: Bearer $RENTGEN_KEY" -F file=@скан.pdf -F file=@смета.xlsx http://gpu-host:8080/jobs
