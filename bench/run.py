@@ -29,6 +29,10 @@ VL_MODEL = "hf.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF"  # the service default
 VL_THREADS, VL_BUDGET = 8, 3600  # parallel requests; s for the whole set
 V6_DIR = "models/pp-ocrv6-medium-cyrillic"
 V6_SHAPE = [3, 48, 640]  # RecResizeImg of the model's inference.yml
+# Tight detector boxes for v6: with RapidOCR's dilation and unclip 1.6 a line crop catches the
+# strokes of its neighbours, and PP-OCRv6 medium drops spaces and most letters of such a line
+# (set B: 23.2% CER -> 1.1%, docs-rentgen-7tm.3). PP-OCRv5 mobile does not care.
+V6_DET = {"Det.use_dilation": False, "Det.unclip_ratio": 1.2}
 
 
 def v6_keys(model):
@@ -42,7 +46,7 @@ def v6_keys(model):
 
 
 def v6_engine():
-    """RapidOCR with docs-rentgen's settings (ocr.rapid_params), PP-OCRv6 recognition."""
+    """RapidOCR with docs-rentgen's settings (ocr.rapid_params), PP-OCRv6 recognition, V6_DET."""
     from rapidocr import RapidOCR
     from rapidocr.utils.typings import LangRec
     model = data_dir() / V6_DIR
@@ -52,7 +56,8 @@ def v6_engine():
     for k in ("Rec.ocr_version", "Rec.model_type"):  # the model comes from a file, not a version
         del params[k]
     params.update({"Rec.lang_type": LangRec.CYRILLIC, "Rec.model_path": str(model / "inference.onnx"),
-                   "Rec.rec_keys_path": str(v6_keys(model)), "Rec.rec_img_shape": V6_SHAPE})
+                   "Rec.rec_keys_path": str(v6_keys(model)), "Rec.rec_img_shape": V6_SHAPE,
+                   **V6_DET})
     return RapidOCR(params=params)
 
 
