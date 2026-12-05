@@ -1,0 +1,44 @@
+# Tests on every push to any branch and on every pull request.
+#
+# The job is called "tests": the deploy script reads the result of a commit by
+# this name through the GitHub API (check-runs). With the matrix the check-runs
+# are named "tests (3.11)" and "tests (3.12)"; both count as "tests".
+# Actions are pinned by full commit SHA: the repository is public.
+on:
+  push:
+    # Any branch, "feature/x" included. A pushed tag does not start the tests.
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+# One run per branch (per pull request) at a time: a new push cancels the old
+# run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: tests
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python-version }}
+      # Two RapidOCR models: the first run downloads them, the cache spares
+      # the next ones. restore-keys keeps them when pyproject.toml changes
+      # and the models do not.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/docs-rentgen/rapidocr
+          key: rapidocr-${{ hashFiles('pyproject.toml') }}
+          restore-keys: rapidocr-
+      - run: uv venv .venv --python ${{ matrix.python-version }} && uv pip install --python .venv/bin/python -e ".[service]"
+      - run: .venv/bin/python -m unittest discover -s tests

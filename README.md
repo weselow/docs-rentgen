@@ -145,7 +145,7 @@ curl -X DELETE -H "Authorization: Bearer $RENTGEN_KEY" http://gpu-host:8080/jobs
 
 ## Команда docs-rentgen
 
-Команда отправляет файлы в сервис одним заданием, ждёт готовности и раскладывает результат по папкам. Нужен [uv](https://docs.astral.sh/uv/) и Python 3.10 или новее:
+Команда отправляет файлы в сервис одним заданием, ждёт готовности и раскладывает результат по папкам. Нужен [uv](https://docs.astral.sh/uv/) и Python 3.11 или новее:
 
 ```bash
 uv tool install git+https://github.com/weselow/docs-rentgen
@@ -254,6 +254,8 @@ uv venv .venv && uv pip install -e ".[service]"
 ```
 
 Без группы `[service]` тесты сервиса пропускаются. Тесты не обращаются ни к серверу, ни к сервису. При первом прогоне они скачивают две модели RapidOCR в `~/.cache/docs-rentgen/rapidocr` (или в `RENTGEN_MODELS`), для этого нужна сеть.
+
+Те же тесты автоматически идут на GitHub Actions при каждой отправке ветки и на каждый PR (`.github/workflows/tests.yml`).
 
 ## Лицензия
 
