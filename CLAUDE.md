@@ -67,18 +67,20 @@ uv venv .venv && uv pip install -e ".[service]"   # без [service] тесты 
 .venv/bin/python -m unittest discover -s tests     # Windows: .venv\Scripts\python.exe
 ```
 
-Тесты — `unittest`, не pytest. Сервер им не нужен. При первом прогоне скачиваются две модели RapidOCR в кэш пользователя `~/.cache/docs-rentgen/rapidocr` или в папку из `RENTGEN_MODELS` — без сети и без моделей в кэше тесты упадут.
+Тесты — `unittest`, не pytest; файлы по модулям: `tests/test_core.py` (команда и сборка), `test_api.py`, `test_jobs.py`, `test_engines.py`, `test_dashboard.py`, `test_mcp.py`, `test_retention.py` (сервис). Сервер, видеокарта и Docker им не нужны. При первом прогоне скачиваются две модели RapidOCR в кэш пользователя `~/.cache/docs-rentgen/rapidocr` или в папку из `RENTGEN_MODELS` — без сети и без моделей в кэше тесты упадут.
+
+Сервис: на машине с видеокартой — `cp .env.example .env`, ключи в `RENTGEN_KEYS`, `docker compose up -d` ([README](README.md), раздел «Установка сервиса»). Без видеокарты можно поднять только API для проверки запросов: `RENTGEN_KEYS=dev=<16 знаков и больше> RENTGEN_DATA=<папка> .venv/bin/python -m docs_rentgen.service --host 127.0.0.1 --port 8089` (задания встанут в очередь и будут ждать карту).
 
 ## Architecture Overview
 
-CLI-конвейер: файлы уходят по SSH на GPU-сервер к MinerU, ответ собирается на компьютере по блокам (текстовый слой, RapidOCR, PaddleOCR-VL на сомнительные блоки), на выходе `document.md` и `review.md`. Схемы по шагам, сегодняшняя и будущего сервиса, — [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Решения и план — [docs/WORKFLOW.md](docs/WORKFLOW.md), соглашения по коду — `.claude/rules/project-conventions.md`.
+Сервис на машине с видеокартой (Docker Compose: контейнер `rentgen` — API, очередь, MinerU, RapidOCR, дашборд, MCP; контейнер или служба Ollama с PaddleOCR-VL) принимает файлы по HTTP или MCP. Ответ MinerU собирается по блокам (текстовый слой, RapidOCR, PaddleOCR-VL на сомнительные блоки), на выходе `document.md` и `review.md` в zip. Команда `docs-rentgen --server <адрес>` — клиент сервиса (ключ в `RENTGEN_KEY`); без сервиса работает только `--mineru-zip <zip> --text-ocr rapidocr`. Схема по шагам — [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), договор API и переменные — [docs/SERVICE.md](docs/SERVICE.md), решения и план — [docs/WORKFLOW.md](docs/WORKFLOW.md), соглашения по коду — `.claude/rules/project-conventions.md`.
 
 ## Conventions & Patterns
 
 Репозиторий открытый. В файлы, коммиты, задачи и комментарии не попадает:
 
 - **данные заказчиков** — имена, номера закупок, тексты документов, реквизиты; примеры — обезличенные («скан изысканий», «<файл>.pdf»);
-- **адреса серверов** — только заглушка `user@gpu-host`; настоящий адрес — переменная `RENTGEN_HOST` в локальном `.env`, учётные записи и адреса для людей и агентов — в `connections.md` (оба вне git) (он в `.gitignore`, программа его сама не читает — загрузите в оболочку перед запуском);
+- **адреса серверов и ключи клиентов** — только заглушки `gpu-host` и `<ключ>`; настоящие адреса, учётные записи и ключи — в `connections.md` и локальном `.env` (оба вне git, в `.gitignore`; программа их сама не читает — ключ для команды загрузите в переменную `RENTGEN_KEY` перед запуском);
 - **личная почта**, пароли, токены и ключи;
 - **вырезки, эталоны и ответы моделей** с текстом заказчика — вне git; скрипты сравнения — в `bench/`, данные к ним — нет.
 
