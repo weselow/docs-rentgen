@@ -20,6 +20,7 @@ from starlette.routing import Route
 
 from docs_rentgen.service import api
 from docs_rentgen.service.jobs import iso, now
+from docs_rentgen.service.retention import expired
 
 CHALLENGE = 'Basic realm="docs-rentgen"'  # the browser then asks for a name (free) and the key
 NO_KEY = "Нужен ключ: в окне пароля введите его паролем, имя любое"
@@ -184,7 +185,7 @@ async def ready(request, settings, jobs):
     if job is None:
         raise api.ApiError(404, "not_found", "Такого задания нет")
     request.state.job = job["id"]  # the log line of this request
-    if job["state"] == "deleted":
+    if job["state"] == "deleted" or (job["state"] == "done" and expired(job, now())):
         raise api.ApiError(410, "gone", "Результат удалён")
     if job["state"] == "failed":
         raise api.ApiError(409, "not_ready", "Задание завершилось ошибкой, результата нет: "

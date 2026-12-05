@@ -16,6 +16,7 @@ import threading
 import time
 import unittest
 import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -382,6 +383,21 @@ class McpTests(unittest.TestCase):
         gone = self.submit_file()
         self.assertEqual(self.jobs.delete(gone), "deleted")
         self.assertIn("удал", self.refused("read_document", id=gone))
+
+    def test_deadline_blocks_document_and_review_before_retention_runs(self):
+        job_id = self.done_with(document_md(1))
+        at = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+        with mock.patch.object(mcp, "now", return_value=at, create=True):
+            for until, expired in ((at + timedelta(seconds=1), False),
+                                   (at - timedelta(seconds=1), True)):
+                self.jobs._update(job_id, {"result_until": until.isoformat()}, "1 = 1")
+                for tool in ("read_document", "read_review"):
+                    with self.subTest(result_until=until, tool=tool):
+                        if expired:
+                            self.assertIn("Результат удалён", self.refused(tool, id=job_id))
+                        else:
+                            self.assertEqual(self.ok(tool, id=job_id)["id"], job_id)
+                        self.assertEqual(self.jobs.get(job_id)["state"], "done")
 
     # --- links: where the server must not go -----------------------------------------------
 

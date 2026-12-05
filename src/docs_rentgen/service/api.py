@@ -29,7 +29,8 @@ from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Route
 
 from docs_rentgen import core
-from docs_rentgen.service.jobs import BAD_NAME, TEXT_OCR, TIERS, QueueFull, JobRunning, log
+from docs_rentgen.service.jobs import BAD_NAME, TEXT_OCR, TIERS, QueueFull, JobRunning, log, now
+from docs_rentgen.service.retention import expired
 
 MB = 1024 * 1024
 FIELD_MAX = 256  # bytes of a tier / text_ocr value
@@ -360,7 +361,7 @@ def make_result(settings, jobs):
         client = client_of(request, settings)
         job = await own_job(jobs, client, request.path_params["job_id"])
         request.state.job = job["id"]
-        if job["state"] == "deleted":
+        if job["state"] == "deleted" or (job["state"] == "done" and expired(job, now())):
             raise ApiError(410, "gone", "Результат удалён")
         if job["state"] == "failed":
             raise ApiError(409, "not_ready", "Задание завершилось ошибкой, результата нет: "

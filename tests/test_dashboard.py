@@ -366,6 +366,23 @@ class DashboardTests(unittest.TestCase):
         for path in self.links(job_id):
             self.assert_error(self.client.get(path, headers=bearer(KEYS["proj"])), 410, "gone")
 
+    def test_deadline_blocks_zip_and_review_before_retention_runs(self):
+        job_id = self.run_job("скан.doc")
+        at = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+        with mock.patch.object(dashboard, "now", return_value=at):
+            for until, expected in ((at + timedelta(seconds=1), 200),
+                                    (at - timedelta(seconds=1), 410)):
+                self.jobs._update(job_id, {"result_until": until.isoformat()}, "1 = 1")
+                for path in self.links(job_id):
+                    with self.subTest(result_until=until, path=path):
+                        response = self.client.get(path, headers=bearer(KEYS["proj"]))
+                        if expected == 410:
+                            self.assert_error(response, 410, "gone")
+                            self.assertEqual(response.json()["message"], "Результат удалён")
+                        else:
+                            self.assertEqual(response.status_code, 200)
+                        self.assertEqual(self.jobs.get(job_id)["state"], "done")
+
     def test_links_of_jobs_without_a_result_answer_not_ready(self):
         failed = self.fail_job()                                          # the oldest queued job goes first
         queued = self.submit("а.doc")

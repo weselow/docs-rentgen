@@ -39,7 +39,8 @@ from starlette.requests import Request
 from starlette.routing import Route
 
 from docs_rentgen.service import api
-from docs_rentgen.service.jobs import TEXT_OCR, TIERS, QueueFull, log
+from docs_rentgen.service.jobs import TEXT_OCR, TIERS, QueueFull, log, now
+from docs_rentgen.service.retention import expired
 
 MB = 1024 * 1024
 FETCH_TIMEOUT = 60  # s for the whole download of a link: connections, redirects, the body
@@ -473,7 +474,7 @@ async def own_job(jobs, job_id):
 
 async def finished_job(jobs, job_id):
     job = await own_job(jobs, job_id)
-    if job["state"] == "deleted":
+    if job["state"] == "deleted" or (job["state"] == "done" and expired(job, now())):
         raise ToolError("Результат удалён")
     if job["state"] == "failed":
         raise ToolError("Задание завершилось ошибкой, результата нет: " + (job["message"] or ""))
