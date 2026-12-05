@@ -24,6 +24,7 @@ import bisect
 import collections
 import contextlib
 import html
+import io
 import http.client
 import json
 import math
@@ -42,6 +43,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pymupdf as fitz
+import xlrd
 
 from .ocr import OCR, page_info, render, sha256
 
@@ -1016,6 +1018,27 @@ def xlsx_sheets(path):
     return sheets
 
 
+def xls_sheets(path):
+    """The same as xlsx_sheets for an old .xls, read with xlrd. xlrd gives values only: no
+    formulas, so the third list is always empty (the saved results of formulas come as numbers). Dates are left out as in XLSX.
+    OfficeFileError when xlrd cannot read the file (the error type only: no cell text)."""
+    try:  # logfile: xlrd would print its notes to stdout, and the service log is JSON lines
+        book = xlrd.open_workbook(str(path), formatting_info=False, logfile=io.StringIO())
+    except Exception as exc:  # xlrd raises XLRDError, but on junk also struct, Index, Key errors
+        raise OfficeFileError(f"xlrd не прочитал файл: {type(exc).__name__}") from exc
+    sheets = []
+    for sh in book.sheets():
+        numbers, texts = [], []
+        for row in range(sh.nrows):
+            for kind, value in zip(sh.row_types(row), sh.row_values(row)):
+                if kind == xlrd.XL_CELL_NUMBER:
+                    numbers.append(value)
+                elif kind == xlrd.XL_CELL_TEXT:
+                    texts.append(value)
+        sheets.append((sh.name, numbers, texts, []))
+    return sheets
+
+
 def excel_numbers(text, lone=False):
     """Numbers as MinerU writes Excel values, «12,345.67» (the comma groups thousands),
     «1.50E+10»: [(value, decimals)], decimals of «1.50E+10» are 2 - 10 = -8. Dates and
@@ -1127,8 +1150,8 @@ class OfficeMerger(Merger):
                     self.md.append(f"<!-- стр. {page_no} -->")
                 self.md.extend(p for p in self.office_block(block, page_no) if p)
             self.sheet_words.append(" ".join(words))
-        if self.suffix == ".xlsx":
-            self.check_xlsx()
+        if self.suffix in (".xlsx", ".xls"):
+            self.check_book()
         return "\n\n".join(self.md) + "\n"
 
     def word_pages(self):
@@ -1191,22 +1214,23 @@ class OfficeMerger(Merger):
         self.check_requisites(page_no, where, {"RapidOCR": text})
         return parts + [f"> **Текст на рисунке (RapidOCR):** {text}"]
 
-    def check_xlsx(self):
+    def check_book(self):
+        kind = self.suffix[1:]
         try:
-            sheets = xlsx_sheets(self.src)
+            sheets = (xlsx_sheets if kind == "xlsx" else xls_sheets)(self.src)
         except ValueError as exc:  # OfficeFileError, or a broken number format in styles
             print(f"WARNING: {self.src.name}: no check against the file: {type(exc).__name__}",
                   file=sys.stderr)
-            self.doubt(1, "книга", "xlsx", f"сверка с файлом не сделана: {exc}", {})
+            self.doubt(1, "книга", kind, f"сверка с файлом не сделана: {exc}", {})
             return
         if len(sheets) != len(self.sheet_words):
-            self.doubt(1, "книга", "xlsx", f"листов в файле {len(sheets)}, у MinerU "
+            self.doubt(1, "книга", kind, f"листов в файле {len(sheets)}, у MinerU "
                        f"{len(self.sheet_words)}: сверка чисел пропущена", {})
             return
         for page_no, (sheet, words) in enumerate(zip(sheets, self.sheet_words), 1):
-            self.check_sheet(page_no, sheet, words)
+            self.check_sheet(page_no, sheet, words, kind)
 
-    def check_sheet(self, page_no, sheet, words):
+    def check_sheet(self, page_no, sheet, words, kind):
         name, values, texts, empty = sheet
         where = f"лист «{name}»"
         try:
@@ -1214,10 +1238,10 @@ class OfficeMerger(Merger):
         except (ValueError, OverflowError) as exc:
             print(f"WARNING: {self.src.name}: no number check for sheet {page_no}: "
                   f"{type(exc).__name__}", file=sys.stderr)
-            self.doubt(page_no, where, "xlsx",
+            self.doubt(page_no, where, kind,
                        f"сверка чисел с файлом не сделана: {type(exc).__name__}", {})
             return
-        self.checks.append({"page": page_no, "bbox": None, "where": where, "reference": "xlsx",
+        self.checks.append({"page": page_no, "bbox": None, "where": where, "reference": kind,
                             "numbers": len(values), "missing": missing, "extra": extra})
         reasons = []
         if missing or extra:
@@ -1228,7 +1252,7 @@ class OfficeMerger(Merger):
                            f"({', '.join(empty[:5])}) — файл не пересчитан в Excel, "
                            "значений нет ни в файле, ни у MinerU")
         if reasons:
-            self.doubt(page_no, where, "xlsx", "; ".join(reasons),
+            self.doubt(page_no, where, kind, "; ".join(reasons),
                        {"MinerU": ", ".join(extra), "файл": ", ".join(missing)})
 
 
@@ -1242,7 +1266,9 @@ def office_head(src, m, engine, doubts, name):
              "лист": "листы книги"}[m.unit]
     checked = (f"Листов сверено с файлом: {len(m.checks)}, с расхождениями: "
                f"{sum(bool(c['missing'] or c['extra']) for c in m.checks)}. "
-               if m.suffix == ".xlsx" else "")
+               if m.suffix in (".xlsx", ".xls") else "")
+    if m.suffix == ".xls":
+        checked += "У XLS сверяются только числа: формулы не сверяются, их сохранённые результаты сверяются как числа. "
     return [f"# {name}", "",
             f"Источник: `{name}`, sha256 `{sha256(Path(src))[:16]}…`. Разбор: MinerU "
             f"{meta.get('producer', {}).get('version', '?')} читает текст и таблицы из самого "
@@ -1253,6 +1279,7 @@ def office_head(src, m, engine, doubts, name):
 KIND_RU = {"office": "офисный файл слишком велик для распаковки",
            "picture": "текст рисунка из офисного файла: RapidOCR не уверена",
            "xlsx": "числа или формулы XLSX не сошлись с самим файлом",
+           "xls": "числа XLS не сошлись с самим файлом (формулы у XLS не сверяются)",
            "numbers_differ": "PaddleOCR-VL и RapidOCR прочли разные числа",
            "vl_rejected": "ответ PaddleOCR-VL похож на выдумку, оставлен RapidOCR",
            "table": "числа таблицы VLM не сошлись с текстовым слоем или OCR",

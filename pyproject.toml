@@ -15,6 +15,7 @@ dependencies = [
     "pymupdf==1.28.2",
     "rapidocr==3.10.0",
     "onnxruntime==1.31.0",
+    "xlrd==2.0.2",
 ]
 
 [project.optional-dependencies]
