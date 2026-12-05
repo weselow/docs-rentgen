@@ -77,7 +77,10 @@ SOURCE = {"ocr": "RapidOCR", "ocr-vl": "PaddleOCR-VL", "table": "MinerU VLM"}
 VL_CUT = "cut at the token limit"  # vl_rejected for an answer the reader did not finish
 SUSPECT_RU = {VL_CUT: "оборван на пределе длины",
               "foreign letters": "чужие буквы",
-              "Latin where RapidOCR reads Cyrillic": "латиница там, где RapidOCR читает кириллицу"}
+              "Latin where RapidOCR reads Cyrillic": "латиница там, где RapidOCR читает кириллицу",
+              "odd symbols": "знак замены или китайские скобки",
+              "Latin and Cyrillic in one word": "латиница и кириллица в одном слове",
+              "a phrase repeats": "одна фраза повторяется, модель зациклилась"}
 
 
 # --- the service (docs/SERVICE.md) ---------------------------------------
@@ -367,6 +370,9 @@ def numbers(text, decimals_only=False):
 
 LATEX_CMD = re.compile(r"\\(?:underline|overline|text|textbf|textit|mathrm|mathbf)\b\s*")
 DOLLARS = re.compile(r"(\${1,2})([^$]+)\1")  # PaddleOCR-VL wraps a whole answer in `$…$`/`$$…$$`
+GREEK_CMD = re.compile(r"\\(Gamma|Delta|Theta|Lambda|Xi|Pi|Sigma|Phi|Psi|Omega)(?![A-Za-z])")
+GREEK_OF = {"Gamma": "Γ", "Delta": "Δ", "Theta": "Θ", "Lambda": "Λ", "Xi": "Ξ", "Pi": "Π",
+            "Sigma": "Σ", "Phi": "Φ", "Psi": "Ψ", "Omega": "Ω"}  # «\Lambda_KT»: a letter, not markup
 GREEK_CAPS = str.maketrans("ΓΠΦΛ", "ГПФЛ")  # PaddleOCR-VL: «ΓΠ3У», «РΦ» in Russian lines
 CYR = re.compile(r"[А-Яа-яЁё]")
 NON_CYR = re.compile(r"[A-Za-zΑ-Ωα-ω]")
@@ -381,6 +387,7 @@ def clean_vl(text):
     if m := DOLLARS.fullmatch(text.strip()):
         text = m.group(2)  # group 1 is the dollars themselves
     if "\\" in text:
+        text = GREEK_CMD.sub(lambda m: GREEK_OF[m.group(1)], text)
         text = re.sub(r"[{}]", "", LATEX_CMD.sub("", text))
         text = re.sub(r"\\[()\[\]]", "", text)
     lines = []
@@ -394,20 +401,55 @@ def clean_vl(text):
 
 ALLOWED_LETTER = re.compile(r"[А-Яа-яЁёA-Za-zα-ω]")
 LATIN = re.compile(r"[A-Za-z]")
+ODD_SYMBOL = re.compile(r"[\ufffd\u3008-\u3011]")  # replacement char, CJK brackets «《》»
+WORD_OF_LETTERS = re.compile(r"[^\W\d_]+")
+TWINS = {chr(c) for pair in LOOKALIKE.items() for c in pair}  # «C» and «С» read the same
+LOOP_SPAN, LOOP_TIMES = 12, 3  # a looping reader repeats a phrase: 2300 chars for 114
+
+
+def mostly_cyrillic(text):
+    letters = sum(c.isalpha() for c in text)
+    return letters > 0 and len(CYR.findall(text)) >= 0.6 * letters
+
+
+def mixed(word):
+    """Latin and Cyrillic in one word, lookalike twins aside («кульty», not «Cт3»)."""
+    rest = [c for c in word if c not in TWINS]
+    return any(LATIN.match(c) for c in rest) and any(CYR.match(c) for c in rest)
+
+
+def loops(vl, rapid):
+    """A span of LOOP_SPAN chars with a letter that the answer repeats LOOP_TIMES times, at
+    least twice as often as RapidOCR: the reader looped. A phrase of the text («в соответствии
+    с» three times, one misread by RapidOCR), dot leaders and a repeating column stay."""
+    vl, rapid = " ".join(vl.split()), " ".join(rapid.split())
+    for i in range(len(vl) - LOOP_SPAN + 1):
+        span = vl[i:i + LOOP_SPAN]
+        times = vl.count(span)
+        if times >= LOOP_TIMES and times >= 2 * rapid.count(span) and any(c.isalpha() for c in span):
+            return True
+    return False
 
 
 def vl_suspect(vl, rapid):
     """Why PaddleOCR-VL's reading of a block is not to be trusted, or None.
     On stamps and bad scans it invents text: Mongolian or Thai letters
     («бүс сурсөн хөлс»), English («MALL ORTHOPEDICAL MEDICAL HOSPITAL»),
-    Latin where RapidOCR sees Russian («ACCOUMAFFR» for «АССОЦИАЦИЯ»)."""
+    Latin where RapidOCR sees Russian («ACCOUMAFFR» for «АССОЦИАЦИЯ», «NCTO» for «исто»),
+    a word half Latin («кульty»), and it loops on a phrase."""
+    if vl.translate(LOOKALIKE) == rapid.translate(LOOKALIKE):
+        return None  # «pH» for «рН»: the same reading
     letters = [c for c in vl if c.isalpha()]
     if any(not ALLOWED_LETTER.match(c) for c in letters):
         return "foreign letters"
-    r_cyr, r_all = len(CYR.findall(rapid)), sum(c.isalpha() for c in rapid)
-    if r_all >= 5 and r_cyr >= 0.6 * r_all and letters and \
-            len(LATIN.findall(vl)) > 0.6 * len(letters):
+    if ODD_SYMBOL.search(vl):
+        return "odd symbols"
+    if mostly_cyrillic(rapid) and letters and len(LATIN.findall(vl)) > 0.6 * len(letters):
         return "Latin where RapidOCR reads Cyrillic"
+    if any(mixed(w) for w in WORD_OF_LETTERS.findall(vl)):
+        return "Latin and Cyrillic in one word"
+    if loops(vl, rapid):
+        return "a phrase repeats"
     return None
 
 

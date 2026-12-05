@@ -22,7 +22,7 @@ import pymupdf as fitz
 
 from docs_rentgen import core, ocr as ocr_module
 from docs_rentgen.core import (Page, clean_vl, convert, is_stamp, numbers, read_blocks, reading_order,
-                                misread_requisites, requisites, rows_ru, vl_suspect)
+                                misread_requisites, requisites, rows_ru, vl_suspect, SUSPECT_RU)
 
 W, H = 600, 800
 
@@ -208,6 +208,63 @@ class RentgenTests(unittest.TestCase):
         self.assertEqual(vl_suspect("ph. 2-e Specimen, dem 5,่ายกิจ", "y.248"), "foreign letters")
         self.assertEqual(vl_suspect("ACCOUMAFFR CHOPERTYNPPYMIK", "АССОЦИАЦИЯ САМОРИГУЛИРУВИЫХ"),
                          "Latin where RapidOCR reads Cyrillic")
+
+    def test_vl_suspect_short_latin_where_rapidocr_reads_cyrillic(self):
+        # table cell fragments: under 5 letters RapidOCR still tells the script
+        self.assertEqual(vl_suspect("NCTO", "исто"), "Latin where RapidOCR reads Cyrillic")
+        self.assertEqual(vl_suspect("bT", "ьт"), "Latin where RapidOCR reads Cyrillic")
+        self.assertIsNone(vl_suspect("Лист 5", "Лucт 5"))                   # Cyrillic answer stays
+
+    def test_vl_suspect_odd_symbols(self):
+        self.assertEqual(vl_suspect("Отчёт о раб\ufffdте", "Отчёт о ра"), "odd symbols")  # U+FFFD
+        self.assertEqual(vl_suspect("Акт № 7 от \u300aX\u300b 2025", "Акт № 7 от 2025"), "odd symbols")  # CJK
+        # full-width punctuation a Chinese model may put into an honest answer
+        self.assertIsNone(vl_suspect("Отметка\uff1a10\uff0c5 \uff08м\uff09", "Отметка 10,5 (м)"))
+
+    def test_vl_suspect_keeps_latin_word_rapidocr_lost(self):
+        # on a bad scan RapidOCR drops «ISO», «AutoCAD»: the answer is honest
+        self.assertIsNone(vl_suspect("Испытания по ГОСТ 1234-2020 и ISO 5678", "Испытания по ГОСТ 1234-2020 и 5678"))
+        self.assertIsNone(vl_suspect("Чертёж выполнен в программе AutoCAD", "Чертёж выполнен в программе"))
+        # RapidOCR's lookalike Cyrillic «GМТ» is the same word
+        self.assertIsNone(vl_suspect("отправлено 03.04.2025 10:45 GMT +03:00",
+                                     "отправлено 03.04.2025 10:45 G\u041c\u0422 +03:00"))
+
+    def test_vl_suspect_same_as_rapidocr_up_to_lookalikes(self):
+        # «pH» in Latin against RapidOCR's Cyrillic «рН»: one reading, not an invention
+        self.assertIsNone(vl_suspect("pH 7,2", "рН 7,2"))
+        self.assertIsNone(vl_suspect("KПП", "КПП"))
+        self.assertIsNotNone(vl_suspect("CKOЙ", "ской"))  # capitals for small letters: worse
+
+    def test_vl_suspect_latin_and_cyrillic_in_one_word(self):
+        self.assertEqual(vl_suspect("кульty", "культу"), "Latin and Cyrillic in one word")
+        # a Latin lookalike («C» in «Cт3пс») is the same letter
+        self.assertIsNone(vl_suspect("Сталь марки Cт3пс", "Стапь марки Ст3nс"))
+
+    def test_vl_suspect_repeated_phrase(self):
+        self.assertEqual(vl_suspect("Протокол испытаний " * 20, "Протокол испытаний грунта"),
+                         "a phrase repeats")
+        self.assertEqual(vl_suspect("Протокол " * 50, "Протокол"), "a phrase repeats")  # short RapidOCR
+        # RapidOCR lost three lines of four: a long honest answer stays
+        self.assertIsNone(vl_suspect("Объект: склад. Заказчик: фирма. Скважина № 3, глубина 12,0 м. "
+                                     "Грунт: суглинок тугопластичный.", "Объект: склад."))
+        self.assertIsNone(vl_suspect("Протокол испытаний грунта, лист 2 из 5", "Протокол"))
+        # RapidOCR repeats it too: a table column, not a loop
+        col = "суглинок тугопластичный; " * 3
+        self.assertIsNone(vl_suspect(col, col))
+        self.assertIsNone(vl_suspect("Введение" + "." * 40 + "3", "Введение 3"))  # dot leaders
+        # a phrase of the text three times, RapidOCR misread one and doubled a space
+        text = "Оплата в соответствии с п. 2, приёмка в соответствии с п. 3, отчёт в соответствии с п. 4."
+        self.assertIsNone(vl_suspect(text, text.replace("в соответствии с п. 2", "в соответствин  с п. 2")))
+
+    def test_vl_suspect_reasons_have_russian_text(self):
+        for vl, rapid in (("NCTO", "исто"), ("а\ufffd", "а"), ("кульty", "культу"),
+                          ("Протокол " * 50, "Протокол")):
+            self.assertIn(vl_suspect(vl, rapid), SUSPECT_RU)
+
+    def test_clean_vl_greek_capital_commands(self):
+        self.assertEqual(clean_vl("\\Lambda_KT"), "Λ_KT")                  # no Russian: stays Greek
+        self.assertEqual(clean_vl("\\Lambdaист 5"), "Лист 5")              # Russian line: Cyrillic
+        self.assertEqual(vl_suspect(clean_vl("\\Lambda_KT"), "AKT"), "foreign letters")
 
     def test_numbers(self):
         self.assertEqual(numbers("1,90 и 1.90, 7, 2020"), {"1.90": 2, "2020": 1})
