@@ -173,6 +173,58 @@ docker-compose.yml
 - Имя проекта: Compose называет тома по проекту — по умолчанию по имени папки, с ключом `-p <имя>` по этому имени. Том моделей тогда `<имя>_rentgen-models`; при смене имени том новый и пустой, первое задание скачает модели (около 4 ГБ) заново. Запускать всегда одной командой.
 - Требования к машине: драйвер NVIDIA от 535, nvidia-container-toolkit, Docker Compose v2, карта с 8 ГБ свободной памяти. Ollama из профиля `ollama` работает на карте только с драйвером от 550; на 535 она уходит на процессор — тогда Ollama ставится службой на саму машину (с `OLLAMA_VULKAN=1`, см. README), а `RENTGEN_OLLAMA_URL` указывает на неё.
 
+## Обновление из ветки production
+
+Сервер сам берёт новый коммит ветки `production` и выкатывает его: таймер systemd раз в 3 минуты запускает `deploy/deploy.sh`. Ключей от GitHub не нужно: скрипт читает результат тестов открытым API, поэтому репозиторий должен быть открытым.
+
+Один запуск, по шагам (за раз работает один запуск, остальные выходят молча):
+
+1. `git fetch` ветки `production`. Коммита нового нет или он уже отвергнут — выход.
+2. Изменились только `docs/`, `tests/`, `bench/`, `.beads/`, `.github/` или файлы `*.md` — образ не нужен: коммит запоминается выкаченным, рабочая копия переходит на него, сборки нет.
+3. Тесты коммита на GitHub (задание `tests`, оба запуска — `tests (3.11)` и `tests (3.12)`). Нет запусков или не все закончились — ждать следующего запуска таймера. Хоть один не `success` — коммит отвергнут навсегда.
+4. `RENTGEN_VERSION=<коммит> docker compose build rentgen`. Сбой сборки — коммит отвергнут, рабочая копия возвращается на выкаченный коммит.
+5. `GET /health` показывает `busy: true` — заданий в работе, замена ждёт следующего запуска (образ уже собран, повторная сборка займёт секунды). `busy: null` или сервис не отвечает — выкатываем: он и так не работает.
+6. Образ **запущенного** контейнера получает метку `docs-rentgen:previous` (метка `local` к этому моменту уже указывает на новую сборку).
+7. `docker compose up -d --no-build rentgen`. Профиль `ollama` не трогается.
+8. До `DEPLOY_HEALTH_WAIT` секунд (300) ждём `/health` со `status: ok` и `version`, равной коммиту. Дождались — коммит записан выкаченным. Нет — откат: метка `previous` возвращается в `local`, контейнер запускается снова, рабочая копия — на прежний коммит, новый отвергнут, скрипт завершается с ошибкой (systemd покажет сбой). Если запущенного контейнера до замены не было (первая выкатка), откатываться некуда — в журнале так и сказано.
+
+Первый запуск без записи о состоянии выкатывает то, что сейчас лежит в `origin/production`.
+
+### Как поставить
+
+На машине с видеокартой нужны `git`, `curl`, `python3`, `flock` (пакет util-linux), Docker Compose v2 и пользователь в группе `docker`.
+
+```bash
+git clone --branch production <адрес репозитория> /opt/docs-rentgen
+cd /opt/docs-rentgen
+cp .env.example .env          # ключи и настройки, см. «Переменные»; в git .env не попадает
+sudo cp deploy/rentgen-deploy.service deploy/rentgen-deploy.timer /etc/systemd/system/
+# в rentgen-deploy.service поправить User и пути, если клон лежит не в /opt/docs-rentgen
+sudo systemctl daemon-reload
+sudo systemctl enable --now rentgen-deploy.timer
+```
+
+Первая выкатка начнётся через 2 минуты после включения таймера (`OnBootSec`), потом проверка идёт раз в 3 минуты. Своя Ollama на машине — профиль `ollama` по-прежнему поднимается руками (`docker compose --profile ollama up -d`), выкатка его не трогает. Порт для проверки `/health` берётся из `RENTGEN_PORT` (в окружении или строкой в `.env`), по умолчанию 8080.
+
+### Журнал и состояние
+
+- `journalctl -u rentgen-deploy` — одна строка на событие: `deployed`, `skip`, `wait`, `start`, `rollback`, `error`, с коротким коммитом. Ключей, адресов и содержимого `.env` в ней нет.
+- `.deploy/docker.log` в клоне — вывод последней сборки и запуска (перезаписывается).
+- `.deploy/state` — строки `deployed=<коммит>` и `failed=<коммит>`. Чтобы повторить отвергнутый коммит (например, сборка упала из-за сети), удалите его строку `failed=…`; следующий запуск попробует снова.
+- Настройки скрипта — переменные окружения: `DEPLOY_BRANCH` (`production`), `DEPLOY_HEALTH_WAIT` (300), `DEPLOY_POLL` (5), `DEPLOY_REPO` (`владелец/имя`, по умолчанию из `git remote`), `DEPLOY_GITHUB_API`. Для службы их добавляют строкой `Environment=` в `rentgen-deploy.service`.
+
+### Откат руками
+
+```bash
+sudo systemctl disable --now rentgen-deploy.timer    # чтобы выкатка не вмешивалась
+cd /opt/docs-rentgen
+docker tag docs-rentgen:previous docs-rentgen:local
+docker compose up -d --no-build rentgen
+git checkout --detach <прежний коммит>               # клон и образ должны совпадать
+```
+
+Метка `previous` хранит образ, который работал перед последней выкаткой. Дальше выбрать: чинить в `production` (таймер подхватит новый коммит) или оставить как есть. После ручного отката включите таймер: `sudo systemctl enable --now rentgen-deploy.timer`.
+
 ## Логи
 
 Одна строка JSON на событие в stdout (`docker compose logs`): `event`, `job`, `client` (имя, не ключ), `state`, `duration_ms`, `pages`, код ошибки. HTTP: метод, путь без параметров, код, `duration_ms`, номер запроса (заголовок `X-Request-Id` в ответе). Никогда: ключи, имена файлов, текст документов и блоков.
@@ -194,6 +246,7 @@ docker-compose.yml
 | `service/dashboard.py`, `tests/test_dashboard.py` | страница и свои ссылки `/dashboard/jobs/{id}/result` и `/review` (любой действующий ключ, и при `RENTGEN_DASHBOARD_OPEN=1` тоже) | zap.10 |
 | `service/mcp.py`, `tests/test_mcp.py` | сервер MCP | zap.11 |
 | `docker-compose.yml`, `.env.example` | установка | zap.7 |
+| `deploy/deploy.sh`, `deploy/rentgen-deploy.service`, `deploy/rentgen-deploy.timer`, `tests/test_deploy.py` | выкатка из ветки `production` на сервере | awy.3 |
 | без файлов | приёмка: замеры и сверка с прежним путём по SSH (удалён в zap.9) | zap.16 |
 | `src/docs_rentgen/core.py`, `tests/test_core.py`, `src/docs_rentgen/vlocr.py` (удаление) | удаление SSH-пути и `RENTGEN_HOST`, режим `--server`; сделано после zap.16 | zap.9 |
 | `README.md`, `docs/`, `CLAUDE.md`, `.claude/rules/project-conventions.md` | инструкция и документы под готовый сервис | zap.17 |

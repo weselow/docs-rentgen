@@ -26,3 +26,6 @@ dist/
 # Local settings: server address and keys
 .env
 /connections.md
+
+# State of deploy/deploy.sh on the server
+/.deploy/

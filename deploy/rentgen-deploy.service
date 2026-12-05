@@ -1,0 +1,15 @@
+# docs-rentgen: update from the production branch.
+# Install: docs/SERVICE.md, "Обновление из ветки production". Copy to /etc/systemd/system/.
+# Change User (a user in the docker group) and the path to your clone.
+[Unit]
+Description=docs-rentgen: update the service from the production branch
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+User=deploy
+WorkingDirectory=/opt/docs-rentgen
+ExecStart=/opt/docs-rentgen/deploy/deploy.sh
+# A build with a cold cache is long; the timer does not start a second run while this one works.
+TimeoutStartSec=1h
