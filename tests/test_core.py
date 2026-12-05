@@ -261,6 +261,15 @@ class RentgenTests(unittest.TestCase):
         self.assertIn("| table | 1 |", review)                        # summary by kind
         self.assertIn("| uncovered | 1 |", review)
 
+    def test_cut_scan_block_keeps_rapidocr_and_is_a_doubt(self):
+        ocr = self.vl_ocr()
+        z = self.make_zip(self.vl_blocks())
+        cache = {}
+        (texts,) = read_blocks([(self.pdf, z, cache)], lambda crops: {k: None for k in crops}, ocr)
+        report = convert(self.pdf, z, self.tmp / "out", ocr, block_text=texts, lines_cache=cache)
+        self.assertEqual(self.kinds(report), ["vl_rejected", "vl_rejected"])
+        self.assertTrue(all("оборван на пределе длины" in d["reason"] for d in report["review"]))
+
     def test_review_numbers_differ_and_vl_rejected(self):
         def reader(crops):
             first, second = sorted(crops)
@@ -800,6 +809,88 @@ class OtherInputTests(unittest.TestCase):
                          (2, "рисунок images/page_0_image_5.jpg", "picture, requisite"))
         review = (out / "review.md").read_text(encoding="utf-8")
         self.assertIn("| 2 | рисунок images/page_0_image_5.jpg | picture, requisite |", review)
+
+    def docx_picture(self, conf, vl):
+        """A DOCX with one picture, RapidOCR reading it at conf; returns (ocr, calls of the reader,
+        out folder) after the two passes with a reader that answers vl."""
+        src = office_zip(self.tmp / "scan.docx", {"word/document.xml": f"<w:document {WORD}><w:body>"
+                                                  f"{para('Вступление')}</w:body></w:document>"})
+        blocks = [{"type": "text", "content": [{"type": "text", "content": "Вступление"}]},
+                  {"type": "image", "content": [{"type": "image_body", "content": "",
+                                                 "image_path": "images/page_0_image_5.jpg"}]}]
+        z = self.mineru([blocks], "docx", {"images/page_0_image_5.jpg": self.jpg()})
+        ocr, seen, out = FakeOCR([("Печать организации", (10, 10, 300, 40), conf)]), [], self.tmp / "out"
+
+        def reader(crops):
+            seen.append(crops)
+            return {k: vl for k in crops}
+
+        cache = {}
+        (texts,) = read_blocks([(src, z, cache)], reader, ocr)
+        convert(src, z, out, ocr, block_text=texts, lines_cache=cache)
+        return ocr, seen, out
+
+    def test_unsure_docx_picture_goes_to_vl_reader(self):
+        ocr, seen, out = self.docx_picture(0.6, "Печать организации Москва")
+        (crops,) = seen
+        (key,) = crops
+        self.assertEqual(key, "0_img_page_0_image_5.jpg")         # one unsure picture: job number + its file
+        self.assertTrue(crops[key].startswith(b"\x89PNG"))
+        self.assertEqual(ocr.calls, 1)                             # RapidOCR lines carried to pass two
+        md, recs, report = self.read(out)
+        self.assertIn("> **Текст на рисунке (PaddleOCR-VL):** Печать организации Москва", md)
+        self.assertIn("PaddleOCR-VL", md.split("Метки")[0])        # the head names the second model
+        (pic,) = [r for r in recs if r["type"] == "image"]
+        self.assertEqual((pic["source"], pic["rapidocr_text"]), ("ocr-vl", "Печать организации"))
+        self.assertEqual(report["review"], [])                     # the second model settled the doubt
+
+    def test_picture_head_does_not_name_vl_and_is_rasterised_once(self):
+        with mock.patch.object(core, "picture_pixmap", wraps=core.picture_pixmap) as pixmap:
+            _, seen, out = self.docx_picture(0.95, "не нужно")
+        self.assertEqual(pixmap.call_count, 1)                     # pass two reads the cached lines
+        md, _, _ = self.read(out)
+        self.assertNotIn("PaddleOCR-VL", md.split("Метки")[0])     # the reader read nothing
+
+    def test_broken_docx_warns_once(self):
+        src = office_zip(self.tmp / "bad.docx", {"word/document.xml": "<w:document"})
+        z = self.mineru([[text_block("text", None, "Текст")]], "docx")
+        cache = {}
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            (texts,) = read_blocks([(src, z, cache)], lambda crops: {}, FakeOCR([]))
+            convert(src, z, self.tmp / "out", FakeOCR([]), block_text=texts, lines_cache=cache)
+        self.assertEqual(err.getvalue().count("no check against the file"), 1)
+
+    def test_big_picture_is_shrunk_before_the_reader(self):
+        pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 5000, 3000), False)
+        pix.clear_with(255)
+        png = core.shrunk_png(pix)
+        got = fitz.Pixmap(png)
+        self.assertLessEqual(max(got.width, got.height), core.VL_MAX_SIDE)
+        self.assertGreater(max(got.width, got.height), core.VL_MAX_SIDE // 2)   # halved, not crushed
+
+    def test_sure_docx_picture_stays_with_rapidocr(self):
+        ocr, seen, out = self.docx_picture(0.95, "не нужно")
+        self.assertEqual(seen, [])                                 # nothing unsure: reader not called
+        md, recs, _ = self.read(out)
+        self.assertIn("> **Текст на рисунке (RapidOCR):** Печать организации", md)
+
+    def test_invented_docx_picture_text_is_rejected(self):
+        _, _, out = self.docx_picture(0.6, "MALL ORTHOPEDICAL MEDICAL HOSPITAL")
+        md, recs, report = self.read(out)
+        self.assertIn("> **Текст на рисунке (RapidOCR):** Печать организации", md)
+        (row,) = report["review"]
+        self.assertEqual(row["kind"], "vl_rejected")               # same doubt as for scan blocks
+        self.assertEqual(row["where"], "рисунок images/page_0_image_5.jpg")
+
+    def test_cut_docx_picture_keeps_rapidocr_and_is_a_doubt(self):
+        _, _, out = self.docx_picture(0.6, None)                   # the reader's answer was cut: None
+        md, recs, report = self.read(out)
+        self.assertIn("> **Текст на рисунке (RapidOCR):** Печать организации", md)
+        (row,) = report["review"]
+        self.assertEqual(row["kind"], "vl_rejected")
+        self.assertIn("оборван на пределе длины", row["reason"])
+        (rec,) = [r for r in recs if r["type"] == "image"]
+        self.assertEqual((rec["vl_text"], rec["vl_rejected"]), ("", core.VL_CUT))
 
     def test_word_pages_next_block_not_inside_previous(self):
         body = (para("Вступление") + para("Состав работ: Приложение 1, таблица")
