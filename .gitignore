@@ -29,3 +29,6 @@ dist/
 
 # State of deploy/deploy.sh on the server
 /.deploy/
+
+# OCR bench data: customer documents, crops, references, model answers (bench/README.md)
+/.bench/
