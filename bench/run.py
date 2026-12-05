@@ -1,6 +1,7 @@
 """Runs one engine over one set and saves its answers to results/<set>-<engine>.jsonl.
 
   python -m bench.run a rapid   # RapidOCR as in docs-rentgen: Cyrillic PP-OCRv5, whole page
+  python -m bench.run a rapid-tight  # RapidOCR with the tight detector boxes of V6_DET (a check, not the service)
   python -m bench.run a v6      # the same RapidOCR with PP-OCRv6 medium Cyrillic recognition
   python -m bench.run a vl      # PaddleOCR-VL through Ollama, a crop per block
 
@@ -104,7 +105,7 @@ def run_vl(items):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m bench.run", description=__doc__.splitlines()[0])
     ap.add_argument("set", choices=["a", "b"])
-    ap.add_argument("engine", choices=["rapid", "v6", "vl"])
+    ap.add_argument("engine", choices=["rapid", "rapid-tight", "v6", "vl"])
     args = ap.parse_args(argv)
     items = read_jsonl(data_dir() / args.set / "items.jsonl")
     if not items:
@@ -115,6 +116,9 @@ def main(argv=None):
         ocr = core.OCR()
         if args.engine == "v6":
             ocr.engine = v6_engine()  # OCR.run builds its own engine only when there is none
+        elif args.engine == "rapid-tight":
+            from rapidocr import RapidOCR
+            ocr.engine = RapidOCR(params={**rapid_params(), **V6_DET})
         rows, seconds, pages = run_ocr(items, ocr)
     out = data_dir() / "results" / f"{args.set}-{args.engine}"
     write_jsonl(out.with_suffix(".jsonl"), rows)

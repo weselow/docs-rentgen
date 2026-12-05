@@ -14,7 +14,7 @@ from bench import metrics
 from bench.files import data_dir, read_jsonl, references
 from docs_rentgen.core import clean_vl
 
-NAMES = {"rapid": "RapidOCR, Cyrillic PP-OCRv5", "v6": "PP-OCRv6 medium Cyrillic",
+NAMES = {"rapid": "RapidOCR, Cyrillic PP-OCRv5", "rapid-tight": "RapidOCR, тесные рамки (V6_DET)", "v6": "PP-OCRv6 medium Cyrillic",
          "vl": "PaddleOCR-VL-1.6 (после clean_vl)", "combo": "RapidOCR + PaddleOCR-VL ниже 0,85"}
 HEAD = ("| Движок | Блоков | Ошибки в символах | Числа | Блоков без ошибки в числах "
         "| Слов не из эталона | Время, с/стр. |\n|---|---|---|---|---|---|---|")
