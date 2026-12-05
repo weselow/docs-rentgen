@@ -89,12 +89,9 @@ def iou(a, b):
 
 
 def overlap(item, row):
-    """How well an old row fits a new block: IoU on the same file and page; rows without a
-    box (old format) fit only the block with the same id."""
-    if row.get("bbox") and item.get("bbox"):
-        same = row.get("pdf") == item.get("pdf") and row.get("page") == item.get("page")
-        return iou(item["bbox"], row["bbox"]) if same else 0.0
-    return 1.0 if row["id"] == item["id"] else 0.0
+    """How well an old row fits a new block: IoU on the same file and page."""
+    same = row.get("pdf") == item.get("pdf") and row.get("page") == item.get("page")
+    return iou(item["bbox"], row["bbox"]) if same else 0.0
 
 
 def merge_references(items, old, lost_before):

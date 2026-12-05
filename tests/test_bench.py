@@ -113,13 +113,17 @@ class ReferenceKeyTests(unittest.TestCase):
         self.assertEqual(len(set(ids)), 2)
 
     def test_rebuild_keeps_checked_references_and_reports_the_lost(self):
-        items = [{"id": "x", "draft": "новый x"}, {"id": "y", "draft": "новый y"}]
-        old = [{"id": "x", "text": "сверено", "checked": True},
-               {"id": "gone", "text": "пропало", "checked": True},
-               {"id": "draft-only", "text": "черновик", "checked": False}]
+        def blk(i, bbox):
+            return {"id": i, "pdf": "a.pdf", "page": 1, "bbox": bbox}
+        bx, by, bg, bd = ([0.1, 0.1, 0.5, 0.2], [0.1, 0.3, 0.5, 0.4],
+                          [0.1, 0.5, 0.5, 0.6], [0.1, 0.7, 0.5, 0.8])
+        items = [dict(blk("x", bx), draft="новый x"), dict(blk("y", by), draft="новый y")]
+        old = [dict(blk("x", bx), text="сверено", checked=True),
+               dict(blk("gone", bg), text="пропало", checked=True),
+               dict(blk("draft-only", bd), text="черновик", checked=False)]
         refs, lost = build.merge_references(items, old, [])
-        self.assertEqual(refs, [{"id": "x", "text": "сверено", "checked": True},
-                                {"id": "y", "text": "новый y", "checked": False}])
+        self.assertEqual(refs, [dict(blk("x", bx), text="сверено", checked=True),
+                                dict(blk("y", by), text="новый y", checked=False)])
         self.assertEqual([r["id"] for r in lost], ["gone"])  # a checked one with no block now
 
 
