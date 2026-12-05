@@ -287,6 +287,38 @@ class RentgenTests(unittest.TestCase):
         self.assertEqual(row["readings"]["RapidOCR"], "Печать организации Ромашка")
         self.assertEqual(ocr.calls, 1)
 
+    def test_far_apart_text_outside_blocks_goes_as_small_frames(self):
+        ocr = FakeOCR([("Шифр 12-34 лист 5", (45, 120, 300, 135), 0.6),            # in no block, unsure
+                       ("Основной текст блока 250 м", (45, 405, 400, 420), 0.95),   # in a block
+                       ("Печать организации Ромашка", (40, 650, 300, 665), 0.6)])   # in no block, unsure
+        blocks = [text_block("text", box(40, 400, 420, 440), "Основной текст блока 250 м")]
+        seen = {}
+
+        def reader(crops):
+            seen.update(crops)
+            return {k: "Шифр 12-34 лист 5" if float(k.split("_")[4]) < 0.5 else "Печать «Ромашка»"
+                    for k in crops}
+
+        out, z, cache = self.tmp / "out", self.make_zip(blocks), {}
+        (texts,) = read_blocks([(self.pdf, z, cache)], reader, ocr)
+        self.assertEqual(len(seen), 2)                  # two small frames, not one of the whole page
+        for k in seen:                                  # key: file, left, page, x0, y0, x1, y1
+            y0, y1 = float(k.split("_")[4]), float(k.split("_")[6])
+            self.assertFalse(y0 < 440 / H and y1 > 400 / H, k)    # no frame crosses the block
+        report = convert(self.pdf, z, out, ocr, block_text=texts, lines_cache=cache)
+        md = (out / "document.md").read_text(encoding="utf-8")
+        self.assertEqual(md.count("Основной текст блока"), 1)   # the block is not repeated outside
+        self.assertIn("Печать «Ромашка»", md)
+        self.assertNotIn("numbers_differ", self.kinds(report))
+
+    def test_text_outside_blocks_across_a_block_stays_rapidocr(self):
+        ocr = FakeOCR([("Шифр 12-34", (45, 120, 300, 135), 0.6)])
+        blocks = [text_block("text", box(280, 100, 420, 150), "x")]   # beside the line, but over its frame
+        z, cache = self.make_zip(blocks), {}
+        seen = {}
+        read_blocks([(self.pdf, z, cache)], lambda crops: seen.update(crops) or {}, ocr)
+        self.assertEqual([k for k in seen if "left_" in k], [])
+
     def test_sure_text_outside_blocks_is_not_sent_to_reader(self):
         ocr, seen = self.leftover_ocr(0.95), {}
         z, cache = self.make_zip([]), {}
@@ -304,7 +336,8 @@ class RentgenTests(unittest.TestCase):
 
     def test_cut_text_outside_blocks_keeps_rapidocr(self):
         ocr = self.leftover_ocr()
-        out, z, cache = self.tmp / "out", self.make_zip([]), {}
+        blocks = [text_block("text", box(40, 400, 400, 440), ": 7")]
+        out, z, cache = self.tmp / "out", self.make_zip(blocks), {}
         (texts,) = read_blocks([(self.pdf, z, cache)], lambda crops: {k: None for k in crops}, ocr)
         report = convert(self.pdf, z, out, ocr, block_text=texts, lines_cache=cache)
         md = (out / "document.md").read_text(encoding="utf-8")
