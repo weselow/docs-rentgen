@@ -24,6 +24,7 @@ import bisect
 import collections
 import contextlib
 import html
+import io
 import http.client
 import json
 import math
@@ -1019,22 +1020,22 @@ def xlsx_sheets(path):
 
 def xls_sheets(path):
     """The same as xlsx_sheets for an old .xls, read with xlrd. xlrd gives values only: no
-    formulas, so the third list is always empty. Dates are left out as in XLSX.
+    formulas, so the third list is always empty (the saved results of formulas come as numbers). Dates are left out as in XLSX.
     OfficeFileError when xlrd cannot read the file (the error type only: no cell text)."""
-    try:
-        book = xlrd.open_workbook(str(path), formatting_info=False)
-        sheets = []
-        for sh in book.sheets():
-            numbers, texts = [], []
-            for row in range(sh.nrows):
-                for kind, value in zip(sh.row_types(row), sh.row_values(row)):
-                    if kind == xlrd.XL_CELL_NUMBER:
-                        numbers.append(value)
-                    elif kind == xlrd.XL_CELL_TEXT:
-                        texts.append(value)
-            sheets.append((sh.name, numbers, texts, []))
+    try:  # logfile: xlrd would print its notes to stdout, and the service log is JSON lines
+        book = xlrd.open_workbook(str(path), formatting_info=False, logfile=io.StringIO())
     except Exception as exc:  # xlrd raises XLRDError, but on junk also struct, Index, Key errors
         raise OfficeFileError(f"xlrd не прочитал файл: {type(exc).__name__}") from exc
+    sheets = []
+    for sh in book.sheets():
+        numbers, texts = [], []
+        for row in range(sh.nrows):
+            for kind, value in zip(sh.row_types(row), sh.row_values(row)):
+                if kind == xlrd.XL_CELL_NUMBER:
+                    numbers.append(value)
+                elif kind == xlrd.XL_CELL_TEXT:
+                    texts.append(value)
+        sheets.append((sh.name, numbers, texts, []))
     return sheets
 
 
@@ -1267,7 +1268,7 @@ def office_head(src, m, engine, doubts, name):
                f"{sum(bool(c['missing'] or c['extra']) for c in m.checks)}. "
                if m.suffix in (".xlsx", ".xls") else "")
     if m.suffix == ".xls":
-        checked += "У XLS сверяются только числа: формул в старом формате файл не отдаёт. "
+        checked += "У XLS сверяются только числа: формулы не сверяются, их сохранённые результаты сверяются как числа. "
     return [f"# {name}", "",
             f"Источник: `{name}`, sha256 `{sha256(Path(src))[:16]}…`. Разбор: MinerU "
             f"{meta.get('producer', {}).get('version', '?')} читает текст и таблицы из самого "

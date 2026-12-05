@@ -3,7 +3,7 @@
 ## Стек
 - Python >= 3.11 (`from __future__ import annotations` в каждом модуле)
 - Сборка: hatchling >= 1.26; установка и venv — `uv`
-- Зависимости команды (точные версии в `pyproject.toml`): pymupdf==1.28.2 (импорт `import pymupdf as fitz`), rapidocr==3.10.0, onnxruntime==1.31.0, xlrd==2.0.2 (сверка чисел XLS; формул у XLS нет)
+- Зависимости команды (точные версии в `pyproject.toml`): pymupdf==1.28.2 (импорт `import pymupdf as fitz`), rapidocr==3.10.0, onnxruntime==1.31.0, xlrd==2.0.2 (сверка чисел XLS; у XLS сверяются числа, в том числе сохранённые результаты формул, сами формулы — нет)
 - Зависимости сервиса — необязательная группа `service`: starlette, uvicorn, python-multipart, mcp, httpx (httpx нужен тестам). Команде они не нужны
 - Остальное — стандартная библиотека (argparse, zipfile, xml.etree, urllib, sqlite3, subprocess)
 - Внешнее: сервис docs-rentgen (Docker Compose на машине с видеокартой: MinerU 4.3, RapidOCR, PaddleOCR-VL через Ollama). Адрес — только аргумент `--server`, ключ клиента — переменная `RENTGEN_KEY`; по умолчанию их нет

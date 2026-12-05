@@ -853,12 +853,15 @@ class OtherInputTests(unittest.TestCase):
         def rec(code, data):
             return struct.pack("<HH", code, len(data)) + data
         out = rec(0x0409, struct.pack("<HHHH", 0, 0x10, 0, 0)) + rec(0x0042, struct.pack("<H", 1251))
-        for row, col, v in cells:
+        out += rec(0x041E, bytes([10]) + b"dd/mm/yyyy")  # BIFF4 format 0: the only one, a date
+        for fmt in (1, 0):  # XF 0: no such format (a plain number), XF 1: the date format
+            out += rec(0x0443, struct.pack("<BBHBBHI", 0, fmt, 0, 0, 0, 0, 0))
+        for row, col, v, *xf in cells:
             if isinstance(v, str):
                 raw = v.encode("cp1251")
                 out += rec(0x0204, struct.pack("<HHHH", row, col, 0, len(raw)) + raw)
             else:
-                out += rec(0x0203, struct.pack("<HHHd", row, col, 0, v))
+                out += rec(0x0203, struct.pack("<HHHd", row, col, xf[0] if xf else 0, v))
         path.write_bytes(out + rec(0x000A, b""))
         return path
 
@@ -884,6 +887,23 @@ class OtherInputTests(unittest.TestCase):
         report = convert(src, z, self.tmp / "xls_ok", FakeOCR([]))
         self.assertEqual(report["review"], [])
         self.assertEqual(len(report["table_checks"]), 1)
+
+    def test_xls_dates_are_left_out(self):
+        # 45000.0 in a date-formatted cell is a date, not a number MinerU must have printed
+        src = self.xls(self.tmp / "date.xls", [(0, 0, 45000.0, 1), (0, 1, 777.0)])
+        z = self.mineru([[text_block("text", None, "15.03.2023 777")]], "xls")
+        report = convert(src, z, self.tmp / "xls_date", FakeOCR([]))
+        self.assertEqual(report["review"], [])
+        self.assertEqual(report["table_checks"][0]["numbers"], 1)
+
+    def test_xls_sheet_count_mismatch_is_a_doubt(self):
+        src = self.xls(self.tmp / "one.xls", [(0, 0, 777.0)])
+        z = self.mineru([[text_block("text", None, "777")], [text_block("text", None, "888")]], "xls")
+        report = convert(src, z, self.tmp / "xls_count", FakeOCR([]))
+        (row,) = report["review"]
+        self.assertEqual((row["where"], row["kind"]), ("книга", "xls"))
+        self.assertIn("листов в файле 1, у MinerU 2", row["reason"])
+        self.assertEqual(report["table_checks"], [])
 
     def test_xls_broken_file_is_a_review_row(self):
         src = self.tmp / "junk.xls"
