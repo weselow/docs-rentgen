@@ -56,10 +56,11 @@ def unknown_words(ref, hyp):
     return count
 
 
-def combo(rapid, confidence, vl):
-    """What docs-rentgen keeps: RapidOCR unless its weakest line is below VL_BELOW, then
-    PaddleOCR-VL after clean_vl, unless vl_suspect rejects it."""
-    if confidence >= VL_BELOW or vl is None:
+def combo(rapid, confidence, vl, below=VL_BELOW):
+    """What docs-rentgen keeps: RapidOCR unless its weakest line is below the threshold
+    (VL_BELOW by default; above 1 sends every block), then PaddleOCR-VL after clean_vl,
+    unless vl_suspect rejects it."""
+    if confidence >= below or vl is None:
         return rapid
     clean = clean_vl(vl)
     return rapid if vl_suspect(clean, rapid) else clean
