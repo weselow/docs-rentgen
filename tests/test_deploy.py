@@ -28,6 +28,11 @@ case "$1" in
       ps) echo container1 ;;
     esac ;;
   inspect) echo sha256:oldimage ;;
+  image)
+    case "$*" in
+      *:previous*) [ ! -e "$CTL/no_previous" ] || exit 1 ;;
+      *) cat "$CTL/built_id" 2>/dev/null || echo sha256:newimage ;;
+    esac ;;
 esac
 exit 0
 """
@@ -250,6 +255,75 @@ class DeployTests(unittest.TestCase):
         self.assertFalse([c for c in self.docker_calls() if " up " in c])
         self.assertIn(f"failed={new}", self.state())
         self.assertEqual(self.git(self.server, "rev-parse", "HEAD"), self.first)
+
+    def test_moving_code_into_docs_is_not_a_documents_only_change(self):
+        first = self.code_commit()
+        self.set_state(f"deployed={first}\n")
+        (self.work / "docs").mkdir()
+        self.git(self.work, "mv", "src/x.py", "docs/x.py")  # a rename: the old name is code
+        self.commit({}, "move")
+        result = self.run_deploy()
+        self.assertNotIn("only documents", result.stdout)
+        self.assertIn("wait", result.stdout)
+        self.assertIn(f"deployed={first}", self.state())
+
+    def test_cancelled_tests_wait_and_are_not_rejected(self):
+        new = self.code_commit()
+        self.control("checks.json", checks(("tests (3.11)", "completed", "success"),
+                                           ("tests (3.12)", "completed", "cancelled")))
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("wait: tests cancelled, re-run them on GitHub", result.stdout)
+        self.assertNotIn(f"failed={new}", self.state())
+        self.assertEqual(self.docker_calls(), [])
+
+    def test_a_restart_after_an_interrupted_run_keeps_the_old_previous(self):
+        new = self.code_commit()
+        self.control("checks.json", GREEN)
+        self.control("built_id", "sha256:oldimage")  # the container already runs the fresh build
+        self.control("health_before", self.health(new))
+        self.control("health_after", self.health(new))
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("docker tag sha256:oldimage docs-rentgen:previous", self.docker_calls())
+        self.assertIn(f"deployed={new}", self.state())
+
+    def test_an_interrupted_run_still_rolls_back_to_the_old_previous(self):
+        new = self.code_commit()
+        self.control("checks.json", GREEN)
+        self.control("built_id", "sha256:oldimage")
+        self.control("health_before", self.health(new))
+        self.control("health_after", self.health("somebody-else"))
+        result = self.run_deploy()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("docker tag docs-rentgen:previous docs-rentgen:local", self.docker_calls())
+        self.assertIn(f"failed={new}", self.state())
+
+    def test_busy_run_repeated_leaves_previous_alone_until_the_swap(self):
+        new = self.code_commit()
+        self.control("checks.json", GREEN)
+        self.control("health_before", self.health(self.first, busy=True))
+        for _ in range(2):
+            self.assertIn("wait: a job is running", self.run_deploy().stdout)
+        self.assertFalse([c for c in self.docker_calls() if c.startswith("docker tag")])
+        self.assertIn(f"deployed={self.first}", self.state())
+        self.control("health_before", self.health(self.first))
+        self.control("health_after", self.health(new))
+        self.assertEqual(self.run_deploy().returncode, 0)
+        tags = [c for c in self.docker_calls() if c == "docker tag sha256:oldimage docs-rentgen:previous"]
+        self.assertEqual(len(tags), 1)
+        self.assertIn(f"deployed={new}", self.state())
+
+    def test_missing_python3_is_named_in_the_journal(self):
+        bare = self.tmp / "bare"
+        bare.mkdir()
+        for tool in ("dirname", "bash"):
+            (bare / tool).symlink_to(shutil.which(tool))
+        env = {**self.env, "PATH": str(bare)}
+        result = subprocess.run([shutil.which("bash"), str(self.server / "deploy" / "deploy.sh")], env=env,
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("error: python3 not found", result.stdout)
 
 
 if __name__ == "__main__":

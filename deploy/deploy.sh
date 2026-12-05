@@ -27,7 +27,7 @@ STATE="$STATE_DIR/state"   # lines: deployed=<commit> and failed=<commit>
 DOCKER_LOG="$STATE_DIR/docker.log"
 
 # Python reads the JSON: jq may be missing on the server.
-PY_CHECKS=$(cat <<'PY'
+read -r -d '' PY_CHECKS <<'PY' || true
 import json, re, sys
 try:
     runs = json.load(sys.stdin)["check_runs"]
@@ -37,13 +37,14 @@ except Exception:
 runs = [r for r in runs if re.fullmatch(r"tests( \(.*\))?", r.get("name", ""))]
 if not runs or any(r.get("status") != "completed" for r in runs):
     print("pending")
-elif any(r.get("conclusion") != "success" for r in runs):
+elif any(r.get("conclusion") not in ("success", "cancelled") for r in runs):
     print("failed")
+elif any(r.get("conclusion") == "cancelled" for r in runs):
+    print("cancelled")  # superseded by a newer run: not a verdict on the commit
 else:
     print("success")
 PY
-)
-PY_KEY=$(cat <<'PY'
+read -r -d '' PY_KEY <<'PY' || true
 import json, sys
 try:
     value = json.load(sys.stdin).get(sys.argv[1])
@@ -53,7 +54,6 @@ if isinstance(value, bool):
     value = str(value).lower()
 print("" if value is None else value)
 PY
-)
 
 log() { printf 'deploy: %s\n' "$*"; }
 short() { printf '%s' "${1:0:7}"; }
@@ -113,6 +113,9 @@ health_get() {
 }
 
 # the image of the running container, not of the tag: the tag already points to the new build
+# $1 = image reference; prints its id
+image_id() { docker image inspect --format '{{.Id}}' "$1" 2>/dev/null || true; }
+
 running_image() {
     local id
     id=$(docker compose ps -q "$SERVICE" 2>/dev/null | head -n 1) || true
@@ -149,6 +152,7 @@ rollback() {
 
 main() {
     cd "$(dirname "${BASH_SOURCE[0]}")/.."
+    command -v python3 > /dev/null || { log "error: python3 not found"; return 1; }
     mkdir -p "$STATE_DIR"
     exec 9> "$STATE_DIR/lock"
     flock -n 9 || { log "skip: another run is active"; return 0; }
@@ -163,7 +167,7 @@ main() {
     label=$(short "$new")
 
     local files
-    if [ -n "$deployed" ] && files=$(git diff --name-only "$deployed" "$new" 2>/dev/null) \
+    if [ -n "$deployed" ] && files=$(git diff --name-only --no-renames "$deployed" "$new" 2>/dev/null) \
         && only_docs <<< "$files"; then
         git checkout --quiet --detach "$new"
         state_set_deployed "$new"
@@ -176,6 +180,7 @@ main() {
     case "$(tests_result "$slug" "$new")" in
         success) ;;
         failed) mark_failed "$new"; log "skip: tests of $label failed"; return 0 ;;
+        cancelled) log "wait: tests cancelled, re-run them on GitHub"; return 0 ;;
         pending) log "wait: tests of $label are not finished"; return 0 ;;
         *) log "wait: GitHub did not answer"; return 0 ;;
     esac
@@ -198,7 +203,12 @@ main() {
     previous_tagged=0
     local image
     image=$(running_image)
-    if [ -n "$image" ] && docker tag "$image" "$IMAGE:previous"; then previous_tagged=1; fi
+    if [ -n "$image" ] && [ "$image" = "$(image_id "$IMAGE:local")" ]; then
+        # an earlier run died after "up -d": the container already runs this build, keep the old previous
+        docker image inspect "$IMAGE:previous" > /dev/null 2>&1 && previous_tagged=1
+    elif [ -n "$image" ] && docker tag "$image" "$IMAGE:previous"; then
+        previous_tagged=1
+    fi
     log "start: $label"
     if docker compose up -d --no-build "$SERVICE" >> "$DOCKER_LOG" 2>&1 && wait_healthy "$new"; then
         state_set_deployed "$new"
