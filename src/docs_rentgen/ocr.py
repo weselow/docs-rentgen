@@ -61,6 +61,25 @@ def page_info(page):
             "kind": kind, "flags": flags, "images": images}
 
 
+def rapid_params():
+    """RapidOCR settings of docs-rentgen: Cyrillic PP-OCRv5 mobile recognition."""
+    from rapidocr.utils.typings import LangRec, OCRVersion, ModelType
+    root = model_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    return {
+        "Rec.lang_type": LangRec.CYRILLIC, "Rec.ocr_version": OCRVersion.PPOCRV5,
+        "Rec.model_type": ModelType.MOBILE, "Det.ocr_version": OCRVersion.PPOCRV4,
+        "Det.model_type": ModelType.MOBILE, "Global.text_score": 0.0,
+        "Det.mean": [0.485, 0.456, 0.406], "Det.std": [0.229, 0.224, 0.225],
+        "Det.limit_side_len": 1600, "Det.limit_type": "max",
+        "Rec.rec_batch_num": 1, "Global.use_cls": False,
+        "Global.log_level": "warning", "Global.max_side_len": 4000,
+        "EngineConfig.onnxruntime.intra_op_num_threads": 4,
+        "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+        "Global.model_root_dir": str(root),
+    }
+
+
 class OCR:
     def __init__(self):
         self.engine = None
@@ -68,22 +87,8 @@ class OCR:
     def run(self, pix):
         import numpy as np
         from rapidocr import RapidOCR
-        from rapidocr.utils.typings import LangRec, OCRVersion, ModelType
         if self.engine is None:
-            root = model_dir()
-            root.mkdir(parents=True, exist_ok=True)
-            self.engine = RapidOCR(params={
-                "Rec.lang_type": LangRec.CYRILLIC, "Rec.ocr_version": OCRVersion.PPOCRV5,
-                "Rec.model_type": ModelType.MOBILE, "Det.ocr_version": OCRVersion.PPOCRV4,
-                "Det.model_type": ModelType.MOBILE, "Global.text_score": 0.0,
-                "Det.mean": [0.485, 0.456, 0.406], "Det.std": [0.229, 0.224, 0.225],
-                "Det.limit_side_len": 1600, "Det.limit_type": "max",
-                "Rec.rec_batch_num": 1, "Global.use_cls": False,
-                "Global.log_level": "warning", "Global.max_side_len": 4000,
-                "EngineConfig.onnxruntime.intra_op_num_threads": 4,
-                "EngineConfig.onnxruntime.inter_op_num_threads": 1,
-                "Global.model_root_dir": str(root),
-            })
+            self.engine = RapidOCR(params=rapid_params())
         rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
         result = self.engine(rgb[:, :, ::-1].copy())
         if result.txts is None:
