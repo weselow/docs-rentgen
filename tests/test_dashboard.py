@@ -33,9 +33,10 @@ DOC_TEXT = "Секретная строка из текста документа
 HOSTILE_NAMES = ['<script>alert("x").doc', "<img src=x onerror=alert(1)>.doc", "а&б <в> «г».doc"]
 HOSTILE_CLIENT = "<b>клиент</b>&сын"
 HOSTILE_MESSAGE = "причина <script>alert(1)</script> & ещё"
-TAGS = {"html", "head", "meta", "title", "style", "body", "h1", "h2", "p", "table", "thead", "tbody",
-        "tr", "th", "td", "br", "a"}
-ATTRS = {"lang", "charset", "class", "href"}  # no src, no style: nothing to load, nothing to run
+TAGS = {"html", "head", "meta", "title", "style", "body", "main", "header", "h1", "p", "table",
+        "thead", "tbody", "tr", "th", "td", "br", "a", "b", "span", "i", "small", "details", "summary"}
+ATTRS = {"lang", "data-theme", "charset", "name", "content", "http-equiv", "class", "href", "title",
+         "style", "role", "aria-label", "colspan", "scope"}  # no src: nothing to load, nothing to run
 
 
 class FakeOCR:
@@ -162,35 +163,37 @@ class DashboardTests(unittest.TestCase):
         queued, second = self.submit("в очереди.doc"), self.submit("второй.doc")
         ready, broken = self.jobs.get(done), self.jobs.get(failed)
         text = self.page()
-        for heading in ("<h2>В очереди: 2</h2>", "<h2>В работе: 1</h2>", "<h2>Завершённые: 3</h2>",
-                        "В очереди: 2 · В работе: 1 · Готово: 1 · Ошибка: 1 · Удалено: 1"):
+        at = dashboard.now()
+        hhmm = lambda stamp: dashboard.when(stamp, at)                    # noqa: E731
+        for heading in ('В работе<span>1</span>', 'В очереди<span>2</span>', 'Завершённые<span>3</span>',
+                        '2 в очереди, 1 в работе, 1 готово, <span class="err">1 ошибка</span>, 1 удалено.'):
             self.assertIn(heading, text)
         for job_id in (done, failed, gone, running, queued, second):  # every job of every state
-            self.assertIn(job_id, text)
-        self.assertIn('<td class="n">2</td>', text)                        # pages of the whole job
-        self.assertIn("скан.doc: 1 страница, 1 блок, 0 сомнений", text)    # per file
-        self.assertIn("0 из 2 · 0 %", text)                                # doubts / blocks
-        labels = {"wait_s": "ожидание", "mineru_s": "MinerU", "blocks_s": "блоки", "merge_s": "сборка",
-                  "run_s": "всего"}                                        # the steps, in seconds
-        self.assertIn(" · ".join(f"{labels[k]} {v}" for k, v in ready["steps"].items()), text)
-        self.assertIn("ожидание 4", text)
+            self.assertIn(f'title="{job_id}">{job_id[:8]}<', text)
+        self.assertIn("<summary>2 файла, 2 страницы</summary>скан.doc, 1 страница<br>смета.doc, 1 страница",
+                      text)                                                # several files: a fold
+        self.assertIn('<td class="n">0 из 2</td>', text)                   # doubts / blocks
+        for label, seconds in (("очередь", ready["steps"]["wait_s"]), ("MinerU", ready["steps"]["mineru_s"])):
+            self.assertIn(f'title="{label}: {seconds} с"', text)           # the parts of the bar
+        self.assertIn('title="очередь: 4 с"', text)
+        self.assertIn(" с и идёт</span>", text)                            # the running job
         self.assertLess(text.index("место 1"), text.index("место 2"))      # the queue in order
-        self.assertIn(f"начато {self.jobs.get(running)['started']}", text)
-        self.assertIn(f"Готово, {ready['finished']}", text)
-        self.assertIn(f"до {ready['result_until']}", text)                 # links live until then
-        self.assertIn("Ошибка: Не удалось разобрать документ", text)
-        self.assertIn(f"parse_failed, {broken['finished']}", text)
-        self.assertIn(f"Удалено, {self.jobs.get(gone)['deleted']}", text)
-        self.assertIn("бывший готовым.doc: 1 страница, 1 блок, 0 сомнений", text)  # the record stays
+        self.assertLess(text.index(running), text.index(queued))          # at work on top
+        self.assertIn(f"в работе с {hhmm(self.jobs.get(running)['started'])}", text)
+        self.assertIn(f"готово в {hhmm(ready['finished'])}", text)
+        self.assertIn(f"хранится до {hhmm(ready['result_until'])}", text)  # links live until then
+        self.assertIn('<b class="err">Ошибка:</b> Не удалось разобрать документ', text)
+        self.assertIn(f"<small>parse_failed, {hhmm(broken['finished'])}</small>", text)
+        self.assertIn(f"результат удалён {hhmm(self.jobs.get(gone)['deleted'])}", text)
+        self.assertIn("бывший готовым.doc, 1 страница", text)              # the record stays
         for path in self.links(done):
             self.assertIn(f'href="{path}"', text)                           # ready: both links
         for job_id in (failed, gone, running, queued):
             self.assertNotIn(f"/dashboard/jobs/{job_id}/", text)           # nothing to download
 
-    def test_empty_list_says_so_three_times(self):
+    def test_empty_list_says_so_once(self):
         text = self.page()
-        self.assertEqual(text.count("Заданий нет."), 3)
-        self.assertIn("В очереди: 0 · В работе: 0 · Готово: 0 · Ошибка: 0 · Удалено: 0", text)
+        self.assertEqual(text.count("Заданий нет."), 1)
         self.assertNotIn("<table", text)
 
     def test_hundreds_of_jobs_are_listed_finished_newest_first(self):
@@ -224,13 +227,72 @@ class DashboardTests(unittest.TestCase):
     def test_every_state_of_a_job_has_its_place_on_the_page(self):
         """jobs.STATES is the truth: a new state there must show up here, not vanish."""
         states = set(jobs_module.STATES)
-        self.assertEqual({state for state, _ in dashboard.STATE_WORDS}, states)  # the summary line
+        self.assertEqual({state for state, *_ in dashboard.STATE_WORDS}, states)  # the summary line
         self.assertEqual({s for _, group, _ in dashboard.GROUPS for s in group}, states)  # tables
         self.assertEqual(len(dashboard.GROUPS), 3)
 
-    def test_time_is_utc_and_the_page_does_not_refresh_itself(self):
-        self.assertRegex(self.page(), r"Время — UTC\. Страница собрана в \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
+    def test_page_refreshes_itself_only_while_jobs_wait_or_run(self):
+        refresh = '<meta http-equiv="refresh" content="15">'
+        done = self.run_job("готово.doc")
+        self.assertRegex(self.page(), r"Время по UTC\. Страница собрана в \d\d:\d\d:\d\d, сама не обновляется")
+        self.assertNotIn("http-equiv", self.page())                        # only finished jobs
+        queued = self.submit("ждёт.doc")
+        self.assertIn(refresh, self.page())
+        self.assertIn("обновляется раз в 15 секунд", self.page())
+        self.assertTrue(self.jobs.claim(queued, {"wait_s": 1}))
+        self.assertIn(refresh, self.page())                                # running
+        self.assertTrue(self.jobs.finish(queued, self.jobs.get(done)["files"], {"wait_s": 1, "run_s": 1}))
         self.assertNotIn("http-equiv", self.page())
+
+    def test_theme_is_light_by_default_and_kept_in_a_cookie(self):
+        text = self.page()
+        self.assertIn('<html lang="ru">', text)                            # light: no data-theme
+        self.assertIn('<b>светлая</b><a href="/dashboard?theme=dark">тёмная</a>', text)
+        response = self.client.get("/dashboard?theme=dark", headers=bearer(KEYS["proj"]),
+                                   follow_redirects=False)
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.headers["location"], "/dashboard")
+        cookie = response.headers["set-cookie"]
+        for part in ("rentgen_theme=dark", "Path=/dashboard", "SameSite=strict", "Max-Age=31536000",
+                     "HttpOnly"):
+            self.assertIn(part.lower(), cookie.lower())
+        dark = self.page()                                                 # the client keeps the cookie
+        self.assertIn('<html lang="ru" data-theme="dark">', dark)
+        self.assertIn('<a href="/dashboard?theme=light">светлая</a><b>тёмная</b>', dark)
+        for odd in ("blue", "", "<b>"):                                    # anything else is light
+            response = self.client.get("/dashboard", params={"theme": odd}, headers=bearer(KEYS["proj"]),
+                                       follow_redirects=False)
+            self.assertIn("rentgen_theme=light", response.headers["set-cookie"])
+        self.client.cookies.set("rentgen_theme", "<script>", path="/dashboard")
+        self.assertIn('<html lang="ru">', self.page())
+
+    def test_theme_link_needs_the_key_like_the_page(self):
+        self.assert_refused(self.client.get("/dashboard?theme=dark", follow_redirects=False))
+        self.settings.dashboard_open = True
+        self.assertEqual(self.client.get("/dashboard?theme=dark", follow_redirects=False).status_code, 303)
+
+    def test_step_bars_share_one_scale(self):
+        def job(state, steps, started=None):
+            return {"id": "0" * 32, "client": "c", "state": state, "steps": steps, "started": started,
+                    "files": [{"name": "a.pdf"}]}
+
+        at = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+        long = job("done", {"wait_s": 20, "mineru_s": 100, "blocks_s": 60, "merge_s": 4, "run_s": 180})
+        short = job("done", {"wait_s": 2, "mineru_s": 10, "run_s": 10})
+        live = job("running", {"wait_s": 10}, started="2026-12-05T11:59:00Z")  # 60 s so far
+        scale = 200                                                        # wait + run of the longest
+        self.assertEqual(dashboard.took(long, at), (200, False))
+        self.assertEqual(dashboard.took(live, at), (70, True))
+        cell = dashboard.bar_cell(long, scale, at)
+        for k, width in ((0, "10.0%"), (1, "50.0%"), (2, "30.0%"), (3, "2.0%")):
+            self.assertIn(f'class="k{k}" style="width:{width}"', cell)
+        self.assertIn('aria-label="очередь 20 с, MinerU 100 с, блоки 60 с, сборка 4 с"', cell)
+        self.assertIn('<span class="sec">200 с</span>', cell)
+        self.assertIn('style="width:5.0%"', dashboard.bar_cell(short, scale, at))
+        cell = dashboard.bar_cell(live, scale, at)
+        self.assertIn('class="open" style="width:30.0%"', cell)           # 60 s no step reported yet
+        self.assertIn("70 с и идёт", cell)
+        self.assertIn('"t none"', dashboard.bar_cell(job("queued", {}), scale, at))
 
     def test_russian_numbers_and_shares(self):
         one, few, many = "страница", "страницы", "страниц"
@@ -241,12 +303,27 @@ class DashboardTests(unittest.TestCase):
         def job(blocks, doubts):
             return {"files": [{"blocks": b, "doubts": d} for b, d in zip(blocks, doubts)]}
 
-        self.assertEqual(dashboard.share(job([340], [7])), "7 из 340 · 2,1 %")
-        self.assertEqual(dashboard.share(job([100, 100], [3, 2])), "5 из 200 · 2,5 %")
-        self.assertEqual(dashboard.share(job([12], [0])), "0 из 12 · 0 %")
-        self.assertEqual(dashboard.share(job([3], [4])), "4 из 3 · 133,3 %")  # counts as they are
+        self.assertEqual(dashboard.share(job([340], [7])), (7, 340, "2,1%"))
+        self.assertEqual(dashboard.share(job([100, 100], [3, 2])), (5, 200, "2,5%"))
+        self.assertEqual(dashboard.share(job([3], [4])), (4, 3, "133,3%"))  # counts as they are
         for blocks in ([], [0], [None]):
             self.assertIsNone(dashboard.share(job(blocks, [0])))            # nothing counted yet
+
+        def cell(blocks, doubts, state="done"):
+            return dashboard.doubts_cell({"state": state, **job(blocks, doubts)})
+
+        self.assertEqual(cell([340], [7]), '<td class="n">7 из 340<small>2,1%</small></td>')
+        self.assertEqual(cell([100], [5]), '<td class="n">5 из 100<small>5,0%</small></td>')  # 5% is fine
+        self.assertEqual(cell([100], [6]), '<td class="n high">6 из 100<small>6,0%</small></td>')
+        self.assertEqual(cell([12], [0]), '<td class="n">0 из 12</td>')
+        self.assertEqual(cell([], [], "queued"), '<td class="n none"></td>')
+        self.assertEqual(cell([], [], "failed"), '<td class="n dash">—</td>')
+
+    def test_times_are_short_on_the_day_of_the_page(self):
+        at = datetime(2026, 12, 5, 18, tzinfo=timezone.utc)
+        self.assertEqual(dashboard.when("2026-12-05T07:05:09Z", at), "07:05")
+        self.assertEqual(dashboard.when("2026-12-08T17:31:00Z", at), "8 дек. 17:31")
+        self.assertEqual(dashboard.when("2025-05-01T00:00:00Z", at), "1 мая 2025 00:00")
 
     # --- what came from a client stays text ----------------------------------------------------
 
@@ -258,11 +335,13 @@ class DashboardTests(unittest.TestCase):
         response = self.client.get("/dashboard", headers=bearer(KEYS["proj"]))
         found = Shape(response.text)
         self.assertLessEqual(set(found.tags), TAGS)                       # nothing smuggled in
-        self.assertEqual({name for name, _ in found.attrs}, ATTRS - {"href"})  # no link: no done job
+        self.assertLessEqual({name for name, _ in found.attrs}, ATTRS)
+        self.assertEqual(found.links, ["/dashboard?theme=dark"])           # no done job: no other link
+        self.assertIn("<details><summary>3 файла</summary>&lt;script&gt;", response.text)  # in the fold too
         text = "".join(found.text)
         for hostile in (*HOSTILE_NAMES, HOSTILE_CLIENT, HOSTILE_MESSAGE):  # a reader sees it whole
             self.assertIn(hostile, text)
-        for markup in ("<script", "<img", "<b>"):                           # signs, not tags
+        for markup in ("<script", "<img", "<b>клиент"):                     # signs, not tags
             self.assertNotIn(markup, response.text)
 
     def test_a_name_cannot_close_a_tag(self):
@@ -281,10 +360,13 @@ class DashboardTests(unittest.TestCase):
                             if name != "style-src"), rules)               # styles only, no script
         found = Shape(response.text)
         self.assertLessEqual(set(found.tags), TAGS)                      # no script, img, link, iframe
-        self.assertEqual({name for name, _ in found.attrs}, ATTRS)
-        self.assertEqual(len(found.links), 2)                             # only our own two
-        for link in found.links:
+        self.assertLessEqual({name for name, _ in found.attrs}, ATTRS)
+        self.assertEqual(len(found.links), 3)                             # only our own: the theme and two
+        self.assertEqual(found.links[0], "/dashboard?theme=dark")
+        for link in found.links[1:]:
             self.assertRegex(link, r"^/dashboard/jobs/[0-9a-f]{32}/(result|review)$")
+        for style in (value for name, value in found.attrs if name == "style"):
+            self.assertRegex(style, r"^width:\d+\.\d%$")                     # bar widths, nothing else
 
     # --- the key --------------------------------------------------------------------------------
 
@@ -351,7 +433,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(self.jobs.delete(job_id), "deleted")
         text = self.page()
         self.assertIn(job_id, text)                                        # the record stays
-        self.assertIn(f"Удалено, {self.jobs.get(job_id)['deleted']}", text)
+        self.assertIn(f"результат удалён {dashboard.when(self.jobs.get(job_id)['deleted'], dashboard.now())}", text)
         self.assertNotIn(f"/dashboard/jobs/{job_id}/", text)
         for path in self.links(job_id):                                    # a stale bookmark too
             self.assert_error(self.client.get(path, headers=bearer(KEYS["proj"])), 410, "gone")
