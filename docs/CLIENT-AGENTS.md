@@ -72,7 +72,7 @@ curl -X DELETE -H "Authorization: Bearer $RENTGEN_KEY" http://gpu-host:8080/jobs
 
 - Спрашивайте `GET /jobs/{id}` раз в 5–10 секунд. Команда `docs-rentgen` спрашивает раз в 5 секунд.
 - В очереди задание может стоять долго: если свободной видеокарты нет, оно ждёт до 6 часов (на сервисе это `RENTGEN_GPU_WAIT`), поле `position` показывает место. В работе — до часа (`RENTGEN_JOB_TIMEOUT`), иногда немного дольше. Не ставьте своей программе предел ожидания короче этого без причины.
-- Нет ответа (сеть, таймаут, код 5xx) — повторите через те же 5–10 секунд. Команда сдаётся после 3 неудач подряд.
+- Нет ответа (сеть, сервис долго молчит, код 5xx) — повторите через те же 5–10 секунд. Команда сдаётся после 3 неудач подряд.
 - Готовое задание (`done`) показывает файлы, страницы, число сомнений (`doubts`) и `result_until` — до какого времени (UTC) лежит zip. Это 24 часа после конца разбора.
 - Выключите в своей библиотеке следование перенаправлениям: ключ не должен уйти на другой адрес. Команда `docs-rentgen` им тоже не следует.
 
@@ -88,7 +88,7 @@ curl -X DELETE -H "Authorization: Bearer $RENTGEN_KEY" http://gpu-host:8080/jobs
 | 410 | `gone` | результат удалён клиентом или прошёл `result_until` | отправить файлы заново |
 | 413 | `too_big` | файл больше 200 МБ или файлов больше 20 | разбить на несколько заданий |
 | 503 | `queue_full` | в очереди уже 50 заданий | повторить позже, с растущей паузой (например, 1, 2, 4 минуты) |
-| 5xx | `internal` и другие | сбой сервиса или прокси перед ним | повторить позже |
+| 5xx | `internal` и другие | сбой сервиса или промежуточного сервера перед ним | повторить позже |
 
 Пределы 200 МБ, 20 файлов и 50 заданий — значения по умолчанию; владелец сервиса может их поменять.
 
@@ -99,7 +99,7 @@ curl -X DELETE -H "Authorization: Bearer $RENTGEN_KEY" http://gpu-host:8080/jobs
 | `error` | Что случилось | Что делать |
 |---|---|---|
 | `no_free_gpu` | свободной видеокарты не нашлось за 6 часов | отправить заново позже |
-| `timeout` | задание не уложилось в час | разбить файлы на несколько заданий или взять `tier=standard` |
+| `timeout` | задание не уложилось в час | разбить файлы на несколько заданий; можно попробовать `tier=standard` или `text_ocr=rapidocr` — они обычно быстрее, но замеров нет |
 | `parse_failed` | документ не разобрался | файл, скорее всего, битый; повторить один раз, потом проверить файл |
 | `result_failed` | сервис не смог записать результат на диск | повторить позже, сообщить владельцу сервиса |
 | `restarted` | сервис перезапустился во время задания | отправить заново |
@@ -128,6 +128,15 @@ def get(path, **kw):
     raise RuntimeError("сервис не отвечает")
 
 
+def fail(r):
+    """Stop with the service's own code and phrase."""
+    try:
+        body = r.json()
+    except ValueError:
+        body = {"error": "?", "message": r.text[:200]}
+    raise RuntimeError(f"{r.status_code} {body.get('error')}: {body.get('message')}")
+
+
 def rentgen(paths, out="result.zip"):
     files = [("file", (os.path.basename(p), open(p, "rb"))) for p in paths]
     try:
@@ -137,16 +146,22 @@ def rentgen(paths, out="result.zip"):
         for _, (_, f) in files:
             f.close()
     if r.status_code != 202:  # 503 queue_full: send again later; the rest: fix the request
-        raise RuntimeError(f"{r.status_code} {r.json()['error']}: {r.json()['message']}")
+        fail(r)
     job = r.json()
     while job["state"] in ("queued", "running"):
         time.sleep(10)
-        job = get(f"/jobs/{job['id']}").json()
+        r = get(f"/jobs/{job['id']}")
+        if r.status_code != 200:  # 404 not_found, 401 unauthorized
+            fail(r)
+        job = r.json()
     if job["state"] != "done":
         raise RuntimeError(f"{job['error']}: {job['message']}")
-    with get(f"/jobs/{job['id']}/result", stream=True) as r, open(out, "wb") as f:
-        for chunk in r.iter_content(1 << 20):
-            f.write(chunk)
+    with get(f"/jobs/{job['id']}/result", stream=True) as r:
+        if r.status_code != 200:  # 410 gone, 409 not_ready: no zip, nothing to save
+            fail(r)
+        with open(out, "wb") as f:
+            for chunk in r.iter_content(1 << 20):
+                f.write(chunk)
     return job
 ```
 
@@ -188,7 +203,7 @@ def rentgen(paths, out="result.zip"):
 - Если по ссылке не видно имени файла с расширением, передайте `filename`, например `report.pdf`.
 - Через MCP одно задание — один файл, сканы читаются с PaddleOCR-VL (`text_ocr` тут не выбирается).
 
-**Ждать.** `job_status` раз в 10–30 секунд, пока `state` не станет `done`. Ошибки — те же коды `error`, что в разделе 2.
+**Ждать.** `job_status` раз в 10–30 секунд, пока `state` не станет `done`. У упавшего задания (`state` = `failed`) — те же коды `error`, что в разделе «Задание с ошибкой». Отказ самого инструмента (нет задания, результат не готов или удалён, неверная ссылка, очередь заполнена) приходит ошибкой инструмента с фразой по-русски, без кода `error`: решайте по смыслу фразы или спросите `job_status`.
 
 **Читать.** `read_document` и `read_review` принимают `id`, `file` (нужен, если в задании несколько файлов, — например, отправленных через `POST /jobs`), `from_page` и `to_page`. За один вызов — не больше 10 страниц и 100 000 знаков. Не влезло — в ответе меньше страниц, `to_page` говорит, до какой дошли, `next_page` — с какой продолжить, `note` объясняет. `next_page` пустой — файл кончился. Страница длиннее 100 000 знаков отдаётся обрезанной с `note`: целиком она только в zip.
 
