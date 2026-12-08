@@ -163,10 +163,18 @@ docs-rentgen "<файл>.pdf" --mineru-zip mineru.zip --text-ocr rapidocr
 
 ## Подключить ИИ-агента (MCP)
 
-Сервер MCP работает в том же контейнере по адресу `/mcp` (Streamable HTTP), ключи те же. Пример для Claude Code:
+Сервер MCP работает в том же контейнере по адресу `/mcp` (Streamable HTTP), ключи те же. Для Claude Code — файл `.mcp.json` в проекте; ключ подставляется из переменной `RENTGEN_KEY`, в самом файле его нет:
 
-```bash
-claude mcp add --transport http rentgen http://gpu-host:8080/mcp --header "Authorization: Bearer $RENTGEN_KEY"
+```json
+{
+  "mcpServers": {
+    "rentgen": {
+      "type": "http",
+      "url": "http://gpu-host:8080/mcp",
+      "headers": {"Authorization": "Bearer ${RENTGEN_KEY}"}
+    }
+  }
+}
 ```
 
 Инструменты:
@@ -179,6 +187,8 @@ claude mcp add --transport http rentgen http://gpu-host:8080/mcp --header "Autho
 | `read_review` | то же для `review.md`, плюс число сомнений |
 
 Файл через MCP — не больше 20 МБ (`RENTGEN_MCP_MAX_MB`). Ссылка должна вести на публичный адрес: на адреса внутри сети сервис не ходит. Больше файл или он лежит у вас на диске — отправьте его через `POST /jobs`, а читать результат агент может через MCP. Целиком текст отдаёт только zip.
+
+Как подключить своего агента или программу — навык для агентов с командной строкой, HTTP с разбором кодов ошибок, MCP — в [docs/CLIENT-AGENTS.md](docs/CLIENT-AGENTS.md).
 
 ## Дашборд
 
