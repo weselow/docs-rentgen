@@ -155,8 +155,8 @@ class JobsTests(unittest.TestCase):
 
         job_id = self.jobs.submit("proj", [self.src("схема.dxf", body), self.src("план.dwg", b"AC1027")])
         worker = self.worker()
-        with mock.patch.object(jobs_module.engine_module, "dwg_to_dxf", fake_dwg_to_dxf):
-            self.assertTrue(worker.step())
+        worker.engines.dwg_to_dxf = fake_dwg_to_dxf
+        self.assertTrue(worker.step())
         self.assertEqual(self.parse.calls, [])  # MinerU was not started
         done = self.jobs.get(job_id)
         self.assertEqual((done["state"], done["error"]), ("done", None))
@@ -476,6 +476,20 @@ class JobsTests(unittest.TestCase):
         job = self.jobs.get(job_id)
         self.assertEqual((job["state"], job["error"]), ("failed", "timeout"))
         self.assertIn("mineru_s", job["steps"])
+
+    def test_dwg2dxf_killed_at_its_limit_is_timeout_with_a_fractional_rest(self):
+        job_id = self.jobs.submit("proj", [self.src("план.dwg", b"AC1027")])
+        clock = self.fake_clock()
+
+        def killed(path, folder, timeout):
+            clock[0] += timeout  # the limit is whole seconds, the job's rest is 10.4
+            raise RuntimeError(f"dwg2dxf timed out after {timeout} s")
+
+        worker = self.worker(job_timeout=10.4)
+        worker.engines.dwg_to_dxf = killed
+        worker.step()
+        job = self.jobs.get(job_id)
+        self.assertEqual((job["state"], job["error"]), ("failed", "timeout"))
 
     def test_disk_full_after_the_deadline_is_not_timeout(self):
         job_id = self.submit()

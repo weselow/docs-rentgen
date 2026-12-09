@@ -1608,12 +1608,17 @@ def convert_drawing(path, out, name, dwg_to_dxf):
     """drawing.convert of a DXF, or of the DXF that dwg_to_dxf makes of a DWG. Imported here:
     ezdxf belongs to the service group, a command without drawings does not need it."""
     from . import drawing
-    if Path(name).suffix.lower() != ".dwg":
-        return drawing.convert(path, out, name)
-    if dwg_to_dxf is None:
+    is_dwg = Path(name).suffix.lower() == ".dwg"
+    if is_dwg and dwg_to_dxf is None:
         raise RuntimeError("DWG is read only through the service (LibreDWG)")
-    with tempfile.TemporaryDirectory() as folder:
-        return drawing.convert(dwg_to_dxf(path, folder), out, name)
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            dxf = dwg_to_dxf(path, folder) if is_dwg else path
+            return drawing.convert(dxf, out, name, source=path)  # sha256 of the client's file
+    except (*drawing.READ_ERRORS, OSError, RuntimeError) as exc:  # JobTimeout is none of these
+        reason = f"чертёж не прочитан: {exc if isinstance(exc, ValueError) else type(exc).__name__}"
+        print(f"WARNING: {name}: {type(exc).__name__}", file=sys.stderr)
+        return drawing.failed(path, out, name, reason)
 
 
 def parser():
@@ -1622,7 +1627,7 @@ def parser():
     ap.add_argument("pdfs", nargs="+", type=Path, metavar="file",
                     help="PDF, picture (" + " ".join(sorted(PICTURES)) + ") or office file ("
                          + " ".join(sorted(OFFICE)) + ") or drawing ("
-                         + " ".join(sorted(DRAWINGS)) + ", только с --server)")
+                         + " ".join(sorted(DRAWINGS)) + ", only with --server)")
     ap.add_argument("--out", type=Path, default=Path.cwd() / "docs-rentgen",
                     help="one subfolder per PDF (named by its stem)")
     ap.add_argument("--tier", default="advanced", choices=["basic", "standard", "advanced"])

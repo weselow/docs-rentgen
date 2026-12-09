@@ -430,6 +430,7 @@ class Engines:
     vl: Any = None  # engines.OllamaVL; None: RapidOCR only
     free_gpu: Callable = engine_module.free_gpu
     parse: Callable = engine_module.mineru_parse
+    dwg_to_dxf: Callable = engine_module.dwg_to_dxf  # LibreDWG: (path, folder, timeout) -> DXF path
 
 
 class Worker:
@@ -563,12 +564,13 @@ class Worker:
             finally:
                 steps["mineru_s"] = round(time.monotonic() - began)
 
-        def dwg_to_dxf(path, folder):
-            timeout = max(1, round(deadline - time.monotonic()))
+        def dwg_to_dxf(path, work_dir):
+            began = time.monotonic()
+            timeout = max(1, round(deadline - began))
             try:
-                return engine_module.dwg_to_dxf(path, folder, timeout)
+                return self.engines.dwg_to_dxf(path, work_dir, timeout)
             except RuntimeError:
-                if time.monotonic() >= deadline:  # dwg2dxf was killed at its time limit
+                if time.monotonic() - began >= timeout:  # dwg2dxf was killed at its time limit
                     raise JobTimeout() from None
                 raise
 

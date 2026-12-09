@@ -486,9 +486,21 @@ def write_out(out, name, md, doubts, records, report):
     (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def convert(path, out, name=None):
+def failed(path, out, name, reason):
+    """The files of a drawing that could not be read: one doubt, no objects. Returns the report."""
+    doubts = [doubt("unread", "весь файл", reason)]
+    md = [f"# {name}", "", f"Источник: `{name}`, sha256 `{sha256(Path(path))[:16]}…`. {reason}.", ""]
+    report = {"schema_version": VERSION, "source": name, "sha256": sha256(Path(path)),
+              "kind": "drawing", "pages": 0, "layers": [], "counts": {}, "texts": 0, "levels": 0,
+              "review": doubts}
+    write_out(Path(out), name, md, doubts, [], report)
+    return report
+
+
+def convert(path, out, name=None, source=None):
     """Writes document.md, review.md, blocks.jsonl and report.json of a DXF file to out.
-    name: the file's real name when it is not the name of its path. Returns the report."""
+    name: the file's real name when it is not the name of its path. source: the file the
+    sha256 is taken of when the DXF is made from another one (DWG). Returns the report."""
     name = Path(path).name if name is None else name
     doc, auditor, notes = load(path)
     records = place(doc)
@@ -498,8 +510,8 @@ def convert(path, out, name=None):
         doubts.append(doubt("garbled", "весь файл", f"байт, не читаемых как UTF-8, заменено на «\ufffd»: "
                             f"{notes['replaced']}"))
     h, layer_rows = header(doc, notes, records), layers(doc, records)
-    md = head_md(name, path, h, doubts) + body_md(layer_rows, records, found, doubts)
-    report = {"schema_version": VERSION, "source": name, "sha256": sha256(Path(path)),
+    md = head_md(name, source or path, h, doubts) + body_md(layer_rows, records, found, doubts)
+    report = {"schema_version": VERSION, "source": name, "sha256": sha256(Path(source or path)),
               "kind": "drawing", "pages": 1, "dxf": h, "layers": layer_rows,
               "counts": dict(collections.Counter(r["type"] for r in records)),
               "texts": len(found), "levels": sum(is_level(t["text"]) for t in found),
