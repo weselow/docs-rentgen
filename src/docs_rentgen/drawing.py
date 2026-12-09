@@ -978,7 +978,7 @@ def convert(path, out, name=None, source=None, box=None):
     records, found, all_stamps, model_stamps = model_part(every, box)
     sheets = sheets_of(doc, all_stamps)
     pictures = drawing_images.make(doc, out, every, [(i, s) for i, s in enumerate(sheets, 1) if drawn(s)],
-                                   model_stamps, box or main_box(records), records)
+                                   model_stamps, box or main_box(records), records, box)
     attach_images(sheets, model_stamps, pictures)
     doubts = (doubts_of(doc, auditor, records, found) + box_doubts(records, box) + note_doubts(notes)
               + sheet_doubts(sheets, model_stamps) + image_doubts(pictures))

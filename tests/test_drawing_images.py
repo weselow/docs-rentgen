@@ -98,6 +98,46 @@ class ImageTests(unittest.TestCase):
         whole = dark_pixels(self.dir / "plain" / "images" / "frame-1.png")
         self.assertEqual(dark_pixels(self.dir / "boxed" / "images" / "frame-1.png"), whole)
 
+    def test_overview_of_the_box_does_not_draw_objects_off_it_in_its_margin(self):
+        def fill(near):
+            def go(doc, msp):
+                self.form3(msp, 1000, 500)
+                if near:
+                    msp.add_line((858, 470), (858, 520))  # in the frame, off the box, but in the margin of the overview
+            return go
+        box = [860, 460, 1050, 530]  # the title block: its frame is drawn with the overview
+        drawing.convert(self.build(fill(False)), self.dir / "alone", box=box)
+        drawing.convert(self.build(fill(True)), self.dir / "near", box=box)
+        with Image.open(self.dir / "alone" / "images" / "model.png") as alone, \
+                Image.open(self.dir / "near" / "images" / "model.png") as near:
+            self.assertTrue(alone.tobytes() == near.tobytes())  # the line off the box is not drawn
+
+    def test_overview_without_a_box_keeps_a_line_at_the_edge_of_the_model(self):
+        def fill(edge):
+            def go(doc, msp):
+                msp.add_line((5, 0), (100, 0))
+                msp.add_line((5, 100), (100, 100))
+                msp.add_line((x, 0), (x, 100))
+            x = 0.0006 if edge else 50  # the box of the record is rounded to 0.001: the line lies off it
+            return go
+        drawing.convert(self.build(fill(True)), self.dir / "edge")
+        drawing.convert(self.build(fill(False)), self.dir / "middle")
+        self.assertAlmostEqual(dark_pixels(self.dir / "edge" / "images" / "model.png"),
+                         dark_pixels(self.dir / "middle" / "images" / "model.png"), delta=100)  # drawn: the line is thousands of pixels
+
+    def test_overview_of_the_box_keeps_a_line_just_off_it_by_rounding(self):
+        def fill(edge):
+            def go(doc, msp):
+                msp.add_line((0, 0), (100, 100))
+                msp.add_line((x, 0), (x, 100))
+            x = -0.0004 if edge else 50  # rounded, the record meets the box at x = 0
+            return go
+        box = [0, 0, 100, 100]
+        drawing.convert(self.build(fill(True)), self.dir / "edge", box=box)
+        drawing.convert(self.build(fill(False)), self.dir / "middle", box=box)
+        self.assertAlmostEqual(dark_pixels(self.dir / "edge" / "images" / "model.png"),
+                         dark_pixels(self.dir / "middle" / "images" / "model.png"), delta=100)  # drawn: the line is thousands of pixels
+
     def test_frame_with_unread_format_has_no_picture_and_a_row_in_review(self):
         def fill(doc, msp):
             self.form3(msp, 1000, 500)
