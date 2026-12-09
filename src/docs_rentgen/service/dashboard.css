@@ -27,6 +27,7 @@ details summary{cursor:pointer}details[open] summary{margin-bottom:.2rem}
 .k1{background:var(--k1)}.k2{background:var(--k2)}.k3{background:var(--k3)}
 .bar .open{min-width:1.2rem;border:1px dashed var(--k2);border-left:0}
 .sec{display:block;font-size:.8rem;color:var(--mute);margin-top:.25rem}
+.sec small{font-size:.7rem}
 .key{display:flex;gap:1rem;flex-wrap:wrap;font-weight:400}
 .key i{display:inline-block;width:.8rem;height:.55rem;margin-right:.3rem;vertical-align:baseline}
 .l{white-space:nowrap}.l a+a{margin-left:.8rem}

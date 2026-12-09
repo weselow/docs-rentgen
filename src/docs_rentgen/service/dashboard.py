@@ -1,8 +1,8 @@
 """Dashboard of the service (docs/SERVICE.md, "Дашборд"): one read-only page with every job of
 every client, for the owner of the installation. Closed by the same key as the API unless
 RENTGEN_DASHBOARD_OPEN=1. The page loads nothing from anywhere and shows no document text.
-Its two links, the result zip and review.md, always need a key, and the dashboard serves them
-itself: the API only lets a client to its own jobs.
+Its three links, the result zip, review.md and document.md, always need a key, and the dashboard
+serves them itself: the API only lets a client to its own jobs. Document text goes only by a link.
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from docs_rentgen.service.retention import expired
 CHALLENGE = 'Basic realm="docs-rentgen"'  # the browser then asks for a name (free) and the key
 NO_KEY = "Нужен ключ: в окне пароля введите его паролем, имя любое"
 CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
-INLINE_REVIEW = 'inline; filename="review.md"'  # shown in the browser as text, never as a page
+INLINE = 'inline; filename="{}"'  # review.md, document.md: shown in the browser as text, never as a page
 THEMES = ("light", "dark")  # the first is the default and the answer to anything unknown
 THEME_COOKIE = "rentgen_theme"
 YEAR_S = 365 * 24 * 3600  # how long the browser keeps the chosen theme
@@ -129,24 +129,46 @@ def width(seconds, scale):
     return f"{100 * seconds / scale:.1f}%"
 
 
+def per_page(job):
+    """2,0 с/стр.: run_s over the pages of the job's files; None while either is unknown or 0."""
+    pages = sum(f.get("pages") or 0 for f in job["files"])
+    if "run_s" not in job["steps"] or not pages:
+        return None
+    return f"{job['steps']['run_s'] / pages:.1f}".replace(".", ",") + " с/стр."
+
+
+def run_words(job, at):
+    """(распознавание N с [и идёт], or "" when the job never ran, the wait in seconds, live)."""
+    total, live = took(job, at)
+    wait = job["steps"].get("wait_s", 0)
+    ran = live or any(name in job["steps"] for name, _ in STEP_WORDS[1:]) or "run_s" in job["steps"]
+    tail = " и идёт" if live else ""
+    return (f"распознавание {total - wait} с{tail}" if ran else ""), wait, live
+
+
 def bar_cell(job, scale, at):
-    """The steps as one bar on the common scale of the page, the seconds under it. Running: the
-    time no step has reported yet is a dashed tail."""
+    """The steps as one bar on the common scale of the page; under it the recognition time, and
+    smaller the wait and the seconds per page. Running: the time no step has reported yet is a
+    dashed tail."""
     if job["state"] == "queued" or not job["steps"]:
         return '<td class="t none"></td>'
-    total, live = took(job, at)
+    total, _ = took(job, at)
+    run, wait, live = run_words(job, at)
     parts = [(k, label, job["steps"][name]) for k, (name, label) in enumerate(STEP_WORDS)
              if name in job["steps"]]
-    said = ", ".join(f"{label} {s} с" for _, label, s in parts)
     bar = "".join(f'<i class="k{k}" style="width:{width(s, scale)}" title="{label}: {s} с"></i>'
                   for k, label, s in parts)
+    said = [f"{label} {s} с" for k, label, s in parts if k]  # the steps of the run
     if live:
         rest = max(0, total - sum(s for _, _, s in parts))
         bar += f'<i class="open" style="width:{width(rest, scale)}" title="идёт: {rest} с"></i>'
-        said += (", " if said else "") + f"идёт {rest} с"
-    tail = " и идёт" if live else ""
-    return (f'<td class="t"><span class="bar" role="img" aria-label="{said}">{bar}</span>'
-            f'<span class="sec">{total} с{tail}</span></td>')
+        said.append(f"идёт {rest} с")
+    label = f"очередь {wait} с"
+    if run:
+        label += f", {run}" + (": " + ", ".join(said) if said else "")
+    small = " · ".join(filter(None, (f"очередь {wait} с", per_page(job))))
+    return (f'<td class="t"><span class="bar" role="img" aria-label="{label}">{bar}</span>'
+            f'<span class="sec">{run}<small>{small}</small></span></td>')
 
 
 def outcome(job, today):
@@ -170,13 +192,14 @@ def ended(job):
 
 
 def links_cell(job, today):
-    """Both links while the result lies, and until when; an empty cell for every other state.
+    """The three links while the result lies, and until when; an empty cell for every other state.
     Only the id goes into the address."""
     if job["state"] != "done":
         return '<td class="l"></td>'
     base = esc(quote("/dashboard/jobs/" + job["id"] + "/", safe="/"))
     until = f"<small>хранится до {when(job['result_until'], today)}</small>" if job["result_until"] else ""
-    return f'<td class="l"><a href="{base}result">zip</a> <a href="{base}review">review.md</a>{until}</td>'
+    return (f'<td class="l"><a href="{base}result">zip</a> <a href="{base}review">review.md</a> '
+            f'<a href="{base}document">document.md</a>{until}</td>')
 
 
 ROW_CLASS = {"queued": "queue", "running": "run", "done": "done", "failed": "fail", "deleted": "gone"}
@@ -290,18 +313,19 @@ def result_file(jobs, job):
         return None
 
 
-def reviews(jobs, job):
-    """review.md of every file of a done job, in the job's order, as one text; None when the
-    result is gone. Read from the zip: after the job nothing but result.zip stays on the disk."""
+def texts(jobs, job, name):
+    """name (review.md, document.md) of every file of a done job, in the job's order, as one
+    text; None when the result is gone. Read from the zip: after the job nothing but result.zip
+    stays on the disk."""
     found = result_file(jobs, job)
     if found is None:
         return None
-    wanted = [f"{Path(f['name']).stem}/review.md" for f in job["files"]]
+    wanted = [f"{Path(f['name']).stem}/{name}" for f in job["files"]]
     with zipfile.ZipFile(found[0]) as z:
         names = set(z.namelist())
-        parts = [z.read(name) for name in wanted if name in names]
+        parts = [z.read(part) for part in wanted if part in names]
     if not parts:
-        raise RuntimeError("no review.md in the result zip")
+        raise RuntimeError(f"no {name} in the result zip")
     return b"\n".join(parts)
 
 
@@ -339,19 +363,23 @@ def make_zip(settings, jobs):
     return dashboard_zip
 
 
-def make_review(settings, jobs):
-    async def dashboard_review(request: Request):
+def make_text(settings, jobs, name):
+    """The link to name (review.md, document.md) of every file of a job, as plain text."""
+    async def dashboard_text(request: Request):
         job = await ready(request, settings, jobs)
-        text = await run_in_threadpool(reviews, jobs, job)
+        text = await run_in_threadpool(texts, jobs, job, name)
         if text is None:
             raise api.ApiError(410, "gone", "Результат удалён")
-        return PlainTextResponse(text, headers={"Content-Disposition": INLINE_REVIEW})
+        return PlainTextResponse(text, headers={"Content-Disposition": INLINE.format(name)})
 
-    return dashboard_review
+    return dashboard_text
 
 
 def routes(settings, jobs):
-    """The routes of the dashboard: the page and its two links, for any valid key."""
+    """The routes of the dashboard: the page and its three links, for any valid key."""
     return [Route("/dashboard", make_page(settings, jobs), methods=["GET"]),
             Route("/dashboard/jobs/{job_id}/result", make_zip(settings, jobs), methods=["GET"]),
-            Route("/dashboard/jobs/{job_id}/review", make_review(settings, jobs), methods=["GET"])]
+            Route("/dashboard/jobs/{job_id}/review", make_text(settings, jobs, "review.md"),
+                  methods=["GET"]),
+            Route("/dashboard/jobs/{job_id}/document", make_text(settings, jobs, "document.md"),
+                  methods=["GET"])]

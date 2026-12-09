@@ -129,7 +129,8 @@ class DashboardTests(unittest.TestCase):
         return response.text
 
     def links(self, job_id):
-        return f"/dashboard/jobs/{job_id}/result", f"/dashboard/jobs/{job_id}/review"
+        return (f"/dashboard/jobs/{job_id}/result", f"/dashboard/jobs/{job_id}/review",
+                f"/dashboard/jobs/{job_id}/document")
 
     def assert_error(self, response, status, code):
         self.assertEqual(response.status_code, status, response.text)
@@ -176,7 +177,7 @@ class DashboardTests(unittest.TestCase):
         for label, seconds in (("очередь", ready["steps"]["wait_s"]), ("MinerU", ready["steps"]["mineru_s"])):
             self.assertIn(f'title="{label}: {seconds} с"', text)           # the parts of the bar
         self.assertIn('title="очередь: 4 с"', text)
-        self.assertIn(" с и идёт</span>", text)                            # the running job
+        self.assertIn(" с и идёт<small>", text)                            # the running job
         self.assertLess(text.index("место 1"), text.index("место 2"))      # the queue in order
         self.assertLess(text.index(running), text.index(queued))          # at work on top
         self.assertIn(f"в работе с {hhmm(self.jobs.get(running)['started'])}", text)
@@ -187,7 +188,7 @@ class DashboardTests(unittest.TestCase):
         self.assertIn(f"результат удалён {hhmm(self.jobs.get(gone)['deleted'])}", text)
         self.assertIn("бывший готовым.doc, 1 страница", text)              # the record stays
         for path in self.links(done):
-            self.assertIn(f'href="{path}"', text)                           # ready: both links
+            self.assertIn(f'href="{path}"', text)                           # ready: all three links
         for job_id in (failed, gone, running, queued):
             self.assertNotIn(f"/dashboard/jobs/{job_id}/", text)           # nothing to download
 
@@ -204,8 +205,8 @@ class DashboardTests(unittest.TestCase):
         self.assertLess(time.monotonic() - began, 5)                       # a page, not a wait
         for job_id in ids:                                                # queued: the cell only
             self.assertEqual(text.count(job_id), 1, job_id)
-        for job_id in (first, second, third):                             # done: the cell and two links
-            self.assertEqual(text.count(job_id), 3, job_id)
+        for job_id in (first, second, third):                             # done: the cell and three links
+            self.assertEqual(text.count(job_id), 4, job_id)
         places = [text.index(job_id) for job_id in ids]
         self.assertEqual(places, sorted(places))                           # the queue in order
         ended = [text.index(job_id) for job_id in (first, second, third)]
@@ -286,13 +287,53 @@ class DashboardTests(unittest.TestCase):
         cell = dashboard.bar_cell(long, scale, at)
         for k, width in ((0, "10.0%"), (1, "50.0%"), (2, "30.0%"), (3, "2.0%")):
             self.assertIn(f'class="k{k}" style="width:{width}"', cell)
-        self.assertIn('aria-label="очередь 20 с, MinerU 100 с, блоки 60 с, сборка 4 с"', cell)
-        self.assertIn('<span class="sec">200 с</span>', cell)
+        self.assertIn('aria-label="очередь 20 с, распознавание 180 с: MinerU 100 с, блоки 60 с, '
+                      'сборка 4 с"', cell)
+        self.assertIn('<span class="sec">распознавание 180 с<small>очередь 20 с</small></span>', cell)
         self.assertIn('style="width:5.0%"', dashboard.bar_cell(short, scale, at))
         cell = dashboard.bar_cell(live, scale, at)
         self.assertIn('class="open" style="width:30.0%"', cell)           # 60 s no step reported yet
-        self.assertIn("70 с и идёт", cell)
+        self.assertIn("распознавание 60 с и идёт<small>очередь 10 с</small>", cell)  # since started
+        self.assertIn('aria-label="очередь 10 с, распознавание 60 с и идёт: идёт 60 с"', cell)
         self.assertIn('"t none"', dashboard.bar_cell(job("queued", {}), scale, at))
+
+    def test_time_says_recognition_apart_from_the_queue(self):
+        at = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+
+        def cell(state, steps, pages=(None,)):
+            job = {"id": "0" * 32, "client": "c", "state": state, "steps": steps, "started": None,
+                   "files": [{"name": f"{n}.pdf", "pages": p} for n, p in enumerate(pages)]}
+            return dashboard.bar_cell(job, 100, at)
+
+        done = cell("done", {"wait_s": 3, "mineru_s": 40, "run_s": 50}, pages=(10, 15))
+        self.assertIn("распознавание 50 с<small>очередь 3 с · 2,0 с/стр.</small>", done)  # 50 / 25
+        third = cell("done", {"wait_s": 0, "mineru_s": 9, "run_s": 10}, pages=(3,))
+        self.assertIn("<small>очередь 0 с · 3,3 с/стр.</small>", third)    # one digit after the comma
+        for pages in ((None,), (0,), (None, None)):                       # no pages: no rate
+            self.assertNotIn("с/стр.", cell("done", {"wait_s": 3, "run_s": 50}, pages=pages))
+        failed = cell("failed", {"wait_s": 2, "mineru_s": 7, "run_s": 8}, pages=(4,))
+        self.assertIn("распознавание 8 с<small>очередь 2 с · 2,0 с/стр.</small>", failed)
+        # No free card: failed before the run, nothing but the wait was counted.
+        no_gpu = cell("failed", {"wait_s": 600})
+        self.assertIn('<span class="sec"><small>очередь 600 с</small></span>', no_gpu)
+        self.assertNotIn("распознавание", no_gpu)
+        self.assertIn('aria-label="очередь 600 с"', no_gpu)
+        # A crash between the steps and run_s: the steps saved stand for the run.
+        cut = cell("failed", {"wait_s": 1, "mineru_s": 20, "blocks_s": 5})
+        self.assertIn("распознавание 25 с<small>очередь 1 с</small>", cut)
+        self.assertNotIn("с/стр.", cell("running", {"wait_s": 1, "mineru_s": 20}, pages=(5,)))
+
+    def test_document_link_gives_every_document_md_in_order(self):
+        job_id = self.run_job("скан.doc", "смета.doc")
+        self.assertIn(f'href="/dashboard/jobs/{job_id}/document">document.md</a>', self.page())
+        response = self.client.get(self.links(job_id)[2], headers=basic("x", KEYS["agent"]))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["content-type"], "text/plain; charset=utf-8")  # never HTML
+        self.assertIn('inline; filename="document.md"', response.headers["content-disposition"])
+        with zipfile.ZipFile(self.jobs.result_path(job_id)) as z:
+            expected = b"\n".join([z.read("скан/document.md"), z.read("смета/document.md")])
+        self.assertEqual(response.content, expected)                      # both files, in order
+        self.assertIn(DOC_TEXT, response.text)
 
     def test_running_tail_is_never_negative(self):
         # Steps saved, the zip still being written: the rounded steps outrun the time since start.
@@ -304,7 +345,7 @@ class DashboardTests(unittest.TestCase):
         cell = dashboard.bar_cell(live, 108, at)
         self.assertNotRegex(cell, r"-\d")                                  # no negative seconds or width
         self.assertIn("идёт 0 с", cell)
-        self.assertIn("108 с и идёт", cell)
+        self.assertIn("распознавание 103 с и идёт", cell)                 # 108 s less the wait
 
     def test_russian_numbers_and_shares(self):
         one, few, many = "страница", "страницы", "страниц"
@@ -373,10 +414,10 @@ class DashboardTests(unittest.TestCase):
         found = Shape(response.text)
         self.assertLessEqual(set(found.tags), TAGS)                      # no script, img, link, iframe
         self.assertLessEqual({name for name, _ in found.attrs}, ATTRS)
-        self.assertEqual(len(found.links), 3)                             # only our own: the theme and two
+        self.assertEqual(len(found.links), 4)                             # only our own: the theme and three
         self.assertEqual(found.links[0], "/dashboard?theme=dark")
         for link in found.links[1:]:
-            self.assertRegex(link, r"^/dashboard/jobs/[0-9a-f]{32}/(result|review)$")
+            self.assertRegex(link, r"^/dashboard/jobs/[0-9a-f]{32}/(result|review|document)$")
         for style in (value for name, value in found.attrs if name == "style"):
             self.assertRegex(style, r"^width:\d+\.\d%$")                     # bar widths, nothing else
 
@@ -496,7 +537,7 @@ class DashboardTests(unittest.TestCase):
         self.assertIn(DOC_TEXT, document)                                 # the result does hold it…
         text = self.page()
         self.assertNotIn(DOC_TEXT, text)                                  # …the page never does
-        self.assertNotIn("document.md", text)                             # and no way to it from here
+        self.assertIn(f'href="/dashboard/jobs/{job_id}/document">document.md</a>', text)  # a link only
 
     def test_unknown_and_odd_ids_are_not_found(self):
         for path in self.links("0" * 32):                                  # a well-shaped id, no job
