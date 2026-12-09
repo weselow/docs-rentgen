@@ -98,6 +98,29 @@ def join_split_utf8(data):
     return b"\n".join(lines)
 
 
+def fix_pairs(data):
+    """(data, count): dwg2dxf 0.14 writes memory garbage after ^J inside a text, and a line break in
+    it puts a stray line after the value, which shifts every code/value pair after it. A line where
+    a group code must be and no integer is: an empty one (or a lone \r) is dropped, any other is
+    the rest of the value before it and joins it. count: such lines."""
+    lines, out, count = data.split(b"\n"), [], 0
+    end = [lines.pop()] if lines and not lines[-1].strip() else []  # what follows the last \n
+    i = 0
+    while i < len(lines):
+        code = lines[i].strip()
+        if code.lstrip(b"-").isdigit() or not out:
+            out += lines[i:i + 2]
+            i += 2
+            continue
+        count += 1
+        piece = lines[i].removesuffix(b"\r")
+        if piece:
+            value, cr = (out[-1][:-1], b"\r") if out[-1].endswith(b"\r") else (out[-1], b"")
+            out[-1] = value + piece + cr
+        i += 1
+    return b"\n".join(out + end), count
+
+
 def header_known(data):
     """True when the header holds both $ACADVER and $DWGCODEPAGE: only then the encoding is known."""
     seen, tag = set(), None
@@ -173,13 +196,14 @@ def fix_cut_escapes(text, utf8):
 
 
 def load(path):
-    """(doc, auditor, notes) of a DXF file; notes: encoding, XDATA pairs dropped, cut codes."""
-    text, encoding, replaced, guessed = decode(Path(path).read_bytes())
+    """(doc, auditor, notes) of a DXF file; notes: encoding, XDATA pairs dropped, cut codes, stray lines."""
+    data, strays = fix_pairs(Path(path).read_bytes())
+    text, encoding, replaced, guessed = decode(data)
     text, dropped = strip_xdata(text)
     text, cut = fix_cut_escapes(text, encoding.replace("-", "").lower() == "utf8")
     doc, auditor = recover.read(io.BytesIO(reencode(text)))
     return doc, auditor, {"encoding": encoding, "xdata_dropped": dropped, "replaced": replaced,
-                          "cut": cut, "guessed": guessed}
+                          "cut": cut, "guessed": guessed, "strays": strays}
 
 
 def pt(v):
@@ -621,7 +645,7 @@ def sheet_doubts(sheets, model_stamps):
 
 
 def note_doubts(notes):
-    """Doubts of reading the bytes: replaced bytes, a guessed encoding, cut \\U+ codes."""
+    """Doubts of reading the bytes: replaced bytes, a guessed encoding, cut \\U+ codes, stray lines."""
     rows = []
     if notes["replaced"]:  # bytes that do not read in the encoding of the file
         rows.append(doubt("garbled", "весь файл", f"байт, не читаемых в кодировке файла, заменено на «\ufffd»: "
@@ -631,6 +655,9 @@ def note_doubts(notes):
     if notes["cut"]:  # \U+ codes cut in the middle by the DWG converter
         rows.append(doubt("garbled", "весь файл", f"обрезанных кодов \\U+ в тексте заменено на «\ufffd» или «?»: "
                           f"{notes['cut']}"))
+    if notes["strays"]:  # lines inside values from the DWG converter, glued back or dropped
+        rows.append(doubt("garbled", "весь файл", "лишних строк внутри значений (мусор конвертера DWG) "
+                          f"склеено со значением или выброшено: {notes['strays']}"))
     return rows
 
 

@@ -318,6 +318,24 @@ class DrawingTests(unittest.TestCase):
         self.assertIn("обрезанных кодов", review)
         self.assertIn(": 2", review)  # both places counted
 
+    def test_stray_lines_inside_a_value_from_dwg2dxf_are_glued_with_a_doubt(self):
+        # dwg2dxf 0.14 writes memory garbage after ^J of a text; a real line break in it shifts the pairs
+        def fill(doc, msp):
+            msp.add_text("Колодец", dxfattribs={"insert": (0, 0)})
+            msp.add_text("Труба", dxfattribs={"insert": (5, 0)})
+        path = self.build(fill)
+        data = path.read_bytes()
+        nl = b"\r\n" if b"\r\n" in data else b"\n"
+        value = "Колодец".encode() + nl
+        self.assertEqual(data.count(value), 1)
+        path.write_bytes(data.replace(value, value + b"\r" + nl + "мусор".encode() + nl))
+        self.assertRaises(ezdxf.DXFStructureError, ezdxf.recover.readfile, path)  # as it was before the fix
+        report, md, review, _ = self.run_convert(path)
+        self.assertIn("| Колодецмусор |", md)  # the fragment joins the value it broke off from
+        self.assertIn("| Труба |", md)  # the pairs after it are in step again
+        self.assertIn("лишних строк внутри значений", review)
+        self.assertIn(": 2", review)  # the lone \r and the fragment
+
     def test_outputs_and_report_fields(self):
         def fill(doc, msp):
             msp.add_text("а")
