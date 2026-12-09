@@ -327,8 +327,142 @@ class DrawingTests(unittest.TestCase):
         self.assertTrue(md.startswith("# Чертёж.dxf"))
         self.assertIn("# Проверить по файлу: Чертёж.dxf", review)
         saved = json.loads((out / "report.json").read_text(encoding="utf-8"))
-        self.assertEqual((saved["pages"], saved["counts"], saved["source"]), (1, {"TEXT": 1}, "Чертёж.dxf"))
+        self.assertEqual((saved["pages"], saved["counts"], saved["source"]), (1, {"TEXT": 1}, "Чертёж.dxf"))  # the empty Layout1 of ezdxf.new is no page
         self.assertIn("review", saved)
+
+    # --- sheets, viewports, the title block (docs-rentgen-gis.5) ---
+
+    def form3(self, space, x0, y0, u=1.0, code="12-34-ГП", sheet="2"):
+        """A title block of ГОСТ Р 21.101 form 3 (185 × 55 mm) drawn as plain TEXT, u units per mm:
+        texts start 1 mm into their cells, as drafters place them."""
+        def put(text, x, y, h=2.5):
+            space.add_text(text, height=h * u, dxfattribs={"insert": (x0 + x * u, y0 + y * u)})
+        for x, text in ((1, "Изм."), (11, "Кол.уч."), (21, "Лист"), (31, "№ док."), (41, "Подп."), (56, "Дата")):
+            put(text, x, 26)
+        put("Разраб.", 1, 11)
+        put("Петров", 21, 11)
+        put("Стадия", 136, 36)
+        put("Лист", 151, 36)
+        put("Листов", 166, 36)
+        put("П", 141, 31)
+        put(sheet, 156, 31)
+        put("5", 173, 31)
+        put(code, 100, 45, 5)
+        put("Наружные сети водопровода", 67, 30, 3.5)
+        put("План сетей М 1:500", 67, 5, 3.5)
+        put("ООО Проектная", 137, 5, 3.5)
+        for x1, y1, x2, y2 in ((0, 0, 185, 0), (0, 55, 185, 55), (0, 0, 0, 55), (185, 0, 185, 55)):
+            space.add_line((x0 + x1 * u, y0 + y1 * u), (x0 + x2 * u, y0 + y2 * u))
+
+    def sheet(self, doc, name, size=(841, 594)):
+        layout = doc.layouts.new(name)
+        layout.page_setup(size=size, margins=(0, 0, 0, 0), units="mm")
+        return layout
+
+    def stamp_rows(self, md, sheet):
+        part = md.split(f"<!-- лист {sheet} -->")[1].split("<!--")[0]
+        return part
+
+    def test_sheets_are_sections_and_listed_in_the_header(self):
+        def fill(doc, msp):
+            msp.add_line((0, 0), (10, 0))
+            self.sheet(doc, "Лист 1").add_line((0, 0), (5, 5))
+            self.sheet(doc, "Лист 2")
+        report, md, _, out = self.run_convert(self.build(fill))
+        self.assertIn("<!-- лист Лист 1 -->", md)
+        self.assertIn("<!-- лист Лист 2 -->", md)
+        self.assertIn("<!-- модель -->", md)
+        self.assertNotIn("<!-- лист Model -->", md)
+        self.assertIn("Лист 1, Лист 2", md.split("## Заголовок")[1].split("<!--")[0])  # the list of sheets
+        self.assertLess(md.index("<!-- лист Лист 1 -->"), md.index("<!-- лист Лист 2 -->"))
+        self.assertEqual(report["pages"], 2)  # «Лист 1» + the model; the empty «Лист 2» and Layout1 are no pages
+        spaces = {json.loads(l)["space"] for l in (out / "blocks.jsonl").read_text(encoding="utf-8").splitlines()}
+        self.assertIn("Лист 1", spaces)  # objects of a sheet are in blocks.jsonl too
+
+    def test_viewport_center_size_and_scale(self):
+        def fill(doc, msp):
+            layout = self.sheet(doc, "Лист 1")
+            layout.add_viewport(center=(400, 300), size=(800, 500), view_center_point=(E, N), view_height=250000)
+        report, md, _, _ = self.run_convert(self.build(fill))
+        part = self.stamp_rows(md, "Лист 1")
+        self.assertIn("### Видовые экраны", part)
+        self.assertIn("| 400.000, 300.000 | 800 × 500 | 2292000.000, 503000.000 | 250000 | 1 : 500 |", part)
+        vp = report["sheets"][-1]["viewports"][0]
+        self.assertEqual(vp["model_box"], [E - 200000, N - 125000, E + 200000, N + 125000])
+
+    def test_stamp_from_block_attributes_on_sheet(self):
+        tags = {"ШИФР_ЧЕРТЕЖА": "12-34-НВ", "НАИМЕНОВАНИЕ_ОБЪЕКТА": "Склад", "НАЗВАНИЕ_ЧЕРТЕЖА": "План сетей",
+                "СТАДИЯ": "Р", "ЛИСТ": "3", "ЛИСТОВ": "7", "ФОРМАТ": "А3"}
+        def fill(doc, msp):
+            block = doc.blocks.new("ШТАМП")
+            for i, tag in enumerate(tags):
+                block.add_attdef(tag, (0, i * 5))
+            layout = self.sheet(doc, "Лист 1", (420, 297))
+            layout.add_blockref("ШТАМП", (230, 5)).add_auto_attribs(tags)
+        report, md, review, _ = self.run_convert(self.build(fill))
+        part = self.stamp_rows(md, "Лист 1")
+        self.assertIn("блок ШТАМП", part)
+        for row in ("| Шифр | 12-34-НВ |", "| Наименование | Склад / План сетей |", "| Стадия | Р |",
+                    "| Лист | 3 |", "| Листов | 7 |", "| Формат | А3 |"):
+            self.assertIn(row, part)
+        self.assertEqual(report["sheets"][-1]["stamp"]["fields"]["листов"], "7")
+        self.assertNotIn("штамп не найден", review)
+
+    def test_stamp_from_plain_texts_on_sheet(self):
+        def fill(doc, msp):
+            layout = self.sheet(doc, "Лист 1")
+            self.form3(layout, 841 - 190, 5)
+        report, md, review, _ = self.run_convert(self.build(fill))
+        part = self.stamp_rows(md, "Лист 1")
+        for row in ("| Шифр | 12-34-ГП |", "| Стадия | П |", "| Лист | 2 |", "| Листов | 5 |",
+                    "| Наименование | Наружные сети водопровода / План сетей М 1:500 |"):
+            self.assertIn(row, part)
+        self.assertNotIn("Петров", part.split("### Штамп")[1].split("###")[0])  # signatures are not fields
+        self.assertNotIn("ООО Проектная", part.split("### Штамп")[1].split("###")[0])
+
+    def test_stamp_drawn_in_model_is_found_through_the_viewport(self):
+        u = 1000  # the model is drawn 1000 units per paper millimetre
+        def fill(doc, msp):
+            self.form3(msp, E, N, u, code="12-34-ВК", sheet="1")  # seen through the viewport of «Лист 1»
+            self.form3(msp, E + 3_000_000, N, u, code="12-34-ДР", sheet="2")  # no sheet shows it
+            layout = self.sheet(doc, "Лист 1")
+            layout.add_viewport(center=(420, 297), size=(191534, 135000), view_center_point=(E - 300 * u, N + 200 * u),
+                                view_height=600 * u)  # LibreDWG: the size in odd units, the ratio holds
+        report, md, review, _ = self.run_convert(self.build(fill))
+        part = self.stamp_rows(md, "Лист 1")
+        self.assertIn("| Шифр | 12-34-ВК |", part)
+        self.assertIn("| Лист | 1 |", part)
+        self.assertIn("в модели", part)
+        model = md.split("<!-- модель -->")[-1]  # the head names the mark too
+        self.assertIn("## Штампы в модели", model)
+        self.assertIn("12-34-ДР", model)
+        self.assertIn("12-34-ВК", model)
+        self.assertIn("штамп в модели не сопоставлен с листом", review)
+        self.assertIn("12-34-ДР", review)
+        self.assertEqual(len(report["model_stamps"]), 2)
+
+    def test_sheet_without_stamp_is_a_doubt_and_empty_sheet_is_not(self):
+        def fill(doc, msp):
+            self.sheet(doc, "Лист 1").add_text("Примечание", dxfattribs={"insert": (10, 10)})
+            self.sheet(doc, "Пустой")
+        report, md, review, _ = self.run_convert(self.build(fill))
+        self.assertIn("Штамп не найден.", self.stamp_rows(md, "Лист 1"))
+        self.assertIn("Лист пуст.", self.stamp_rows(md, "Пустой"))
+        rows = [d for d in report["review"] if d["kind"] == "stamp"]
+        self.assertEqual([d["page"] for d in rows], ["Лист 1"])
+
+    def test_far_objects_fold_to_one_row_per_layer_at_most_twenty(self):
+        def fill(doc, msp):
+            for i in range(500):  # the bulk: far more objects than the far frames
+                msp.add_line((i, 0), (i, 1))
+            for k in range(30):  # 30 layers of far frames, 5 objects each
+                for j in range(5):
+                    msp.add_line((1e6 * (k + 1) + j, 0), (1e6 * (k + 1) + j, 1), dxfattribs={"layer": f"Р{k}"})
+        report, md, review, _ = self.run_convert(self.build(fill))
+        rows = [d for d in report["review"] if d["kind"] == "outside"]
+        self.assertEqual(len(rows), 20)
+        self.assertIn("объектов: 5", rows[0]["reason"])
+        self.assertIn("ещё слоёв: 11", rows[-1]["reason"])
 
 
 if __name__ == "__main__":
