@@ -1,0 +1,462 @@
+"""DXF drawing -> inventory of its model space: document.md, blocks.jsonl, review.md, report.json.
+
+Only the model: layouts (sheets), the title block, pictures and the frame are later steps.
+The file is read as it is: units are not converted ($INSUNITS is written as it stands, next to
+the extents, since files say millimetres while holding metre coordinates), text is plain
+(no MTEXT codes), every point is in WCS. What ezdxf repaired or refused, garbled text, raster
+links, proxy objects, external references and objects far off the bulk of the model go to
+review.md. Sources are read only.
+"""
+from __future__ import annotations
+
+import collections
+import io
+import json
+import math
+import re
+from pathlib import Path
+
+import ezdxf  # registers the "dxfreplace" codec error handler used by reencode
+from ezdxf import bbox, recover
+from ezdxf.lldxf import const
+
+from .core import VERSION, cell, review_md, rows_ru
+from .ocr import sha256
+
+SPACE = "Model"  # the only layout read here; the mark of document.md and the "page" of doubts
+XDATA = range(1000, 1072)  # group codes of XDATA: LibreDWG dwg2dxf writes it so ezdxf 1.4 fails
+BLOCK_DEPTH = 8  # nested blocks deeper than this are not opened for their texts
+OUTSIDE = 10  # an object whose center is this many quartile spans off the bulk is a doubt
+LINES_MAX = 2000  # lines and polylines listed in document.md; the rest only in blocks.jsonl
+LEVEL = re.compile(r"(?:отм\.?\s*)?[+\-±]?\d{1,4}[,.]\d{1,3}|[+\-±]\d{1,4}", re.I)  # 163,51 / +3,5 / -1,7
+DIAMETER = re.compile(r"(?<![A-Za-zА-Яа-яЁё])(?:Ду|ДУ|ду|DN|Dn|d|D|ф|Ф|Ø|ø|⌀)\s?\d{2,4}")  # d325, Ду300, ф63
+UTF8_AS_1251 = re.compile("(?:[РС][Ё-Џё-џҐґ -¿"
+                          "–-›№€™]){2}")  # «РџСЂ»: UTF-8 read as CP1251
+LATIN1 = re.compile("[À-ÿ]{3}")  # «Ïðîåêò»: CP1251 read as CP1252
+CYRILLIC = re.compile("[А-яЁё]")
+UNITS_RU = {0: "без единиц", 1: "дюймы", 2: "футы", 4: "мм", 5: "см", 6: "м", 7: "км"}
+DIM_RU = {0: "линейный", 1: "параллельный", 2: "угловой", 3: "диаметр", 4: "радиус",
+          5: "угловой по 3 точкам", 6: "ординатный"}
+READ_ERRORS = (ezdxf.DXFError, ValueError, ArithmeticError, AttributeError, TypeError)
+
+
+def decode(data):
+    """(text, encoding): UTF-8, else CP1251; anything else is an explicit error."""
+    if data.startswith(b"AutoCAD Binary DXF"):
+        raise ValueError("binary DXF is not supported: save it as ASCII DXF")
+    for encoding in ("utf-8-sig", "cp1251"):
+        try:
+            return data.decode(encoding), encoding.removesuffix("-sig")
+        except UnicodeDecodeError:
+            continue
+    raise ValueError("DXF text is neither UTF-8 nor CP1251")
+
+
+def strip_xdata(text):
+    """(text, pairs dropped): the code/value pairs with XDATA codes 1000-1071 removed."""
+    lines, keep, dropped = text.splitlines(), [], 0
+    for i in range(0, len(lines), 2):
+        code = lines[i].strip()
+        if code.isdigit() and int(code) in XDATA:
+            dropped += 1
+            continue
+        keep += lines[i:i + 2]
+    return "\n".join(keep) + "\n", dropped
+
+
+def reencode(text):
+    """Bytes in the encoding ezdxf will read them with: UTF-8 for R2007 and newer, else
+    $DWGCODEPAGE; characters that code page lacks become \\U+XXXX, which ezdxf decodes."""
+    data = text.encode("utf-8")
+    target = recover.detect_encoding(recover.bytes_loader(io.BytesIO(data)))
+    if target.replace("-", "").lower() == "utf8":
+        return data
+    return text.encode(target, errors="dxfreplace")
+
+
+def load(path):
+    """(doc, auditor, notes) of a DXF file; notes: encoding and XDATA pairs dropped."""
+    text, encoding = decode(Path(path).read_bytes())
+    text, dropped = strip_xdata(text)
+    doc, auditor = recover.read(io.BytesIO(reencode(text)))
+    return doc, auditor, {"encoding": encoding, "xdata_dropped": dropped}
+
+
+def pt(v):
+    return [round(v[0], 3), round(v[1], 3)]
+
+
+def text_record(e):
+    """TEXT, ATTRIB, ATTDEF, MTEXT: text without codes and its point in WCS. TEXT and
+    attributes keep the point in OCS (extrusion 0,0,-1 flips X); MTEXT keeps it in WCS."""
+    mtext = e.dxftype() == "MTEXT"
+    where = e.dxf.insert if mtext else e.ocs().to_wcs(e.dxf.insert)
+    height = e.dxf.get("char_height" if mtext else "height", 0)
+    return {"text": e.plain_text().strip(), "xy": pt(where), "height": round(height, 3)}
+
+
+def inner_texts(e, path, depth=0):
+    """Texts and attributes inside a block reference, nested blocks included."""
+    found = [{"block": path, "tag": a.dxf.tag, "layer": a.dxf.layer, **text_record(a)}
+             for a in e.attribs]
+    if depth >= BLOCK_DEPTH:
+        return found
+    for v in e.virtual_entities():
+        kind = v.dxftype()
+        if kind in ("TEXT", "MTEXT"):
+            found.append({"block": path, "layer": v.dxf.layer, **text_record(v)})
+        elif kind == "INSERT":
+            found += inner_texts(v, f"{path} / {v.dxf.name}", depth + 1)
+    return found
+
+
+def insert_record(e):
+    """A block reference: name, point, rotation, scale; attributes and texts inside."""
+    texts = inner_texts(e, e.dxf.name)
+    return {"name": e.dxf.name, "xy": pt(e.ocs().to_wcs(e.dxf.insert)),
+            "rotation": round(e.dxf.rotation, 3),
+            "scale": [round(e.dxf.xscale, 4), round(e.dxf.yscale, 4)],
+            "attribs": {a.dxf.tag: a.plain_text().strip() for a in e.attribs},
+            "texts": texts}
+
+
+def arc(a, b, bulge):
+    """(length, signed area between the chord and the arc) of a polyline segment."""
+    chord = math.dist(a, b)
+    if not bulge or not chord:
+        return chord, 0.0
+    theta = 4 * math.atan(bulge)
+    r = chord / (2 * math.sin(abs(theta) / 2))
+    return abs(theta) * r, r * r / 2 * (theta - math.sin(theta))
+
+
+def measure(points, closed):
+    """points: [(x, y, bulge)] in the plane of a polyline -> (length, area or None).
+    Coordinates are shifted to the first vertex: they can be millions (MSK)."""
+    x0, y0 = points[0][0], points[0][1]
+    flat = [(x - x0, y - y0, b) for x, y, b in points]
+    length = area = 0.0
+    for (x1, y1, b), (x2, y2, _) in zip(flat, flat[1:] + (flat[:1] if closed else [])):
+        seg, extra = arc((x1, y1), (x2, y2), b)
+        length += seg
+        area += (x1 * y2 - x2 * y1) / 2 + extra
+    return length, (abs(area) if closed and len(points) > 2 else None)
+
+
+def plane_points(e):
+    """(vertices in WCS, [(x, y, bulge)] in the plane or None, closed); None for meshes."""
+    kind = e.dxftype()
+    if kind == "LINE":
+        return [e.dxf.start, e.dxf.end], None, False
+    if kind == "LWPOLYLINE":
+        return list(e.vertices_in_wcs()), [tuple(p) for p in e.get_points("xyb")], e.closed
+    if e.is_2d_polyline:
+        plane = [(v.dxf.location.x, v.dxf.location.y, v.dxf.bulge) for v in e.vertices]
+        return list(e.points_in_wcs()), plane, e.is_closed
+    if e.is_3d_polyline:
+        return list(e.points()), None, e.is_closed
+    return None
+
+
+def line_record(e):
+    """LINE, LWPOLYLINE, POLYLINE: vertices, length, closed, area (with arcs of bulges)."""
+    got = plane_points(e)
+    if got is None:
+        return {"unread": "сеть POLYLINE (polyface, mesh) не разбирается"}
+    wcs, plane, closed = got
+    if not wcs:
+        return {"vertices": [], "length": 0, "closed": closed, "area": None}
+    if plane is None:  # LINE and 3D polylines: straight segments in space
+        ring = wcs + (wcs[:1] if closed else [])
+        length, area = sum(math.dist(a, b) for a, b in zip(ring, ring[1:])), None
+    else:
+        length, area = measure(plane, closed)
+    return {"vertices": [pt(v) for v in wcs], "length": round(length, 3), "closed": closed,
+            "area": None if area is None else round(area, 3)}
+
+
+def dim_record(e):
+    """DIMENSION: type, measured value, the text over it ("" — the measured value), points."""
+    value = e.get_measurement()
+    points = [pt(e.dxf.get(k)) for k in ("defpoint", "defpoint2", "defpoint3", "defpoint4")
+              if e.dxf.hasattr(k)]
+    return {"dimtype": DIM_RU.get(e.dimtype & 7, str(e.dimtype)),
+            "measurement": round(value, 4) if isinstance(value, (int, float)) else pt(value),
+            "text": e.dxf.get("text", "").replace("<>", "").strip(), "points": points}
+
+
+def image_record(e):
+    """IMAGE: the raster lives in another file; its path, listed as not read."""
+    d = e.image_def
+    where = d.dxf.filename if d is not None else ""
+    return {"file": where, "unread": f"растр по ссылке, в DXF его нет: {where or 'путь не указан'}"}
+
+
+READERS = {"TEXT": text_record, "MTEXT": text_record, "ATTDEF": text_record,
+           "INSERT": insert_record, "LINE": line_record, "LWPOLYLINE": line_record,
+           "POLYLINE": line_record, "DIMENSION": dim_record, "IMAGE": image_record,
+           "ACAD_PROXY_ENTITY": lambda e: {"unread": "прокси-объект: данных программы-автора нет"}}
+
+
+def describe(e):
+    """One record of blocks.jsonl for an object of the model."""
+    rec = {"space": SPACE, "handle": e.dxf.handle, "type": e.dxftype(), "layer": e.dxf.layer}
+    reader = READERS.get(rec["type"])
+    try:
+        rec.update(reader(e) if reader else {})
+    except READ_ERRORS as err:  # one broken object must not cost the whole drawing: review.md
+        rec["unread"] = f"объект не прочитан: {type(err).__name__}: {err}"
+    return rec
+
+
+def place(doc):
+    """Records of the model, each with the box of its object ([] when it has none)."""
+    cache, records = bbox.Cache(), []
+    for e in doc.modelspace():
+        rec = describe(e)
+        try:
+            box = bbox.extents([e], fast=True, cache=cache)
+        except READ_ERRORS:  # no box: the object still is in the inventory, only not in extents
+            box = None
+        rec["box"] = pt(box.extmin) + pt(box.extmax) if box is not None and box.has_data else []
+        records.append(rec)
+    return records
+
+
+def quartiles(values):
+    values = sorted(values)
+    return values[len(values) // 4], values[3 * len(values) // 4]
+
+
+def outside(records):
+    """Records whose center is more than OUTSIDE quartile spans away from the bulk."""
+    boxed = [r for r in records if r["box"]]
+    if len(boxed) < 4:
+        return []
+    far = set()
+    for axis in (0, 1):
+        centers = [(r["box"][axis] + r["box"][axis + 2]) / 2 for r in boxed]
+        lo, hi = quartiles(centers)
+        span = max(hi - lo, 1.0)
+        far |= {i for i, c in enumerate(centers) if c < lo - OUTSIDE * span or c > hi + OUTSIDE * span}
+    return [boxed[i] for i in sorted(far)]
+
+
+def extents(records):
+    """[xmin, ymin, xmax, ymax] of the records' boxes, or None."""
+    boxes = [r["box"] for r in records if r["box"]]
+    if not boxes:
+        return None
+    return [min(b[0] for b in boxes), min(b[1] for b in boxes),
+            max(b[2] for b in boxes), max(b[3] for b in boxes)]
+
+
+def texts(records):
+    """Every text of the model: its own, attributes and texts inside block references."""
+    found = []
+    for r in records:
+        if "text" in r and r["type"] != "DIMENSION":
+            found.append({"block": "", "layer": r["layer"], "text": r["text"], "xy": r["xy"],
+                          "height": r["height"]})
+        found += r.get("texts", [])
+    return found
+
+
+def garbled(text):
+    """Text that looks read with a wrong code page."""
+    return ("�" in text or "\\U+" in text or bool(UTF8_AS_1251.search(text))
+            or bool(LATIN1.search(text) and not CYRILLIC.search(text)))
+
+
+def is_level(text):
+    return bool(LEVEL.fullmatch(text.strip()))
+
+
+def doubt(kind, where, reason, readings=None):
+    return {"page": SPACE, "bbox": None, "where": where, "kind": kind,
+            "readings": readings or {}, "reason": reason}
+
+
+def xy(p):
+    return f"{p[0]:.3f}, {p[1]:.3f}"
+
+
+def audit_doubts(auditor):
+    """What ezdxf repaired or refused while reading, one row per distinct message."""
+    rows = []
+    for label, entries in (("не принято", auditor.errors), ("исправлено", auditor.fixes)):
+        for message, n in collections.Counter(e.message for e in entries).items():
+            rows.append(doubt("audit", "весь файл", f"ezdxf, {label}: {message}"
+                              + (f" (×{n})" if n > 1 else "")))
+    return rows
+
+
+def doubts_of(doc, auditor, records, found):
+    """All doubts: audit, unread objects and external references, garbled text, far objects."""
+    rows = audit_doubts(auditor)
+    rows += [doubt("unread", f"объект {r['handle']}", f"{r['type']}, слой {r['layer']}: {r['unread']}")
+             for r in records if "unread" in r]
+    rows += [doubt("unread", "весь файл", f"внешняя ссылка (XREF) {b.name}: "
+                   f"{b.block.dxf.get('xref_path', '') or 'путь не указан'}")
+             for b in doc.blocks if b.block_record.is_xref]
+    rows += [doubt("garbled", xy(t["xy"]), "текст похож на прочитанный не в той кодировке",
+                   {"текст": t["text"]}) for t in found if garbled(t["text"])]
+    rows += [doubt("outside", xy(r["box"]), f"{r['type']}, слой {r['layer']}: "
+                   "далеко от основной части модели") for r in outside(records)]
+    return rows
+
+
+def layers(doc, records):
+    """[{name, color, on, frozen, counts}]: the layer table and layers used without it."""
+    used = collections.defaultdict(collections.Counter)
+    for r in records:
+        used[r["layer"]][r["type"]] += 1
+    rows = [{"name": l.dxf.name, "color": l.color, "on": l.is_on(), "frozen": l.is_frozen(),
+             "counts": dict(used.pop(l.dxf.name, {}))} for l in doc.layers]
+    rows += [{"name": n, "color": None, "on": None, "frozen": None, "counts": dict(c)}
+             for n, c in used.items()]
+    return rows
+
+
+def header(doc, notes, records):
+    """The drawing's header: version, units as written, code page, extents, object count."""
+    units = doc.header.get("$INSUNITS", 0)
+    far = {r["handle"] for r in outside(records)}
+    return {"acadver": doc.dxfversion, "release": const.acad_release.get(doc.dxfversion, "?"),
+            "insunits": units, "units": UNITS_RU.get(units, ezdxf.units.unit_name(units)),
+            "codepage": doc.header.get("$DWGCODEPAGE", ""), "read_as": notes["encoding"],
+            "xdata_dropped": notes["xdata_dropped"], "extents": extents(records),
+            "main_extents": extents([r for r in records if r["handle"] not in far]),
+            "objects": len(records), "ezdxf": ezdxf.__version__}
+
+
+def box_md(box):
+    return "—" if box is None else f"X {box[0]:.3f} … {box[2]:.3f}, Y {box[1]:.3f} … {box[3]:.3f}"
+
+
+def head_md(name, path, h, doubts):
+    """Head of document.md: source, reader, version, units as written, extents."""
+    return [f"# {name}", "",
+            f"Источник: `{name}`, sha256 `{sha256(Path(path))[:16]}…`. Разбор: ezdxf {h['ezdxf']}, "
+            "только пространство модели (листы, штамп и картинки здесь не разбираются). "
+            f"Метка `<!-- лист {SPACE} -->` — пространство модели.", "",
+            f"Сомнения разбора — [review.md](review.md): {rows_ru(len(doubts))}.", "",
+            "## Заголовок", "", "| Что | Значение |", "|---|---|",
+            f"| Версия DXF | {h['acadver']} ({h['release']}) |",
+            f"| $INSUNITS | {h['insunits']} ({h['units']}) — как записано в файле, координаты не пересчитаны |",
+            f"| Кодовая страница | {h['codepage'] or '—'}, файл прочитан как {h['read_as']} |",
+            f"| Габарит | {box_md(h['extents'])} |",
+            f"| Габарит основной части | {box_md(h['main_extents'])} |",
+            f"| Объектов в модели | {h['objects']} |", ""]
+
+
+def yes(flag):
+    return "—" if flag is None else ("да" if flag else "нет")
+
+
+def layers_md(rows):
+    out = ["## Слои", "", "| Слой | Цвет | Вкл | Заморожен | Объекты |", "|---|---|---|---|---|"]
+    for l in rows:
+        counts = ", ".join(f"{k} {v}" for k, v in sorted(l["counts"].items())) or "—"
+        color = "нет в таблице слоёв" if l["color"] is None else l["color"]
+        out.append(f"| {cell(l['name'])} | {color} | {yes(l['on'])} | {yes(l['frozen'])} | {counts} |")
+    return out + [""]
+
+
+def texts_md(title, found):
+    out = [f"## {title}", "", f"Всего: {len(found)}.", ""]
+    if not found:
+        return out
+    out += ["| X, Y | Слой | Блок | Высота | Текст |", "|---|---|---|---|---|"]
+    out += [f"| {xy(t['xy'])} | {cell(t['layer'])} | {cell(t['block'] or '—')}"
+            f"{' / ' + cell(t['tag']) if t.get('tag') else ''} | {t['height']} | {cell(t['text'])} |"
+            for t in found]
+    return out + [""]
+
+
+def inserts_md(records):
+    rows = [r for r in records if r["type"] == "INSERT" and "name" in r]
+    out = ["## Блоки", "", f"Вставок: {len(rows)}. Тексты внутри блоков — в разделе «Тексты».", ""]
+    if not rows:
+        return out
+    out += ["| Блок | Слой | X, Y | Поворот | Масштаб | Атрибуты |", "|---|---|---|---|---|---|"]
+    for r in rows:
+        attribs = "; ".join(f"{k}={v}" for k, v in r["attribs"].items()) or "—"
+        out.append(f"| {cell(r['name'])} | {cell(r['layer'])} | {xy(r['xy'])} | {r['rotation']} "
+                   f"| {r['scale'][0]} × {r['scale'][1]} | {cell(attribs)} |")
+    return out + [""]
+
+
+def dims_md(records):
+    rows = [r for r in records if r["type"] == "DIMENSION" and "dimtype" in r]
+    out = ["## Размеры", "", f"Всего: {len(rows)}.", ""]
+    if not rows:
+        return out
+    out += ["| Тип | Измерено | Текст поверх | Слой | Точки |", "|---|---|---|---|---|"]
+    out += [f"| {r['dimtype']} | {r['measurement']} | {cell(r['text']) or '—'} | {cell(r['layer'])} "
+            f"| {'; '.join(xy(p) for p in r['points'])} |" for r in rows]
+    return out + [""]
+
+
+def lines_md(records):
+    rows = [r for r in records if "vertices" in r]
+    out = ["## Линии и полилинии", "", f"Всего: {len(rows)}"
+           + (f", здесь первые {LINES_MAX}" if len(rows) > LINES_MAX else "")
+           + ". Все вершины — в blocks.jsonl.", ""]
+    if not rows:
+        return out
+    out += ["| Тип | Слой | Вершин | Длина | Замкнута | Площадь | Первая | Последняя |",
+            "|---|---|---|---|---|---|---|---|"]
+    for r in rows[:LINES_MAX]:
+        v = r["vertices"]
+        ends = f"{xy(v[0])} | {xy(v[-1])}" if v else "— | —"
+        out.append(f"| {r['type']} | {cell(r['layer'])} | {len(v)} | {r['length']} | {yes(r['closed'])} "
+                   f"| {'—' if r['area'] is None else r['area']} | {ends} |")
+    return out + [""]
+
+
+def unread_md(doubts):
+    rows = [d for d in doubts if d["kind"] == "unread"]
+    out = ["## Не прочитано", ""]
+    if not rows:
+        return out + ["Всё прочитано.", ""]
+    return out + ["| Где | Что |", "|---|---|"] + [f"| {cell(d['where'])} | {cell(d['reason'])} |"
+                                                    for d in rows] + [""]
+
+
+def body_md(layer_rows, records, found, doubts):
+    """Everything after the head: layers, texts, levels, diameters, blocks, dimensions, lines."""
+    levels = [t for t in found if is_level(t["text"])]
+    diameters = [t for t in found if DIAMETER.search(t["text"])]
+    return ([f"<!-- лист {SPACE} -->", ""] + layers_md(layer_rows) + texts_md("Тексты", found)
+            + texts_md("Отметки", levels) + texts_md("Диаметры", diameters) + inserts_md(records)
+            + dims_md(records) + lines_md(records) + unread_md(doubts))
+
+
+def write_out(out, name, md, doubts, records, report):
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "document.md").write_text("\n".join(md), encoding="utf-8")
+    (out / "review.md").write_text(review_md(name, doubts, "лист"), encoding="utf-8")
+    with (out / "blocks.jsonl").open("w", encoding="utf-8") as f:
+        for r in records:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def convert(path, out, name=None):
+    """Writes document.md, review.md, blocks.jsonl and report.json of a DXF file to out.
+    name: the file's real name when it is not the name of its path. Returns the report."""
+    name = Path(path).name if name is None else name
+    doc, auditor, notes = load(path)
+    records = place(doc)
+    found = texts(records)
+    doubts = doubts_of(doc, auditor, records, found)
+    h, layer_rows = header(doc, notes, records), layers(doc, records)
+    md = head_md(name, path, h, doubts) + body_md(layer_rows, records, found, doubts)
+    report = {"schema_version": VERSION, "source": name, "sha256": sha256(Path(path)),
+              "kind": "drawing", "pages": 1, "dxf": h, "layers": layer_rows,
+              "counts": dict(collections.Counter(r["type"] for r in records)),
+              "texts": len(found), "levels": sum(is_level(t["text"]) for t in found),
+              "review": doubts}
+    write_out(Path(out), name, md, doubts, records, report)
+    return report
