@@ -7,7 +7,7 @@ description: Разбор PDF, сканов, картинок, офисных ф
 
 Сервис на машине с видеокартой читает документ (MinerU, RapidOCR, PaddleOCR-VL) и отдаёт `document.md` и список сомнений `review.md`. Команда `docs-rentgen` отправляет файлы, ждёт и раскладывает результат по папкам.
 
-Навык написан по сервису и команде с коммита `81759ff` (поле `version` в `GET /health`). У сервиса другой версии сверяйте ключи с `docs-rentgen --help`.
+Навык написан по сервису и команде с коммита `3432103` (поле `version` в `GET /health`). У сервиса другой версии сверяйте ключи с `docs-rentgen --help`.
 
 ## Когда звать
 
@@ -19,7 +19,7 @@ description: Разбор PDF, сканов, картинок, офисных ф
 Нужны [uv](https://docs.astral.sh/uv/) и Python 3.11 или новее. Команда той же версии, что описывает навык:
 
 ```bash
-uv tool install git+https://github.com/weselow/docs-rentgen@81759ffd725479b2919e78581a2067a1bab3b10b
+uv tool install git+https://github.com/weselow/docs-rentgen@34321036744922d6841ba3a97104463e0fdb60ec
 ```
 
 Без `@<коммит>` ставится текущий `main` — он может быть новее навыка.
