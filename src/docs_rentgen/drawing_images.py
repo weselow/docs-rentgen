@@ -25,6 +25,7 @@ CELL_OBJECTS = 2000  # objects per fragment, about
 GRID_MAX = 4  # fragments per side at most
 DEFAULT_LIMITS = (420, 297)  # the limits ezdxf puts in a layout that has none
 PAD = 0.02  # margin of the overview, share of the main part's size
+ROUNDING = 0.001  # boxes of the records are rounded to 3 decimals: an object this near the job's box still meets it
 STAMP_MM = 186  # width of a form 3 title block, mm of paper: the scale of a block stamp with no captions
 PAPER = {"1": (841, 594), "2": (594, 420), "3": (420, 297), "4": (297, 210),
          "0": (1189, 841)}  # sizes of А0..А4, mm: width, height (landscape)
@@ -231,7 +232,7 @@ def saved(canvas, path, region, inches, dpi=DPI, cull=False, keep=None):
         canvas.ax.set_xlim(region[0], region[2])
         canvas.ax.set_ylim(region[1], region[3])
         if keep:
-            show_only(canvas, keep, margin=0)
+            show_only(canvas, [keep[0] - ROUNDING, keep[1] - ROUNDING, keep[2] + ROUNDING, keep[3] + ROUNDING], margin=0)
         elif cull:
             show_only(canvas, region)
     canvas.fig.savefig(path, dpi=dpi, facecolor="white")
@@ -363,13 +364,14 @@ def grid(main, count):
             for r in range(n) for c in range(n)]
 
 
-def model_pictures(pics, records, main):
-    """Parts of the overview and the fragments of the main part of the model (objects far off it are not drawn)."""
+def model_pictures(pics, records, main, box=None):
+    """Parts of the overview and the fragments of the main part of the model (objects far off it are not drawn);
+    box: the job's box - the margin of the overview draws only what meets it."""
     if not main:
         return []
     inside = [r for r in records if meets(r["box"], main)]
     parts = [("model.png", "обзор модели", padded(main), lambda p: pics.model.append(("Обзор модели", p)),
-              main)]  # the margin stays blank: objects off main (title blocks of the next sheets) are not drawn in it
+              *([box] if box else []))]  # objects off the box (title blocks of the next sheets) are not drawn in the margin
     for row, col, cell_box in grid(main, len(inside)):
         if any(meets(r["box"], cell_box) for r in inside):
             parts.append((f"model-{row}-{col}.png", f"фрагмент {row}-{col}", cell_box,
@@ -391,10 +393,10 @@ def frame_pictures(pics, stamps):
     return parts
 
 
-def make(doc, out, records, sheets, stamps, main, shown=None):
+def make(doc, out, records, sheets, stamps, main, shown=None, box=None):
     """All pictures of a drawing. sheets: [(tab number, sheet)] to draw; main: box of the main part
     of the model (the job's box), None when it has no boxes. records: the whole model, for the sheets;
-    shown: the records of the model pictures (the job's box), by default all."""
+    shown: the records of the model pictures (the job's box), by default all; box: the job's box, None without it."""
     shown = records if shown is None else shown
     pics = Pictures(doc, out)
     try:
@@ -407,5 +409,5 @@ def make(doc, out, records, sheets, stamps, main, shown=None):
         if path:
             pics.sheets[s["name"]] = path
     frames = frame_pictures(pics, stamps)  # a frame of a title block is drawn whole, whatever the box of the job
-    pics.model_parts(shown, frames + model_pictures(pics, shown, main), frames, records)
+    pics.model_parts(shown, frames + model_pictures(pics, shown, main, box), frames, records)
     return pics
