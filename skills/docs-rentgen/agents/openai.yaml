@@ -1,4 +1,4 @@
 interface:
   display_name: "docs-rentgen"
-  short_description: "Разбор PDF, сканов и офисных файлов в Markdown через сервис"
+  short_description: "Разбор PDF, сканов, офисных файлов, OpenDocument и чертежей DWG/DXF в Markdown через сервис"
   default_prompt: "Use $docs-rentgen to convert the documents to Markdown and read review.md first."
