@@ -301,13 +301,15 @@ class Pictures:
             return f"images/{name}"
         return self.guarded(page, where, make)
 
-    def model_parts(self, records, parts):
+    def model_parts(self, records, parts, whole=(), every_record=()):
         """parts: [(file, where, region, put)] of the model. One drawing of the model serves all of them;
-        over the limit of objects each part is drawn by itself. put(path) gets each picture made."""
+        over the limit of objects each part is drawn by itself. put(path) gets each picture made.
+        The parts in whole take their objects from every_record (the whole model), the others from records."""
         if not parts:
             return
         layout = self.doc.modelspace()
-        handles = [{r["handle"] for r in records if meets(r["box"], p[2])} for p in parts]
+        pool = lambda p: every_record if any(p is w for w in whole) else records
+        handles = [{r["handle"] for r in pool(p) if meets(r["box"], p[2])} for p in parts]
         every = set().union(*handles)
         if len(every) <= MAX_OBJECTS:
             before = len(self.problems)
@@ -379,9 +381,11 @@ def frame_pictures(pics, stamps):
     return parts
 
 
-def make(doc, out, records, sheets, stamps, main):
+def make(doc, out, records, sheets, stamps, main, shown=None):
     """All pictures of a drawing. sheets: [(tab number, sheet)] to draw; main: box of the main part
-    of the model, None when it has no boxes."""
+    of the model (the job's box), None when it has no boxes. records: the whole model, for the sheets;
+    shown: the records of the model pictures (the job's box), by default all."""
+    shown = records if shown is None else shown
     pics = Pictures(doc, out)
     try:
         import matplotlib  # noqa: F401
@@ -392,5 +396,6 @@ def make(doc, out, records, sheets, stamps, main):
         path = pics.sheet(doc.layouts.get(s["name"]), number, s, records)
         if path:
             pics.sheets[s["name"]] = path
-    pics.model_parts(records, frame_pictures(pics, stamps) + model_pictures(pics, records, main))
+    frames = frame_pictures(pics, stamps)  # a frame of a title block is drawn whole, whatever the box of the job
+    pics.model_parts(shown, frames + model_pictures(pics, shown, main), frames, records)
     return pics

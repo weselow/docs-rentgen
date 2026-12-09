@@ -52,6 +52,85 @@ class DrawingTests(unittest.TestCase):
         self.assertIn("2292000.000, 503000.000", md)  # the OCS point with -X is flipped back
         self.assertNotIn("-2292000", md)
 
+    def box_plan(self):
+        def fill(doc, msp):
+            msp.add_text("Внутри", dxfattribs={"insert": (5, 5)})
+            msp.add_text("Снаружи", dxfattribs={"insert": (500, 500)})
+            msp.add_line((-50, 50), (150, 50))  # no vertex inside the box, the object crosses it
+        return self.build(fill)
+
+    def test_box_keeps_the_objects_whose_extent_meets_it(self):
+        out = self.dir / "out"
+        report = drawing.convert(self.box_plan(), out, box=[0, 0, 100, 100])
+        md = (out / "document.md").read_text(encoding="utf-8")
+        self.assertIn("Внутри", md)
+        self.assertNotIn("Снаружи", md)  # outside the box
+        self.assertEqual((report["box"], report["dxf"]["objects"]), ([0, 0, 100, 100], 2))  # text + the crossing line
+        self.assertIn("Рамка: 0, 0 — 100, 100", md)
+        self.assertNotIn("Снаружи", (out / "blocks.jsonl").read_text(encoding="utf-8"))
+
+    def test_box_with_no_object_is_a_doubt_in_review(self):
+        report, md, review, _ = self.run_box([1000, 1000, 2000, 2000])
+        self.assertIn("нет ни одного объекта модели", review)
+        self.assertEqual(report["dxf"]["objects"], 0)
+
+    def run_box(self, box):
+        out = self.dir / "out"
+        report = drawing.convert(self.box_plan(), out, box=box)
+        return report, (out / "document.md").read_text(encoding="utf-8"), \
+            (out / "review.md").read_text(encoding="utf-8"), out
+
+    def test_without_a_box_everything_stays_and_nothing_about_a_box_is_written(self):
+        report, md, review, _ = self.run_convert(self.box_plan())
+        self.assertIn("Снаружи", md)
+        self.assertEqual(report["dxf"]["objects"], 3)
+        self.assertNotIn("Рамка", md)
+        self.assertNotIn("box", report)
+        self.assertNotIn("box", report["dxf"])
+        self.assertNotIn("нет ни одного объекта", review)
+
+    def test_box_cuts_the_model_stamps_but_every_sheet_keeps_its_own(self):
+        u = 100
+        a, b, c = (E, N), (E + 2_000 * u, N), (E + 2_200 * u, N)
+        def fill(doc, msp):
+            self.form3(msp, *a, u, code="12-34-ВК", sheet="1")
+            self.form3(msp, *b, u, code="12-34-НК", sheet="2")
+            self.form3(msp, *c, u, code="12-34-ДР", sheet="9", sheets="9")
+            for name, (x, y) in (("1", a), ("2", b)):
+                self.look_at(self.sheet(doc, name), x - 100 * u, y + 100 * u, u)
+        path = self.build(fill)
+        report = drawing.convert(path, self.dir / "out", box=[a[0] - 50_000, a[1] - 50_000, a[0] + 50_000, a[1] + 50_000])
+        self.assertEqual([m["fields"]["шифр"] for m in report["model_stamps"]], ["12-34-ВК"])
+        stamps = {s["name"]: s["stamp"]["fields"]["шифр"] for s in report["sheets"] if s["name"] in "12"}
+        self.assertEqual(stamps, {"1": "12-34-ВК", "2": "12-34-НК"})  # the sheets are not cut by the box
+        review = (self.dir / "out" / "review.md").read_text(encoding="utf-8")
+        self.assertNotIn("12-34-ДР", review)  # a stamp the box cut off is not named as unmatched
+        self.assertNotIn("к листам не привязаны", review)
+
+    def test_a_title_block_without_extent_is_kept_by_its_point(self):
+        stamp = {"box": None, "at": [5, 5]}
+        self.assertTrue(drawing.hit(stamp, [0, 0, 10, 10]))
+        self.assertFalse(drawing.hit(stamp, [20, 20, 30, 30]))
+        self.assertTrue(drawing.hit({"box": [0, 0, 1, 1], "at": [0.5, 0.5]}, [1, 1, 2, 2]))  # touching extent
+
+    def test_no_box_and_an_absent_box_give_the_same_bytes(self):
+        path = self.box_plan()
+        drawing.convert(path, self.dir / "plain")
+        drawing.convert(path, self.dir / "none", box=None)
+        names = ("document.md", "report.json", "blocks.jsonl", "review.md")
+        for name in names:
+            self.assertEqual((self.dir / "plain" / name).read_bytes(), (self.dir / "none" / name).read_bytes(), name)
+        self.assertEqual({p.name for p in (self.dir / "plain").iterdir()}, {p.name for p in (self.dir / "none").iterdir()})
+
+    def test_box_is_written_as_plain_digits_without_an_exponent(self):
+        box = [2291950.5, 503050.0, 2292050.0, 503150.1234]
+        report = drawing.convert(self.box_plan(), self.dir / "out", box=box)
+        md = (self.dir / "out" / "document.md").read_text(encoding="utf-8")
+        review = (self.dir / "out" / "review.md").read_text(encoding="utf-8")
+        self.assertIn("Рамка: 2291950.5, 503050 — 2292050, 503150.123", md)
+        self.assertIn("в рамке 2291950.5, 503050 — 2292050, 503150.123 нет ни одного", review)  # no object there
+        self.assertNotIn("e+", md + review)
+
     def test_header_keeps_units_as_written_with_extents(self):
         def fill(doc, msp):
             msp.add_line((E, N), (E + 100, N + 50))

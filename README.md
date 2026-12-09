@@ -117,7 +117,7 @@ export RENTGEN_KEY=<ключ клиента>
 curl -H "Authorization: Bearer $RENTGEN_KEY" -F file=@скан.pdf -F file=@смета.xlsx http://gpu-host:8080/jobs
 ```
 
-Ответ `202` с номером задания: `{"id": "5f0c9a2e7b1d4c3e8a6f2b9d0e1c7a54", "state": "queued", "position": 1}`. Необязательные поля формы: `-F tier=standard` (уровень MinerU: `basic`, `standard`, `advanced` — по умолчанию) и `-F text_ocr=rapidocr` (читать сканы одним RapidOCR, без PaddleOCR-VL). Если в задании только офисные файлы, MinerU разбирает их на уровне `flash`: другие уровни он для офисных файлов не принимает.
+Ответ `202` с номером задания: `{"id": "5f0c9a2e7b1d4c3e8a6f2b9d0e1c7a54", "state": "queued", "position": 1}`. Необязательные поля формы: `-F tier=standard` (уровень MinerU: `basic`, `standard`, `advanced` — по умолчанию) и `-F text_ocr=rapidocr` (читать сканы одним RapidOCR, без PaddleOCR-VL). Для чертежей `.dwg` и `.dxf` — `-F "box=x0 y0 x1 y1"`: рамка в координатах модели, в опись и картинки модели попадают только объекты, чей габарит её пересекает (листы не режутся; у остальных файлов поле игнорируется). Если в задании только офисные файлы, MinerU разбирает их на уровне `flash`: другие уровни он для офисных файлов не принимает.
 
 **2. Ждать.** Спросите состояние:
 
@@ -151,6 +151,8 @@ curl -X DELETE -H "Authorization: Bearer $RENTGEN_KEY" http://gpu-host:8080/jobs
 uv tool install git+https://github.com/weselow/docs-rentgen
 export RENTGEN_KEY=<ключ клиента>
 docs-rentgen "<файл1>.pdf" "<файл2>.docx" --server http://gpu-host:8080 --out out
+# чертёж: только часть модели (рамка x0 y0 x1 y1 в координатах модели)
+docs-rentgen "<план>.dwg" --server http://gpu-host:8080 --box 2292000 503000 2292500 503400 --out out
 ```
 
 Адрес сервиса — только в `--server` и обязательно с `http://` или `https://`. Ключ — только в переменной `RENTGEN_KEY`. Нет ключа или он не подходит — команда скажет это до разбора. Несколько файлов за один запуск обрабатываются быстрее: запуск MinerU (около минуты) идёт один раз на всё задание. Остальные ключи — `docs-rentgen --help`.
@@ -181,7 +183,7 @@ docs-rentgen "<файл>.pdf" --mineru-zip mineru.zip --text-ocr rapidocr
 
 | Инструмент | Что делает |
 |---|---|
-| `submit_document` | отправляет документ по ссылке (`url`) или в виде `content_base64` с `filename`, возвращает номер задания |
+| `submit_document` | отправляет документ по ссылке (`url`) или в виде `content_base64` с `filename` (для чертежа можно задать `box` — рамку модели), возвращает номер задания |
 | `job_status` | состояние задания по номеру, как `GET /jobs/{id}` |
 | `read_document` | отдаёт `document.md` постранично: не больше 10 страниц и 100 000 знаков за раз, `next_page` говорит, с какой продолжить |
 | `read_review` | то же для `review.md`, плюс число сомнений |

@@ -446,6 +446,12 @@ class DashboardTests(unittest.TestCase):
         self.settings.dashboard_open = True
         self.assertIn("<form", self.client.get("/dashboard").text)          # the open page has it too
 
+    def test_form_has_the_box_field_and_passes_it_to_the_job(self):
+        self.run_job("скан.doc")
+        self.assertIn('<input type="text" name="box">', self.page())
+        self.assertEqual(self.upload("план.dxf", headers=bearer(KEYS["proj"]), box="1 2 30,5 40").status_code, 303)
+        self.assertEqual(self.jobs.list()[-1]["box"], [1.0, 2.0, 30.5, 40.0])
+
     def test_form_upload_makes_a_job_of_the_key_client(self):
         response = self.upload("скан.doc", "смета.doc", headers=basic("x", KEYS["agent"]),
                                tier="basic", text_ocr="rapidocr")

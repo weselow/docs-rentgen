@@ -1929,6 +1929,40 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(multipart(body, headers["content-type"].partition("boundary=")[2]),
                          ({"tier": "advanced", "text_ocr": "paddle-vl"}, [(src.name, src.read_bytes())]))
 
+    def test_server_sends_box_as_a_field(self):
+        service, src = self.done()
+        code, _, err = run_cli([src, "--server", service.url, "--out", self.out,
+                                "--box", "10", "20.5", "300", "400"])
+        self.assertEqual((code, err), (0, ""))
+        _, _, headers, body = service.got[0]
+        fields, _ = multipart(body, headers["content-type"].partition("boundary=")[2])
+        self.assertEqual(fields["box"], "10.0 20.5 300.0 400.0")
+
+    def test_box_takes_a_decimal_comma_and_loses_no_digits(self):
+        service, src = self.done()
+        code, _, err = run_cli([src, "--server", service.url, "--out", self.out,
+                                "--box", "1,5", "0", "12345678.125", "10"])
+        self.assertEqual((code, err), (0, ""))
+        _, _, headers, body = service.got[0]
+        fields, _ = multipart(body, headers["content-type"].partition("boundary=")[2])
+        self.assertEqual(fields["box"], "1.5 0.0 12345678.125 10.0")
+
+    def test_box_is_checked_before_any_request(self):
+        service, src = self.done()
+        for box in (["5", "0", "1", "9"], ["0", "0", "nan", "9"]):  # x0 >= x1; not finite
+            code, _, err = run_cli([src, "--server", service.url, "--out", self.out, "--box", *box])
+            self.assertEqual(code, 2)
+            self.assertIn("--box", err)
+        code, _, err = run_cli([src, "--mineru-zip", src, "--box", "0", "0", "1", "1"])
+        self.assertEqual(code, 2)
+        self.assertEqual(service.got, [])
+
+    def test_parse_box_reads_blanks_and_decimal_commas(self):
+        self.assertEqual(core.parse_box("1,5  2 3.25\t4"), [1.5, 2.0, 3.25, 4.0])
+        for bad in ("1 2 3", "1 2 3 4 5", "a b c d", "3 0 1 1", "0 3 1 1", ""):
+            with self.assertRaises(ValueError):
+                core.parse_box(bad)
+
     def test_server_line_has_only_what_report_json_has(self):
         """Numbers the report does not carry are not made up."""
         report = {"schema_version": 1, "source": "отчёт.pdf", "pages": 2}

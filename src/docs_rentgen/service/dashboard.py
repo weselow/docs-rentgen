@@ -267,6 +267,8 @@ def form():
             f'<label>Файлы<input type="file" name="file" multiple required accept="{accept}"></label>'
             f'<label>Уровень MinerU{choice("tier", api.TIERS, "advanced")}</label>'
             f'<label>Текст сканов{choice("text_ocr", api.TEXT_OCR, "paddle-vl")}</label>'
+            '<label>Рамка чертежа: x0 y0 x1 y1 в координатах модели, необязательно'
+            '<input type="text" name="box"></label>'
             "<button>Распознать</button></form>\n")
 
 

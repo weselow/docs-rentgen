@@ -34,12 +34,12 @@ from docs_rentgen.service.jobs import BAD_NAME, TEXT_OCR, TIERS, QueueFull, JobR
 from docs_rentgen.service.retention import expired
 
 MB = 1024 * 1024
-FIELD_MAX = 256  # bytes of a tier / text_ocr value
+FIELD_MAX = 256  # bytes of a tier / text_ocr / box value
 FIELDS_MAX = 16  # form fields besides the files
 BODY_SLACK = MB  # multipart framing and fields on top of the files
 NAME_MAX = 200  # chars of a file name
 PATH_MAX = 200  # chars of a request path in a log line
-VIEW = ("id", "state", "position", "created", "started", "finished", "tier", "text_ocr",
+VIEW = ("id", "state", "position", "created", "started", "finished", "tier", "text_ocr", "box",
         "files", "steps", "error", "message", "result_until")  # what GET /jobs/{id} shows
 
 
@@ -320,9 +320,20 @@ def check_before_reading(request, settings):
     return multipart_boundary(request)
 
 
+def parse_box_field(value):
+    """The box field of POST /jobs («x0 y0 x1 y1», model coordinates of a drawing) -> list, or None
+    when it is absent or empty; a bad one is a 400."""
+    if not value or not value.strip():
+        return None
+    try:
+        return core.parse_box(value)
+    except ValueError as exc:
+        raise bad_request(f"box: {exc}") from None
+
+
 async def accept(request, settings, jobs, client):
     """The one way a multipart body becomes a job: POST /jobs and the dashboard form. Checks
-    before reading, the queue, the body, tier and text_ocr, then Jobs.submit for this client.
+    before reading, the queue, the body, tier, text_ocr and box, then Jobs.submit for this client.
     Returns the job id; any refusal is an ApiError."""
     boundary = check_before_reading(request, settings)
     if len(await run_in_threadpool(jobs.list, ("queued",))) >= settings.max_queue:
@@ -334,11 +345,12 @@ async def accept(request, settings, jobs, client):
         await upload.read(request, boundary)
         tier = upload.fields.get("tier", "advanced")
         text_ocr = upload.fields.get("text_ocr", "paddle-vl")
+        box = parse_box_field(upload.fields.get("box"))
         if not upload.files:
             raise bad_request("Не приложено ни одного файла: поле file")
         if tier not in TIERS or text_ocr not in TEXT_OCR:
             raise bad_request("tier — одно из " + ", ".join(TIERS) + "; text_ocr — одно из " + ", ".join(TEXT_OCR))
-        job_id = await run_in_threadpool(jobs.submit, client, upload.files, tier, text_ocr)
+        job_id = await run_in_threadpool(jobs.submit, client, upload.files, tier, text_ocr, box)
     except QueueFull:
         raise ApiError(503, "queue_full", "Очередь заполнена, попробуйте позже") from None
     except ValueError as exc:  # the last guard of Jobs.submit

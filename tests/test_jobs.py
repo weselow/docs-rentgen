@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shutil
 import tempfile
 import sqlite3
@@ -101,6 +102,40 @@ class JobsTests(unittest.TestCase):
     def logs(self):
         return [json.loads(line) for line in self.stdout.getvalue().splitlines()
                 if line.startswith("{")]
+
+    def test_box_is_stored_and_the_worker_hands_it_to_rentgen(self):
+        job_id = self.submit("план.dxf", box=[1, 2, 30, 40])
+        self.assertEqual(self.jobs.get(job_id)["box"], [1.0, 2.0, 30.0, 40.0])
+        seen = []
+
+        def rentgen(pairs, out, parse, read, ocr, dpi, dwg_to_dxf, box):
+            seen.append(box)
+            return iter([{"pages": 1, "review": [], "blocks_s": 0, "merge_s": 0}] * len(pairs))
+        with mock.patch("docs_rentgen.service.jobs.core.rentgen", rentgen):
+            self.assertTrue(self.worker().step())
+        self.assertEqual(seen, [[1.0, 2.0, 30.0, 40.0]])
+
+    def test_bad_box_is_refused_by_submit(self):
+        with self.assertRaises(ValueError):
+            self.submit(box=[5, 0, 1, 9])
+        self.assertEqual(self.jobs.list(), [])
+
+    def test_a_database_without_the_box_column_is_migrated(self):
+        data = self.tmp / "old"
+        data.mkdir()
+        db = sqlite3.connect(data / "jobs.sqlite")
+        db.execute(re.sub(r"\n\s+box TEXT,[^\n]*", "", jobs_module.SCHEMA))  # the schema as it was
+        db.execute("INSERT INTO jobs (id, client, state, tier, text_ocr, files, created)"
+                   " VALUES ('a' || hex(randomblob(15)), 'proj', 'done', 'basic', 'rapidocr', '[]', '2026-01-01T00:00:00Z')")
+        db.commit()
+        db.close()
+        jobs = Jobs(data)
+        self.addCleanup(jobs.close)
+        (old,) = jobs.list()
+        self.assertIsNone(old["box"])  # the old job has no box
+        jobs.submit("proj", [self.src("план.dxf")], box=[0, 0, 1, 1])
+        self.assertEqual([j["box"] for j in jobs.list()], [None, [0.0, 0.0, 1.0, 1.0]])
+        Jobs(data).close()  # a second open: the column is there, no second ALTER
 
     def test_job_passes_all_states(self):
         job_id = self.submit()

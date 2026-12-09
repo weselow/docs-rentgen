@@ -87,6 +87,16 @@ class ImageTests(unittest.TestCase):
             self.assertAlmostEqual(im.width / im.height, 841 / 594, delta=0.02)
         self.assertIn("(images/frame-1.png)", md.split("## Штампы в модели")[1])
 
+    def test_frame_of_a_stamp_in_the_box_shows_all_objects_inside_it_even_outside_the_box(self):
+        def fill(doc, msp):
+            self.form3(msp, 1000, 500)
+            msp.add_line((300, 600), (900, 900))  # inside the frame, outside the box
+        path = self.build(fill)
+        drawing.convert(path, self.dir / "plain")
+        drawing.convert(path, self.dir / "boxed", box=[860, 460, 1050, 530])
+        whole = dark_pixels(self.dir / "plain" / "images" / "frame-1.png")
+        self.assertEqual(dark_pixels(self.dir / "boxed" / "images" / "frame-1.png"), whole)
+
     def test_frame_with_unread_format_has_no_picture_and_a_row_in_review(self):
         def fill(doc, msp):
             self.form3(msp, 1000, 500)
