@@ -310,6 +310,25 @@ class ImageTests(unittest.TestCase):
             self.assertAlmostEqual(im.width, 594 / 25.4 * 150, delta=3)
             self.assertAlmostEqual(im.height, 420 / 25.4 * 150, delta=3)
 
+    def test_sheet_with_no_limits_in_inches_takes_the_paper_size_in_inches(self):
+        layout = ezdxf.new("R2018", setup=True).layouts.new("Лист 1")  # no page_setup: no limits in the file
+        plot = layout.dxf_layout.dxf
+        plot.paper_width, plot.paper_height, plot.plot_paper_units = 420, 297, 0  # the paper is in mm, the sheet is in inches
+        plot.discard("limmin"), plot.discard("limmax")
+        limits, inches = drawing_images.sheet_view(layout)
+        self.assertAlmostEqual(inches[0], 420 / 25.4, places=2)  # 16.54 inches, not 420
+        self.assertAlmostEqual(inches[1], 297 / 25.4, places=2)  # 11.69 inches, not 297
+        self.assertEqual([round(v, 2) for v in limits], [0, 0, 16.54, 11.69])  # the paper in the units the sheet is drawn in
+
+    def test_sheet_with_limits_keeps_them_in_the_units_of_the_sheet(self):
+        for units, size in (("mm", (594, 420)), ("inch", (16.54, 11.69))):
+            layout = ezdxf.new("R2018", setup=True).layouts.new("Лист 1")
+            layout.page_setup(size=size, margins=(0, 0, 0, 0), units=units)  # the limits are the paper, in the units of the sheet
+            limits, inches = drawing_images.sheet_view(layout)
+            per_unit = 1 if units == "inch" else 1 / 25.4  # inches per unit of the sheet
+            self.assertEqual([round(v, 2) for v in limits], [0, 0, *size], units)  # as they are in the file
+            self.assertEqual([round(v, 2) for v in inches], [round(v * per_unit, 2) for v in size], units)
+
     def test_when_the_whole_model_hits_its_limit_the_frames_are_drawn_one_by_one(self):
         def fill(doc, msp):
             self.form3(msp, 1000, 500)
