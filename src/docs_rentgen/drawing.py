@@ -27,6 +27,7 @@ SPACE = "Model"  # the only layout read here; the mark of document.md and the "p
 XDATA = range(1000, 1072)  # group codes of XDATA: LibreDWG dwg2dxf writes it so ezdxf 1.4 fails
 BLOCK_DEPTH = 8  # nested blocks deeper than this are not opened for their texts
 OUTSIDE = 10  # an object whose center is this many quartile spans off the bulk is a doubt
+FIX_EXAMPLES = 2  # messages shown for one kind of ezdxf repair; the rest only counted
 LINES_MAX = 2000  # lines and polylines listed in document.md; the rest only in blocks.jsonl
 LEVEL = re.compile(r"(?:отм\.?\s*)?[+\-±]?\d{1,4}[,.]\d{1,3}|[+\-±]\d{1,4}", re.I)  # 163,51 / +3,5 / -1,7
 DIAMETER = re.compile(r"(?<![A-Za-zА-Яа-яЁё])(?:Ду|ДУ|ду|DN|Dn|d|D|ф|Ф|Ø|ø|⌀)\s?\d{2,4}")  # d325, Ду300, ф63
@@ -53,8 +54,12 @@ def decode(data):
 
 
 def strip_xdata(text):
-    """(text, pairs dropped): the code/value pairs with XDATA codes 1000-1071 removed."""
-    lines, keep, dropped = text.splitlines(), [], 0
+    """(text, pairs dropped): the code/value pairs with XDATA codes 1000-1071 removed.
+    Values are kept as they are: separators like \x0c or U+2028 inside a text stay in it."""
+    lines, keep, dropped = text.split("\n"), [], 0  # DXF ends lines with \n only, not U+2028 etc.
+    if not lines[-1]:
+        lines.pop()
+    lines = [line.removesuffix("\r") for line in lines]
     for i in range(0, len(lines), 2):
         code = lines[i].strip()
         if code.isdigit() and int(code) in XDATA:
@@ -140,7 +145,8 @@ def measure(points, closed):
         seg, extra = arc((x1, y1), (x2, y2), b)
         length += seg
         area += (x1 * y2 - x2 * y1) / 2 + extra
-    return length, (abs(area) if closed and len(points) > 2 else None)
+    region = closed and (len(points) > 2 or any(b for _, _, b in points))  # 2 bulges: a circle
+    return length, (abs(area) if region else None)
 
 
 def plane_points(e):
@@ -282,12 +288,17 @@ def xy(p):
 
 
 def audit_doubts(auditor):
-    """What ezdxf repaired or refused while reading, one row per distinct message."""
-    rows = []
-    for label, entries in (("не принято", auditor.errors), ("исправлено", auditor.fixes)):
-        for message, n in collections.Counter(e.message for e in entries).items():
-            rows.append(doubt("audit", "весь файл", f"ezdxf, {label}: {message}"
-                              + (f" (×{n})" if n > 1 else "")))
+    """What ezdxf refused, one row per distinct message, and what it repaired, one row per
+    kind of repair (its error code) with the count and up to FIX_EXAMPLES messages."""
+    rows = [doubt("audit", "весь файл", f"ezdxf, не принято: {message}" + (f" (×{n})" if n > 1 else ""))
+            for message, n in collections.Counter(e.message for e in auditor.errors).items()]
+    kinds = collections.defaultdict(list)
+    for e in auditor.fixes:
+        kinds[e.code].append(e.message)
+    for code, messages in kinds.items():
+        examples = "; ".join(list(dict.fromkeys(messages))[:FIX_EXAMPLES])
+        rows.append(doubt("audit", "весь файл", f"ezdxf, исправлено (код {code}), случаев: "
+                          f"{len(messages)}, например: {examples}"))
     return rows
 
 

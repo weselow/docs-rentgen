@@ -8,9 +8,11 @@ from pathlib import Path
 
 try:
     import ezdxf
-    from docs_rentgen import drawing
 except ImportError:  # ezdxf lives in the "service" group
     ezdxf = None
+if ezdxf:  # outside the try: a broken drawing.py must fail the tests, not skip them
+    from docs_rentgen import drawing
+    from ezdxf.audit import ErrorEntry
 
 E = 2292000.0  # MSK-like coordinates: metres while $INSUNITS says millimetres
 N = 503000.0
@@ -153,6 +155,32 @@ class DrawingTests(unittest.TestCase):
         self.assertIn("| 3.142 |", md)  # the arc of the bulge, not its chord
         record = json.loads((out / "blocks.jsonl").read_text(encoding="utf-8").splitlines()[0])
         self.assertEqual(len(record["vertices"]), 4)
+
+    def test_line_separator_inside_text_keeps_pairs(self):
+        def fill(doc, msp):
+            msp.add_text("а\u2028б\x0cв\x1cг\x85д", dxfattribs={"insert": (0, 0)})
+            msp.add_line((0, 0), (1, 0))
+        report, md, _, _ = self.run_convert(self.build(fill))
+        self.assertEqual(report["counts"], {"TEXT": 1, "LINE": 1})  # pairs not shifted by splitlines
+        self.assertIn("| а б в г д |", md)  # the whole text, its separators shown as spaces
+
+    def test_circle_of_two_bulged_vertices_has_area(self):
+        def fill(doc, msp):
+            msp.add_lwpolyline([(0, 0, 0, 0, 1), (2, 0, 0, 0, 1)], format="xyseb", close=True)
+        report, md, _, _ = self.run_convert(self.build(fill))
+        self.assertIn("| LWPOLYLINE | 0 | 2 | 6.283 | да | 3.142 |", md)  # a well drawn as a circle
+
+    def test_audit_fixes_fold_by_code(self):
+        fixes = [ErrorEntry(1, f"Removed invalid key k{i} in DICTIONARY") for i in range(366)]
+        fixes.append(ErrorEntry(2, "Reset color"))
+        errors = [ErrorEntry(3, "Broken A"), ErrorEntry(3, "Broken B")]
+        rows = [r["reason"] for r in drawing.audit_doubts(type("A", (), {"fixes": fixes, "errors": errors}))]
+        self.assertEqual(len(rows), 4)  # two errors one by one, fixes one row per code
+        folded = next(r for r in rows if "k0" in r)
+        self.assertIn("366", folded)
+        self.assertIn("k1", folded)
+        self.assertNotIn("k2", folded)  # one or two examples, not the whole list
+        self.assertTrue(any("Broken A" in r for r in rows) and any("Broken B" in r for r in rows))
 
     def test_object_far_from_the_model_is_a_doubt(self):
         def fill(doc, msp):

@@ -4,7 +4,7 @@
 - Python >= 3.11 (`from __future__ import annotations` в каждом модуле)
 - Сборка: hatchling >= 1.26; установка и venv — `uv`
 - Зависимости команды (точные версии в `pyproject.toml`): pymupdf==1.28.2 (импорт `import pymupdf as fitz`), rapidocr==3.10.0, onnxruntime==1.31.0, xlrd==2.0.2 (сверка чисел XLS; у XLS сверяются числа, в том числе сохранённые результаты формул, сами формулы — нет)
-- Зависимости сервиса — необязательная группа `service`: starlette, uvicorn, python-multipart, mcp, httpx (httpx нужен тестам). Команде они не нужны
+- Зависимости сервиса — необязательная группа `service`: starlette, uvicorn, python-multipart, mcp, httpx (httpx нужен тестам), ezdxf==1.4.5 (чертежи DXF, `drawing.py`). Команде они не нужны
 - Остальное — стандартная библиотека (argparse, zipfile, xml.etree, urllib, sqlite3, subprocess)
 - Внешнее: сервис docs-rentgen (Docker Compose на машине с видеокартой: MinerU 4.3, RapidOCR, PaddleOCR-VL через Ollama). Адрес — только аргумент `--server`, ключ клиента — переменная `RENTGEN_KEY`; по умолчанию их нет
 - Точки входа: `docs-rentgen = docs_rentgen.core:main`, также `python -m docs_rentgen`; сервис — `python -m docs_rentgen.service` (образ из `Dockerfile`, запуск — `docker-compose.yml`)
@@ -26,10 +26,11 @@
 src/docs_rentgen/
   core.py      # почти всё: CLI и клиент сервиса, слияние, офисные файлы, реквизиты, сомнения
   ocr.py       # хэш файла, вид страницы, рендер, RapidOCR (кириллица)
+  drawing.py   # опись пространства модели DXF через ezdxf (группа service)
   service/     # сервис: api, jobs, engines, dashboard, mcp, retention, __main__
   __main__.py
 tests/         # по файлу на модуль: test_core.py (команда и сборка), test_api.py, test_jobs.py,
-               # test_engines.py, test_dashboard.py, test_mcp.py, test_retention.py (сервис)
+               # test_engines.py, test_dashboard.py, test_mcp.py, test_retention.py (сервис), test_drawing.py (чертежи DXF)
 Dockerfile, docker-compose.yml, .env.example
 docs/ARCHITECTURE.md, docs/SERVICE.md, docs/WORKFLOW.md, docs/OCR-COMPARISON.md, docs/OLLAMA-CHECK.md
 ```
