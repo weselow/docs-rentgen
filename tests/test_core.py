@@ -1261,6 +1261,34 @@ class OtherInputTests(unittest.TestCase):
         with self.assertRaises(core.OfficeTooBig):
             core.ods_sheets(self.ods(rows))
 
+    def test_ods_zero_or_negative_repeat_counts_as_one(self):
+        # a repeat of 0 or -5 must not hide cells from the ODS_CELLS_MAX count
+        for rep in ("0", "-5"):
+            rows = ('<table:table-row table:number-rows-repeated="%s">'
+                    '<table:table-cell office:value-type="float" office:value="7" '
+                    'table:number-columns-repeated="%s"/></table:table-row>' % (rep, rep))
+            (sheet,) = core.ods_sheets(self.ods(rows))
+            self.assertEqual(sheet[1], [7.0])
+        with mock.patch.object(core, "ODS_CELLS_MAX", 1):
+            rows = ('<table:table-row><table:table-cell office:value-type="float" office:value="1"/>'
+                    '<table:table-cell office:value-type="float" office:value="2" '
+                    'table:number-columns-repeated="0"/></table:table-row>')
+            with self.assertRaises(core.OfficeTooBig):
+                core.ods_sheets(self.ods(rows))
+
+    def test_ods_two_sheets_keep_their_own_numbers(self):
+        def tab(name, v):
+            return (f'<table:table table:name="{name}"><table:table-row>'
+                    f'<table:table-cell office:value-type="float" office:value="{v}"/>'
+                    '</table:table-row></table:table>')
+        src = office_zip(self.tmp / "two.ods", {
+            "mimetype": "application/vnd.oasis.opendocument.spreadsheet",
+            "content.xml": f"<office:document-content {self.ODF}><office:body><office:spreadsheet>"
+                           f"{tab('Первый', 11)}{tab('Второй', 22)}"
+                           "</office:spreadsheet></office:body></office:document-content>"})
+        sheets = core.ods_sheets(src)
+        self.assertEqual([(s[0], s[1]) for s in sheets], [("Первый", [11.0]), ("Второй", [22.0])])
+
     def test_odt_has_sections_and_no_number_check(self):
         z = self.mineru([[{"type": "text", "content": [{"type": "text", "content": "Пояснительная записка"}]}]],
                         "odt")

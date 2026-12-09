@@ -981,7 +981,7 @@ class OfficeTooBig(OfficeFileError):
 
 @contextlib.contextmanager
 def office_parts(path):
-    """Zip of a DOCX or XLSX, refused when it unpacks to more than BOOK_MAX."""
+    """Zip of an office file (DOCX, XLSX, ODT, ODS, ODP), refused when it unpacks to more than BOOK_MAX."""
     try:
         with zipfile.ZipFile(path) as z:
             total = sum(i.file_size for i in z.infolist())
@@ -1170,7 +1170,7 @@ def ods_sheets(path):
         numbers, texts = [], []
         for row in table.iter(ODF_TABLE + "table-row"):
             try:
-                row_times = int(row.get(ODF_TABLE + "number-rows-repeated") or 1)
+                row_times = max(1, int(row.get(ODF_TABLE + "number-rows-repeated") or 1))  # 0 or negative: no bypass
                 for c in row.findall(ODF_TABLE + "table-cell"):
                     kind = c.get(ODF_OFFICE + "value-type")
                     if kind in ODS_NUMBER:
@@ -1185,7 +1185,7 @@ def ods_sheets(path):
                         found, into = ods_decimal(found), texts
                     else:
                         continue
-                    times = row_times * int(c.get(ODF_TABLE + "number-columns-repeated") or 1)
+                    times = row_times * max(1, int(c.get(ODF_TABLE + "number-columns-repeated") or 1))
                     total += times
                     if total > ODS_CELLS_MAX:
                         raise OfficeTooBig(f"ячеек с повторами больше {ODS_CELLS_MAX}")
@@ -1275,10 +1275,11 @@ def picture_pixmap(path, data=None):
 
 
 class OfficeMerger(Merger):
-    """DOCX, DOC, XLSX, XLS: MinerU reads the file itself, so its text is exact and there
+    """DOCX, DOC, XLSX, XLS, ODT, ODS, ODP: MinerU reads the file itself, so its text is exact and there
     is no page image to OCR or to check tables against. Pictures inside go to RapidOCR,
     the unsure ones also to PaddleOCR-VL (collect=True lists them in self.wanted as pngs);
-    DOCX gets Word's page marks, XLSX a check of numbers and formulas against the file."""
+    DOCX gets Word's page marks, XLSX a check of numbers and formulas against the file,
+    ODS a check of numbers against content.xml; ODT and ODP get section marks only."""
     PLACE = "where"  # no frame: rows are told apart by a picture or a sheet
 
     def open(self, src):
@@ -1443,7 +1444,7 @@ def office_head(src, m, engine, doubts, name):
     meta = m.mj.get("metadata", {})
     marks = {"стр.": "страницы Word на компьютере автора (по меткам "
                      "`w:lastRenderedPageBreak`), могут сдвинуться на строку-две",
-             "раздел": "разделы Word: у файла Word нет страниц, пока его не сверстали",
+             "раздел": "разделы документа: у файла Word, ODT или ODP нет страниц, пока его не сверстали",
              "лист": "листы книги"}[m.unit]
     checked = (f"Листов сверено с файлом: {len(m.checks)}, с расхождениями: "
                f"{sum(bool(c['missing'] or c['extra']) for c in m.checks)}. "
