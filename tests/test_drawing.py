@@ -269,6 +269,20 @@ class DrawingTests(unittest.TestCase):
         self.assertEqual(kinds.count("garbled"), 1)
         self.assertIn("РџСЂРѕРµРєС‚", review)
 
+    def test_cut_unicode_escape_at_end_of_value_is_read_with_a_doubt(self):
+        def fill(doc, msp):
+            msp.add_text("первый ЯЯЯ", dxfattribs={"insert": (0, 0)})
+            msp.add_mtext("второй ЯЯЯ", dxfattribs={"insert": (1, 0)})
+        path = self.build(fill)
+        data = path.read_bytes().replace("первый ЯЯЯ".encode(), b"first \\U+").replace(
+            "второй ЯЯЯ".encode(), b"second \\U+04")  # LibreDWG cut the strings inside the code
+        path.write_bytes(data)
+        report, md, review, _ = self.run_convert(path)
+        self.assertIn("first \ufffd", md)
+        self.assertIn("second \ufffd04", md)
+        self.assertIn("обрезанных кодов", review)
+        self.assertIn(": 2", review)  # both places counted
+
     def test_outputs_and_report_fields(self):
         def fill(doc, msp):
             msp.add_text("а")

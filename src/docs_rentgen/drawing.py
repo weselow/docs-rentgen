@@ -39,6 +39,7 @@ CYRILLIC = re.compile("[А-яЁё]")
 UNITS_RU = {0: "без единиц", 1: "дюймы", 2: "футы", 4: "мм", 5: "см", 6: "м", 7: "км"}
 DIM_RU = {0: "линейный", 1: "параллельный", 2: "угловой", 3: "диаметр", 4: "радиус",
           5: "угловой по 3 точкам", 6: "ординатный"}
+CUT_ESCAPE = re.compile(r"\\U\+(?![0-9A-Fa-f]{4})")  # a \U+ code with no 4 hex digits: cut by LibreDWG
 READ_ERRORS = (ezdxf.DXFError, ValueError, ArithmeticError, AttributeError, TypeError)
 
 
@@ -123,12 +124,25 @@ def reencode(text):
     return text.encode(target, errors="dxfreplace")
 
 
+def fix_cut_escapes(text, utf8):
+    """(text, count): LibreDWG cuts a string inside \\U+XXXX, and ezdxf fails on it. Such a
+    \\U+ with no 4 hex digits after it becomes U+FFFD (R2007+) or "?" (a code page cannot hold it)."""
+    lines, mark, count = text.split("\n"), "\ufffd" if utf8 else "?", 0
+    for i in range(0, len(lines) - 1, 2):
+        if lines[i].strip() != "3":  # code 3 is a chunk of MTEXT: ezdxf joins it with the next one
+            lines[i + 1], n = CUT_ESCAPE.subn(mark, lines[i + 1])
+            count += n
+    return "\n".join(lines), count
+
+
 def load(path):
-    """(doc, auditor, notes) of a DXF file; notes: encoding and XDATA pairs dropped."""
+    """(doc, auditor, notes) of a DXF file; notes: encoding, XDATA pairs dropped, cut codes."""
     text, encoding, replaced = decode(Path(path).read_bytes())
     text, dropped = strip_xdata(text)
+    text, cut = fix_cut_escapes(text, encoding.replace("-", "").lower() == "utf8")
     doc, auditor = recover.read(io.BytesIO(reencode(text)))
-    return doc, auditor, {"encoding": encoding, "xdata_dropped": dropped, "replaced": replaced}
+    return doc, auditor, {"encoding": encoding, "xdata_dropped": dropped, "replaced": replaced,
+                          "cut": cut}
 
 
 def pt(v):
@@ -521,6 +535,9 @@ def convert(path, out, name=None, source=None):
     if notes["replaced"]:  # bytes that do not read in the encoding of the file
         doubts.append(doubt("garbled", "весь файл", f"байт, не читаемых в кодировке файла, заменено на «\ufffd»: "
                             f"{notes['replaced']}"))
+    if notes["cut"]:  # \U+ codes cut in the middle by the DWG converter
+        doubts.append(doubt("garbled", "весь файл", f"обрезанных кодов \\U+ в тексте заменено на «\ufffd» или «?»: "
+                            f"{notes['cut']}"))
     h, layer_rows = header(doc, notes, records), layers(doc, records)
     md = head_md(name, source or path, h, doubts) + body_md(layer_rows, records, found, doubts)
     report = {"schema_version": VERSION, "source": name, "sha256": sha256(Path(source or path)),
