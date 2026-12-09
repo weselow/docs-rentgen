@@ -508,7 +508,7 @@ def build_server(settings, jobs):
     limit = int(settings.mcp_max_mb * MB)
     too_big = ToolError(f"Файл больше {settings.mcp_max_mb:g} МБ: отправьте его через POST /jobs")
     server = MCPServer("docs-rentgen", log_level="WARNING", instructions=(  # not the INFO of the whole process
-        "Разбор документов (PDF, сканы, картинки, Word, Excel) в Markdown по страницам. "
+        "Разбор документов (PDF, сканы, картинки, Word, Excel, чертежи DWG и DXF) в Markdown по страницам. "
         "Отправьте документ (submit_document), дождитесь state=done (job_status), "
         "читайте document.md и review.md по страницам (read_document, read_review)."))
     readers = {"document": read_pages(jobs, "document.md", document_window),

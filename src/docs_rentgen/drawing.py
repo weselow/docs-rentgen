@@ -38,19 +38,74 @@ CYRILLIC = re.compile("[А-яЁё]")
 UNITS_RU = {0: "без единиц", 1: "дюймы", 2: "футы", 4: "мм", 5: "см", 6: "м", 7: "км"}
 DIM_RU = {0: "линейный", 1: "параллельный", 2: "угловой", 3: "диаметр", 4: "радиус",
           5: "угловой по 3 точкам", 6: "ординатный"}
+CUT_ESCAPE = re.compile(r"\\U\+(?![0-9A-Fa-f]{4})")  # a \U+ code with no 4 hex digits: cut by LibreDWG
 READ_ERRORS = (ezdxf.DXFError, ValueError, ArithmeticError, AttributeError, TypeError)
 
 
+def unfinished_tail(value):
+    """How many bytes at the end of value start a UTF-8 character that is not finished."""
+    for k in range(1, min(4, len(value)) + 1):
+        b = value[-k]
+        if b < 0x80:
+            return 0
+        if b >= 0xC0:  # the lead byte: how long the character is by its first bits
+            return k if k < (2 if b < 0xE0 else 3 if b < 0xF0 else 4) else 0
+    return 0
+
+
+def join_split_utf8(data):
+    """LibreDWG writes a long MTEXT in chunks (group 3 ..., then group 1) cut every 250 bytes,
+    which splits a two-byte letter (the chunk ends with its lead byte, the next one starts with
+    the continuation byte). The unfinished bytes move to the start of the next chunk, where they
+    join; the text of the MTEXT stays the same. A cut \\U+XXXX code ezdxf joins itself."""
+    lines = data.split(b"\n")  # pairs of lines: group code, value
+    for i in range(0, len(lines) - 3, 2):
+        if lines[i].strip() != b"3" or lines[i + 2].strip() not in (b"3", b"1"):
+            continue
+        value, cr = lines[i + 1], b""
+        if value.endswith(b"\r"):
+            value, cr = value[:-1], b"\r"
+        cut = unfinished_tail(value)
+        if cut:
+            lines[i + 1], lines[i + 3] = value[:-cut] + cr, value[-cut:] + lines[i + 3]
+    return b"\n".join(lines)
+
+
+def header_known(data):
+    """True when the header holds both $ACADVER and $DWGCODEPAGE: only then the encoding is known."""
+    seen, tag = set(), None
+    for code, value in recover.bytes_loader(io.BytesIO(data)):
+        if code == 9:
+            tag = value if value in (b"$ACADVER", b"$DWGCODEPAGE") else None
+        elif tag and code in (1, 3):
+            seen.add(tag)
+            tag = None
+    return len(seen) == 2
+
+
 def decode(data):
-    """(text, encoding): UTF-8, else CP1251; anything else is an explicit error."""
+    """(text, encoding, replaced, guessed): by $ACADVER, as ezdxf reads the file. R2007 and newer:
+    UTF-8 (also after join_split_utf8); older: the $DWGCODEPAGE one. When the header lacks
+    either variable the encoding is guessed: strict UTF-8, joined UTF-8, then CP1251 (guessed is
+    True). Bytes that do not read become U+FFFD, replaced is their count."""
     if data.startswith(b"AutoCAD Binary DXF"):
         raise ValueError("binary DXF is not supported: save it as ASCII DXF")
-    for encoding in ("utf-8-sig", "cp1251"):
+    known = header_known(data)
+    encoding = recover.detect_encoding(recover.bytes_loader(io.BytesIO(data)))
+    if known and encoding.replace("-", "").lower() != "utf8":
+        text = data.decode(encoding, errors="replace")
+        return text, encoding, text.count("\ufffd"), False
+    joined = join_split_utf8(data)
+    for source in (data, joined):
         try:
-            return data.decode(encoding), encoding.removesuffix("-sig")
+            return source.decode("utf-8-sig"), "utf-8", 0, not known
         except UnicodeDecodeError:
             continue
-    raise ValueError("DXF text is neither UTF-8 nor CP1251")
+    if not known:
+        text = data.decode("cp1251", errors="replace")
+        return text, "cp1251", text.count("\ufffd"), True
+    text = joined.decode("utf-8-sig", errors="replace")
+    return text, "utf-8", text.count("\ufffd"), False
 
 
 def strip_xdata(text):
@@ -79,12 +134,25 @@ def reencode(text):
     return text.encode(target, errors="dxfreplace")
 
 
+def fix_cut_escapes(text, utf8):
+    """(text, count): LibreDWG cuts a string inside \\U+XXXX, and ezdxf fails on it. Such a
+    \\U+ with no 4 hex digits after it becomes U+FFFD (R2007+) or "?" (a code page cannot hold it)."""
+    lines, mark, count = text.split("\n"), "\ufffd" if utf8 else "?", 0
+    for i in range(0, len(lines) - 1, 2):
+        if lines[i].strip() != "3":  # code 3 is a chunk of MTEXT: ezdxf joins it with the next one
+            lines[i + 1], n = CUT_ESCAPE.subn(mark, lines[i + 1])
+            count += n
+    return "\n".join(lines), count
+
+
 def load(path):
-    """(doc, auditor, notes) of a DXF file; notes: encoding and XDATA pairs dropped."""
-    text, encoding = decode(Path(path).read_bytes())
+    """(doc, auditor, notes) of a DXF file; notes: encoding, XDATA pairs dropped, cut codes."""
+    text, encoding, replaced, guessed = decode(Path(path).read_bytes())
     text, dropped = strip_xdata(text)
+    text, cut = fix_cut_escapes(text, encoding.replace("-", "").lower() == "utf8")
     doc, auditor = recover.read(io.BytesIO(reencode(text)))
-    return doc, auditor, {"encoding": encoding, "xdata_dropped": dropped}
+    return doc, auditor, {"encoding": encoding, "xdata_dropped": dropped, "replaced": replaced,
+                          "cut": cut, "guessed": guessed}
 
 
 def pt(v):
@@ -454,17 +522,37 @@ def write_out(out, name, md, doubts, records, report):
     (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def convert(path, out, name=None):
+def failed(path, out, name, reason):
+    """The files of a drawing that could not be read: one doubt, no objects. Returns the report."""
+    doubts = [doubt("unread", "весь файл", reason)]
+    md = [f"# {name}", "", f"Источник: `{name}`, sha256 `{sha256(Path(path))[:16]}…`. {reason}.", ""]
+    report = {"schema_version": VERSION, "source": name, "sha256": sha256(Path(path)),
+              "kind": "drawing", "pages": 0, "layers": [], "counts": {}, "texts": 0, "levels": 0,
+              "review": doubts}
+    write_out(Path(out), name, md, doubts, [], report)
+    return report
+
+
+def convert(path, out, name=None, source=None):
     """Writes document.md, review.md, blocks.jsonl and report.json of a DXF file to out.
-    name: the file's real name when it is not the name of its path. Returns the report."""
+    name: the file's real name when it is not the name of its path. source: the file the
+    sha256 is taken of when the DXF is made from another one (DWG). Returns the report."""
     name = Path(path).name if name is None else name
     doc, auditor, notes = load(path)
     records = place(doc)
     found = texts(records)
     doubts = doubts_of(doc, auditor, records, found)
+    if notes["replaced"]:  # bytes that do not read in the encoding of the file
+        doubts.append(doubt("garbled", "весь файл", f"байт, не читаемых в кодировке файла, заменено на «\ufffd»: "
+                            f"{notes['replaced']}"))
+    if notes["guessed"]:  # no $ACADVER or $DWGCODEPAGE in the header
+        doubts.append(doubt("garbled", "весь файл", f"кодировка не указана в заголовке, прочитано как {notes['encoding']}"))
+    if notes["cut"]:  # \U+ codes cut in the middle by the DWG converter
+        doubts.append(doubt("garbled", "весь файл", f"обрезанных кодов \\U+ в тексте заменено на «\ufffd» или «?»: "
+                            f"{notes['cut']}"))
     h, layer_rows = header(doc, notes, records), layers(doc, records)
-    md = head_md(name, path, h, doubts) + body_md(layer_rows, records, found, doubts)
-    report = {"schema_version": VERSION, "source": name, "sha256": sha256(Path(path)),
+    md = head_md(name, source or path, h, doubts) + body_md(layer_rows, records, found, doubts)
+    report = {"schema_version": VERSION, "source": name, "sha256": sha256(Path(source or path)),
               "kind": "drawing", "pages": 1, "dxf": h, "layers": layer_rows,
               "counts": dict(collections.Counter(r["type"] for r in records)),
               "texts": len(found), "levels": sum(is_level(t["text"]) for t in found),

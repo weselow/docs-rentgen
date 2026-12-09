@@ -1,6 +1,7 @@
 """docs_rentgen.drawing: inventory of the model of a DXF file. DXF files are built here by ezdxf."""
 from __future__ import annotations
 
+import re
 import json
 import tempfile
 import unittest
@@ -77,19 +78,122 @@ class DrawingTests(unittest.TestCase):
             msp.add_text("Труба", dxfattribs={"insert": (1, 1)})
         doc_path = self.dir / "old.dxf"
         doc = ezdxf.new("R2000")
-        doc.header["$DWGCODEPAGE"] = "ANSI_1251"
+        doc.encoding = "cp1251"  # writes $DWGCODEPAGE ANSI_1251 and the bytes in it
         fill(doc, doc.modelspace())
-        doc.saveas(doc_path, encoding="cp1251")
+        doc.saveas(doc_path)
         self.assertRaises(UnicodeDecodeError, doc_path.read_bytes().decode, "utf-8")
         report, md, review, _ = self.run_convert(doc_path)
         self.assertIn("| Труба |", md)
         self.assertEqual(report["dxf"]["read_as"], "cp1251")
         self.assertNotIn("garbled", review)
 
-    def test_not_utf8_nor_cp1251_is_an_explicit_error(self):
-        path = self.dir / "bad.dxf"
-        path.write_bytes(b"0\nSECTION\n\x98\x98\n")  # 0x98 is undefined in CP1251
-        with self.assertRaisesRegex(ValueError, "neither UTF-8 nor CP1251"):
+    def mtext_bytes(self, text):
+        """UTF-8 DXF with one MTEXT whose text sits in group 1, and its bytes."""
+        def fill(doc, msp):
+            msp.add_mtext(text, dxfattribs={"layer": "ТЕКСТ"})
+        path = self.build(fill)
+        return path, path.read_bytes()
+
+    def test_mtext_chunk_cut_inside_a_cyrillic_letter_is_joined(self):
+        # LibreDWG cuts a long MTEXT every 250 bytes: group 3 ends with a lead byte, the next starts with its pair
+        text = "Колодец канализационный"
+        path, data = self.mtext_bytes(text)
+        raw = text.encode("utf-8")
+        nl = b"\r\n" if b"\r\n" in data else b"\n"
+        whole = b"1" + nl + raw + nl
+        self.assertEqual(data.count(whole), 1)
+        cut = b"3" + nl + raw[:5] + nl + b"1" + nl + raw[5:] + nl  # 5 bytes: the 3rd letter is cut
+        path.write_bytes(data.replace(whole, cut))
+        self.assertRaises(UnicodeDecodeError, path.read_bytes().decode, "utf-8")
+        report, md, review, _ = self.run_convert(path)
+        self.assertIn(text, md)
+        self.assertEqual(report["dxf"]["read_as"], "utf-8")
+        self.assertNotIn("garbled", review)
+
+    def test_mtext_chunk_cut_inside_a_unicode_code_is_joined(self):
+        # an old DXF (cp1252) holds Cyrillic as \\U+XXXX; LibreDWG may cut the code between chunks
+        for cut_at in (len(b"\\U+0422\\U"), len(b"\\U+0422\\U+"), len(b"\\U+0422\\U+04"), len(b"\\U+0422\\U+044")):
+            doc = ezdxf.new("R2000")
+            doc.modelspace().add_mtext("Тр")
+            path = self.dir / "old.dxf"
+            doc.saveas(path)
+            data = path.read_bytes()
+            nl = b"\r\n" if b"\r\n" in data else b"\n"
+            whole = b"1" + nl + b"\\U+0422\\U+0440" + nl
+            self.assertEqual(data.count(whole), 1)
+            value = b"\\U+0422\\U+0440"
+            cut = b"3" + nl + value[:cut_at] + nl + b"1" + nl + value[cut_at:] + nl
+            path.write_bytes(data.replace(whole, cut))
+            report, md, review, _ = self.run_convert(path)
+            self.assertIn("Тр", md)
+            self.assertIn("Всё прочитано.", md)  # no repair or read error
+            self.assertEqual(report["dxf"]["read_as"], "cp1252")
+            self.assertNotIn("garbled", review)
+
+    def test_single_continuation_byte_in_utf8_file_does_not_turn_it_to_cp1251(self):
+        path, data = self.mtext_bytes("Труба » Колодец")
+        path.write_bytes(data.replace("»".encode("utf-8"), b"\xbb"))  # 0xBB without its 0xC2
+        report, md, review, _ = self.run_convert(path)
+        self.assertEqual(report["dxf"]["read_as"], "utf-8")
+        self.assertIn("Труба", md)
+        self.assertIn("garbled", review)
+
+    def headerless(self, text, drop, encoding="utf-8"):
+        """DXF with one text; drop: the header variable removed from an R2018 file, or None for a
+        hand-written old-style file with no HEADER at all."""
+        if drop is None:
+            s = f"0\nSECTION\n2\nENTITIES\n0\nTEXT\n8\n0\n10\n1.0\n20\n2.0\n30\n0.0\n40\n2.5\n1\n{text}\n0\nENDSEC\n0\nEOF\n"
+            path = self.dir / "nohead.dxf"
+        else:
+            path, data = self.mtext_bytes(text)
+            s, n = re.subn(r"  9\r?\n\$" + drop + r"\r?\n *\d+\r?\n[^\r\n]*\r?\n", "", data.decode("utf-8"), count=1)
+            self.assertEqual(n, 1)
+        path.write_bytes(s.encode(encoding))
+        return path
+
+    def test_r2018_without_codepage_is_read_as_utf8_and_a_doubt(self):
+        report, md, review, _ = self.run_convert(self.headerless("Колодец канализационный", "DWGCODEPAGE"))
+        self.assertIn("Колодец канализационный", md)
+        self.assertEqual(report["dxf"]["read_as"], "utf-8")
+        self.assertIn("кодировка не указана в заголовке, прочитано как utf-8", review)
+
+    def test_dxf_without_header_in_utf8_is_read_right(self):
+        report, md, review, _ = self.run_convert(self.headerless("Колодец канализационный", None))
+        self.assertIn("Колодец канализационный", md)
+        self.assertIn("кодировка не указана в заголовке", review)
+
+    def test_dxf_without_header_in_cp1251_is_read_right(self):
+        report, md, review, _ = self.run_convert(self.headerless("Колодец канализационный", None, "cp1251"))
+        self.assertIn("Колодец канализационный", md)
+        self.assertEqual(report["dxf"]["read_as"], "cp1251")
+        self.assertIn("кодировка не указана в заголовке, прочитано как cp1251", review)
+
+    def test_dxf_with_both_variables_has_no_encoding_doubt(self):
+        _, _, review, _ = self.run_convert(self.mtext_bytes("Труба")[0])
+        self.assertNotIn("кодировка не указана", review)
+
+    def test_old_dxf_is_read_in_its_code_page_not_as_utf8(self):
+        doc_path = self.dir / "old1252.dxf"
+        doc = ezdxf.new("R2000")
+        doc.modelspace().add_text("Café", dxfattribs={"insert": (1, 1)})  # new() is cp1252
+        doc.saveas(doc_path)
+        report, md, review, _ = self.run_convert(doc_path)
+        self.assertEqual(report["dxf"]["read_as"], "cp1252")
+        self.assertIn("| Café |", md)
+
+    def test_bytes_that_read_in_no_encoding_are_replaced_and_a_doubt(self):
+        path, data = self.mtext_bytes("Труба ХХ")
+        raw = "ХХ".encode("utf-8")
+        path.write_bytes(data.replace(raw, b"\x98\x98"))  # 0x98 is undefined in CP1251, not UTF-8
+        report, md, review, _ = self.run_convert(path)
+        self.assertIn("Труба", md)
+        self.assertIn("garbled", review)
+        self.assertIn("заменено", review)
+
+    def test_binary_dxf_is_an_explicit_error(self):
+        path = self.dir / "bin.dxf"
+        path.write_bytes(b"AutoCAD Binary DXF\r\n\x1a\x00")
+        with self.assertRaisesRegex(ValueError, "binary DXF"):
             drawing.convert(path, self.dir / "out")
 
     def test_block_with_attributes_and_inner_text(self):
@@ -199,6 +303,20 @@ class DrawingTests(unittest.TestCase):
         kinds = [d["kind"] for d in report["review"]]
         self.assertEqual(kinds.count("garbled"), 1)
         self.assertIn("РџСЂРѕРµРєС‚", review)
+
+    def test_cut_unicode_escape_at_end_of_value_is_read_with_a_doubt(self):
+        def fill(doc, msp):
+            msp.add_text("первый ЯЯЯ", dxfattribs={"insert": (0, 0)})
+            msp.add_mtext("второй ЯЯЯ", dxfattribs={"insert": (1, 0)})
+        path = self.build(fill)
+        data = path.read_bytes().replace("первый ЯЯЯ".encode(), b"first \\U+").replace(
+            "второй ЯЯЯ".encode(), b"second \\U+04")  # LibreDWG cut the strings inside the code
+        path.write_bytes(data)
+        report, md, review, _ = self.run_convert(path)
+        self.assertIn("first \ufffd", md)
+        self.assertIn("second \ufffd04", md)
+        self.assertIn("обрезанных кодов", review)
+        self.assertIn(": 2", review)  # both places counted
 
     def test_outputs_and_report_fields(self):
         def fill(doc, msp):

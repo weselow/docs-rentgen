@@ -430,6 +430,7 @@ class Engines:
     vl: Any = None  # engines.OllamaVL; None: RapidOCR only
     free_gpu: Callable = engine_module.free_gpu
     parse: Callable = engine_module.mineru_parse
+    dwg_to_dxf: Callable = engine_module.dwg_to_dxf  # LibreDWG: (path, folder, timeout) -> DXF path
 
 
 class Worker:
@@ -547,6 +548,7 @@ class Worker:
         """core.rentgen on the job's files; the inputs go right after, whatever happened."""
         folder = self.jobs.dir(job["id"])
         out, parsed = folder / "out", []
+        steps["mineru_s"] = 0  # a job of drawings alone never starts MinerU
 
         def parse(paths):
             began = time.monotonic()
@@ -562,10 +564,21 @@ class Worker:
             finally:
                 steps["mineru_s"] = round(time.monotonic() - began)
 
+        def dwg_to_dxf(path, work_dir):
+            began = time.monotonic()
+            timeout = max(1, round(deadline - began))
+            try:
+                return self.engines.dwg_to_dxf(path, work_dir, timeout)
+            except RuntimeError:
+                if time.monotonic() - began >= timeout:  # dwg2dxf was killed at its time limit
+                    raise JobTimeout() from None
+                raise
+
         read = self.engines.vl.read if job["text_ocr"] == "paddle-vl" and self.engines.vl else None
         pairs = [(folder / "in" / f["path"], f["name"]) for f in files]
         try:
-            reports = core.rentgen(pairs, out, parse, read, self.engines.ocr, self.settings.dpi)
+            reports = core.rentgen(pairs, out, parse, read, self.engines.ocr, self.settings.dpi,
+                                   dwg_to_dxf)
             for f, report in zip(files, reports):
                 f.update(pages=report["pages"], doubts=len(report["review"]),
                          blocks=count_lines(out / Path(f["name"]).stem / "blocks.jsonl"))

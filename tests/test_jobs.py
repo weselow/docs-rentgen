@@ -16,6 +16,11 @@ from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
+try:
+    import ezdxf
+except ImportError:
+    ezdxf = None
+
 from docs_rentgen import core
 from docs_rentgen.service import jobs as jobs_module
 from docs_rentgen.service.jobs import (MESSAGES, Engines, JobRunning, Jobs, QueueFull, Worker,
@@ -131,6 +136,34 @@ class JobsTests(unittest.TestCase):
         self.assertFalse(self.job_dir(job_id).exists())
         self.assertTrue(self.jobs.purge(job_id))
         self.assertIsNone(self.jobs.get(job_id))
+
+    @unittest.skipUnless(ezdxf, "ezdxf is in the service group")
+    def test_job_of_drawings_skips_mineru(self):
+        def dxf_body():
+            path = self.tmp / "d.dxf"
+            doc = ezdxf.new("R2010")
+            doc.modelspace().add_text("Отм. +1.200", dxfattribs={"height": 2.5})
+            doc.saveas(path)
+            return path.read_bytes()
+
+        body = dxf_body()
+
+        def fake_dwg_to_dxf(path, folder, timeout):
+            out = Path(folder) / "out.dxf"
+            out.write_bytes(body)
+            return out
+
+        job_id = self.jobs.submit("proj", [self.src("схема.dxf", body), self.src("план.dwg", b"AC1027")])
+        worker = self.worker()
+        worker.engines.dwg_to_dxf = fake_dwg_to_dxf
+        self.assertTrue(worker.step())
+        self.assertEqual(self.parse.calls, [])  # MinerU was not started
+        done = self.jobs.get(job_id)
+        self.assertEqual((done["state"], done["error"]), ("done", None))
+        self.assertEqual([(f["name"], f["pages"]) for f in done["files"]], [("схема.dxf", 1), ("план.dwg", 1)])
+        self.assertEqual(done["steps"]["mineru_s"], 0)
+        with zipfile.ZipFile(self.jobs.result_path(job_id)) as z:
+            self.assertIn("план/document.md", z.namelist())
 
     def test_busy_counts_running_but_not_queued_jobs(self):
         first, second = self.submit("а.doc"), self.submit("б.doc")
@@ -443,6 +476,20 @@ class JobsTests(unittest.TestCase):
         job = self.jobs.get(job_id)
         self.assertEqual((job["state"], job["error"]), ("failed", "timeout"))
         self.assertIn("mineru_s", job["steps"])
+
+    def test_dwg2dxf_killed_at_its_limit_is_timeout_with_a_fractional_rest(self):
+        job_id = self.jobs.submit("proj", [self.src("план.dwg", b"AC1027")])
+        clock = self.fake_clock()
+
+        def killed(path, folder, timeout):
+            clock[0] += timeout  # the limit is whole seconds, the job's rest is 10.4
+            raise RuntimeError(f"dwg2dxf timed out after {timeout} s")
+
+        worker = self.worker(job_timeout=10.4)
+        worker.engines.dwg_to_dxf = killed
+        worker.step()
+        job = self.jobs.get(job_id)
+        self.assertEqual((job["state"], job["error"]), ("failed", "timeout"))
 
     def test_disk_full_after_the_deadline_is_not_timeout(self):
         job_id = self.submit()
