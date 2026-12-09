@@ -355,7 +355,7 @@ class Jobs:
                 continue
             if state == "done":
                 drop(path / "in", path / "work", path / "out", path / "result.zip.tmp")
-            elif state or time.time() - path.stat().st_mtime >= min_age_s:
+            elif state or time.time_ns() - path.stat().st_mtime_ns >= min_age_s * 10 ** 9:  # whole ns: float seconds of a new folder may lie a tick ahead
                 drop(path)
 
     # --- for the worker --------------------------------------------------------------

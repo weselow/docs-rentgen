@@ -1,7 +1,9 @@
 """Retention of service results and stale job folders."""
 from __future__ import annotations
 
+import os
 import tempfile
+import types
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -77,6 +79,18 @@ class RetentionTests(unittest.TestCase):
         with mock.patch.object(retention.threading, "Thread"):
             self.assertIsNone(retention.start(self.settings, self.jobs))
         self.assertFalse(orphan.exists())
+
+    def test_orphan_of_this_very_moment_is_removed_at_start(self):
+        # a stamp whose float seconds round up past the clock's float: an age of -0.2 µs kept the
+        # folder on Windows, where a new folder and the clock often share one 100 ns tick
+        stamp = 1_796_000_000_000_000_600
+        orphan = self.jobs.root / "orphan"
+        orphan.mkdir()
+        os.utime(orphan, ns=(stamp, stamp))
+        clock = types.SimpleNamespace(time=lambda: stamp / 1e9, time_ns=lambda: stamp)
+        with mock.patch.object(jobs_module, "time", clock):
+            self.jobs.sweep(min_age_s=0)
+        self.assertFalse(orphan.exists())  # age 0 is old enough for min_age_s=0
 
     def test_one_failed_delete_is_logged_and_next_is_removed(self):
         first = self.job(self.at - timedelta(hours=2))
