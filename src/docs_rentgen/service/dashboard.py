@@ -1,6 +1,7 @@
 """Dashboard of the service (docs/SERVICE.md, "Дашборд"): one page with every job of every
-client, for the owner of the installation, and a form above the table that sends files as a job. Closed by the same key as the API unless
-RENTGEN_DASHBOARD_OPEN=1. The page loads nothing from anywhere and shows no document text.
+client, for the owner of the installation, and a form above the table that sends files as a job.
+Closed by the same key as the API unless RENTGEN_DASHBOARD_OPEN=1. The page loads nothing from
+anywhere and shows no document text.
 Its two links, the result zip and review.md, always need a key, and the dashboard serves them
 itself: the API only lets a client to its own jobs.
 """
@@ -27,7 +28,7 @@ from docs_rentgen.service.retention import expired
 CHALLENGE = 'Basic realm="docs-rentgen"'  # the browser then asks for a name (free) and the key
 NO_KEY = "Нужен ключ: в окне пароля введите его паролем, имя любое"
 CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'"
-OPEN_CLIENT = "dashboard"  # the client of a job sent through the open dashboard without a key
+OPEN_CLIENT = api.OPEN_CLIENT  # the client of a job sent through the open dashboard without a key
 INLINE_REVIEW = 'inline; filename="review.md"'  # shown in the browser as text, never as a page
 THEMES = ("light", "dark")  # the first is the default and the answer to anything unknown
 THEME_COOKIE = "rentgen_theme"

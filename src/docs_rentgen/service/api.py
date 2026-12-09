@@ -89,6 +89,7 @@ def error_response(exc):
 # --- keys ---------------------------------------------------------------------------------
 
 KEY_MIN = 16  # shortest accepted client key, characters
+OPEN_CLIENT = "dashboard"  # client of jobs sent through the open dashboard: no key may take it
 
 
 def parse_keys(text):
@@ -105,6 +106,9 @@ def parse_keys(text):
             raise ValueError(f"RENTGEN_KEYS: ключ клиента {name} короче {KEY_MIN} знаков")
         if name in keys:
             raise ValueError(f"RENTGEN_KEYS: имя {name} повторяется")
+        if name == OPEN_CLIENT:
+            raise ValueError(f"RENTGEN_KEYS: имя {OPEN_CLIENT} занято открытым дашбордом, "
+                             "возьмите другое")
         keys[name] = key
     if not keys:
         raise ValueError("RENTGEN_KEYS: нет ни одного ключа")

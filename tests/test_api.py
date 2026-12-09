@@ -313,6 +313,13 @@ class ApiTests(unittest.TestCase):
                 api.parse_keys(text)
             self.assertNotIn("1" * 16, str(caught.exception))  # the text names the problem, no key
 
+    def test_parse_keys_refuses_the_name_of_the_open_dashboard(self):
+        key = "9" * 16
+        with self.assertRaises(ValueError) as caught:
+            api.parse_keys(f"proj={'1' * 16}, {api.OPEN_CLIENT} = {key}")
+        self.assertIn(api.OPEN_CLIENT, str(caught.exception))  # says which name is taken
+        self.assertNotIn(key, str(caught.exception))           # and never shows the key
+
     # --- other clients' jobs ------------------------------------------------------------
 
     def test_a_job_is_seen_only_by_its_own_client(self):
