@@ -446,7 +446,8 @@ class DashboardTests(unittest.TestCase):
 
     def test_key_is_asked_before_the_job_is_looked_up(self):
         job_id = self.run_job("скан.doc")
-        for path in (f"/dashboard/jobs/{'0' * 32}/result", f"/dashboard/jobs/{job_id}/review"):
+        for path in (f"/dashboard/jobs/{'0' * 32}/result", f"/dashboard/jobs/{job_id}/review",
+                     f"/dashboard/jobs/{job_id}/document"):
             self.assert_refused(self.client.get(path))                    # not 404: nothing is told
             self.assert_refused(self.client.get(path, headers=bearer(WRONG)))
 
