@@ -547,6 +547,7 @@ class Worker:
         """core.rentgen on the job's files; the inputs go right after, whatever happened."""
         folder = self.jobs.dir(job["id"])
         out, parsed = folder / "out", []
+        steps["mineru_s"] = 0  # a job of drawings alone never starts MinerU
 
         def parse(paths):
             began = time.monotonic()
@@ -562,10 +563,20 @@ class Worker:
             finally:
                 steps["mineru_s"] = round(time.monotonic() - began)
 
+        def dwg_to_dxf(path, folder):
+            timeout = max(1, round(deadline - time.monotonic()))
+            try:
+                return engine_module.dwg_to_dxf(path, folder, timeout)
+            except RuntimeError:
+                if time.monotonic() >= deadline:  # dwg2dxf was killed at its time limit
+                    raise JobTimeout() from None
+                raise
+
         read = self.engines.vl.read if job["text_ocr"] == "paddle-vl" and self.engines.vl else None
         pairs = [(folder / "in" / f["path"], f["name"]) for f in files]
         try:
-            reports = core.rentgen(pairs, out, parse, read, self.engines.ocr, self.settings.dpi)
+            reports = core.rentgen(pairs, out, parse, read, self.engines.ocr, self.settings.dpi,
+                                   dwg_to_dxf)
             for f, report in zip(files, reports):
                 f.update(pages=report["pages"], doubts=len(report["review"]),
                          blocks=count_lines(out / Path(f["name"]).stem / "blocks.jsonl"))

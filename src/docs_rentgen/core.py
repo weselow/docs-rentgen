@@ -59,7 +59,8 @@ VERSION = 1
 
 PICTURES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}  # MinerU reads them; fitz opens as 1 page
 OFFICE = {".docx", ".doc", ".xlsx", ".xls", ".odt", ".ods", ".odp"}            # MinerU reads them without OCR
-SOURCES = {".pdf"} | PICTURES | OFFICE
+DRAWINGS = {".dwg", ".dxf"}  # not MinerU: drawing.py lists the DXF model; a DWG goes through dwg_to_dxf first
+SOURCES = {".pdf"} | PICTURES | OFFICE | DRAWINGS
 DROP = {"page_number", "aside_text"}          # page numbers, the frame's side column
 VISUAL = {"image", "chart"}
 EDGE = {"header", "footer"}                   # repeated ones are kept once
@@ -1568,29 +1569,51 @@ def convert(pdf, mineru_zip, out, ocr=None, dpi=240, block_text=None, lines_cach
     return report
 
 
-def rentgen(files, out, parse, read, ocr, dpi=240):
+def rentgen(files, out, parse, read, ocr, dpi=240, dwg_to_dxf=None):
     """files: [(path, name)], the file on disk and its real name (the service keeps f0.pdf).
     parse(paths) -> [mineru_zip], one per file, same order (another count: RuntimeError);
     read(crops) -> {block_key: text} from PaddleOCR-VL, or None: RapidOCR only. Writes
-    out / Path(name).stem per file. A generator: yields each file's report right after its
+    out / Path(name).stem per file. Drawings (DRAWINGS) skip parse and read: drawing.convert
+    lists their model; a DWG first goes through dwg_to_dxf(path, folder) -> dxf path (the
+    service's LibreDWG; None: a DWG is an error), and a job of drawings alone never calls
+    parse. Reports come in the order of files. A generator: yields each file's report right after its
     convert, so the caller prints a file's line before the next one starts. The report is
     convert's one plus the step times: mineru_s (one parse call for all files), blocks_s
     (read_blocks), merge_s (this file's convert)."""
-    paths = [path for path, _ in files]
+    drawings = [Path(name).suffix.lower() in DRAWINGS for _, name in files]
+    docs = [f for f, d in zip(files, drawings) if not d]
+    paths = [path for path, _ in docs]
     start = time.time()
-    zips = parse(paths)
-    if len(zips) != len(files):  # zip() would drop the files past the zips silently
-        raise RuntimeError(f"parse returned {len(zips)} MinerU zip(s) for {len(files)} file(s)")
+    zips = parse(paths) if paths else []  # drawings alone: MinerU is not started
+    if len(zips) != len(docs):  # zip() would drop the files past the zips silently
+        raise RuntimeError(f"parse returned {len(zips)} MinerU zip(s) for {len(docs)} file(s)")
     steps = {"mineru_s": round(time.time() - start)}
     start = time.time()
     caches = [{} for _ in zips]
     jobs = list(zip(paths, zips, caches))
-    texts = read_blocks(jobs, read, ocr, dpi) if read else [None] * len(jobs)
+    texts = read_blocks(jobs, read, ocr, dpi) if read and jobs else [None] * len(jobs)
     steps["blocks_s"] = round(time.time() - start)
-    for (path, name), z, block_text, cache in zip(files, zips, texts, caches):
+    done = iter(zip(zips, texts, caches))
+    for (path, name), drawing in zip(files, drawings):
         start = time.time()
-        r = convert(path, z, out / Path(name).stem, ocr, dpi, block_text, cache, name=name)
+        if drawing:
+            r = convert_drawing(path, out / Path(name).stem, name, dwg_to_dxf)
+        else:
+            z, block_text, cache = next(done)
+            r = convert(path, z, out / Path(name).stem, ocr, dpi, block_text, cache, name=name)
         yield {**r, **steps, "merge_s": round(time.time() - start)}
+
+
+def convert_drawing(path, out, name, dwg_to_dxf):
+    """drawing.convert of a DXF, or of the DXF that dwg_to_dxf makes of a DWG. Imported here:
+    ezdxf belongs to the service group, a command without drawings does not need it."""
+    from . import drawing
+    if Path(name).suffix.lower() != ".dwg":
+        return drawing.convert(path, out, name)
+    if dwg_to_dxf is None:
+        raise RuntimeError("DWG is read only through the service (LibreDWG)")
+    with tempfile.TemporaryDirectory() as folder:
+        return drawing.convert(dwg_to_dxf(path, folder), out, name)
 
 
 def parser():
@@ -1598,7 +1621,8 @@ def parser():
     ap = argparse.ArgumentParser(prog="docs-rentgen", description=__doc__.splitlines()[0])
     ap.add_argument("pdfs", nargs="+", type=Path, metavar="file",
                     help="PDF, picture (" + " ".join(sorted(PICTURES)) + ") or office file ("
-                         + " ".join(sorted(OFFICE)) + ")")
+                         + " ".join(sorted(OFFICE)) + ") or drawing ("
+                         + " ".join(sorted(DRAWINGS)) + ", только с --server)")
     ap.add_argument("--out", type=Path, default=Path.cwd() / "docs-rentgen",
                     help="one subfolder per PDF (named by its stem)")
     ap.add_argument("--tier", default="advanced", choices=["basic", "standard", "advanced"])
@@ -1620,7 +1644,7 @@ def check_files(ap, pdfs):
     """Only files MinerU reads, and with different stems: the folders are named by them."""
     for p in pdfs:
         if p.suffix.lower() not in SOURCES or not p.is_file():
-            ap.error(f"not a PDF, picture or office file: {p}")
+            ap.error(f"not a PDF, picture, office file or drawing (.dwg, .dxf): {p}")
     stems = [p.stem for p in pdfs]
     if len(set(stems)) != len(stems):
         ap.error("file names must differ: output folders are named by stem")
@@ -1638,6 +1662,9 @@ def check_mode(ap, args):
         ap.error("--server: адрес с протоколом, например http://gpu-host:8080")
     if args.mineru_zip and len(args.pdfs) != 1:
         ap.error("--mineru-zip takes exactly one file")
+    if args.mineru_zip and args.pdfs[0].suffix.lower() in DRAWINGS:
+        ap.error("--mineru-zip не берёт чертежи (.dwg, .dxf): их разбирает сервис, "
+                 "используйте --server")
 
 
 def text_ocr_for(ap, args):

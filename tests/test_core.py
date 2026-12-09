@@ -820,6 +820,73 @@ if __name__ == "__main__":
     unittest.main()
 
 
+try:
+    import ezdxf
+except ImportError:
+    ezdxf = None
+
+
+def write_dxf(path):
+    doc = ezdxf.new("R2010")
+    doc.modelspace().add_text("Отм. +1.200", dxfattribs={"height": 2.5})
+    doc.saveas(path)
+    return path
+
+
+@unittest.skipUnless(ezdxf, "ezdxf is in the service group")
+class DrawingRentgenTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.dxf = write_dxf(self.tmp / "f0.dxf")
+
+    def test_drawing_is_not_given_to_parse_and_order_is_kept(self):
+        """A drawing skips MinerU; the reports keep the order of the files."""
+        txt = self.tmp / "f1.docx"
+        txt.write_bytes(b"office")
+        seen = []
+
+        def parse(paths):
+            seen.append(paths)
+            return [self.tmp / "m.zip"]
+
+        files = [(self.dxf, "схема.dxf"), (txt, "акт.docx")]
+        with mock.patch.object(core, "convert", return_value={"pages": 1, "review": [], "source": "акт.docx"}):
+            reports = list(core.rentgen(files, self.tmp / "out", parse, None, FakeOCR([])))
+        self.assertEqual(seen, [[txt]])
+        self.assertEqual([r["source"] for r in reports], ["схема.dxf", "акт.docx"])
+        self.assertTrue((self.tmp / "out" / "схема" / "document.md").is_file())
+
+    def test_drawings_alone_never_call_parse(self):
+        def parse(paths):
+            raise AssertionError("MinerU must not start")
+
+        (report,) = core.rentgen([(self.dxf, "схема.dxf")], self.tmp / "out", parse, None, FakeOCR([]))
+        self.assertEqual((report["pages"], report["mineru_s"]), (1, 0))
+
+    def test_dwg_goes_through_dwg_to_dxf_and_without_it_fails(self):
+        dwg = self.tmp / "f2.dwg"
+        dwg.write_bytes(b"AC1027")
+        calls = []
+
+        def dwg_to_dxf(path, folder):
+            calls.append(path)
+            return write_dxf(Path(folder) / "out.dxf")
+
+        out = self.tmp / "out"
+        (report,) = core.rentgen([(dwg, "план.dwg")], out, None, None, FakeOCR([]), 240, dwg_to_dxf)
+        self.assertEqual((calls, report["source"]), ([dwg], "план.dwg"))
+        with self.assertRaises(RuntimeError):
+            list(core.rentgen([(dwg, "план.dwg")], out, None, None, FakeOCR([])))
+
+    def test_mineru_zip_refuses_a_drawing(self):
+        ap = core.parser()
+        args = ap.parse_args(["схема.dxf", "--mineru-zip", "m.zip"])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err:
+            core.check_mode(ap, args)
+        self.assertIn("чертежи", err.getvalue())
+
+
 class CropPngTests(unittest.TestCase):
     def _page(self, rotate):
         doc = fitz.open()
