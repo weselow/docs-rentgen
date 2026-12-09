@@ -137,11 +137,11 @@ def artist_box(a):
     return values if all(math.isfinite(v) for v in values) else None
 
 
-def show_only(canvas, region):
-    """Hides what lies off the region (with a margin for the line width): drawing the picture skips it."""
+def show_only(canvas, region, margin=0.02):
+    """Hides what lies off the region (with a margin for the line width, share of its size): drawing the picture skips it."""
     if canvas.boxes is None:
         canvas.boxes = [(a, b) for a, b in ((a, artist_box(a)) for a in (*canvas.ax.lines, *canvas.ax.patches, *canvas.ax.collections)) if b]  # no spines, no axes frame
-    mx, my = (region[2] - region[0]) * 0.02, (region[3] - region[1]) * 0.02
+    mx, my = (region[2] - region[0]) * margin, (region[3] - region[1]) * margin
     wide = [region[0] - mx, region[1] - my, region[2] + mx, region[3] + my]
     for artist, box in canvas.boxes:
         artist.set_visible(meets(box, wide))
@@ -222,14 +222,17 @@ def drawn(doc, layout, keep, until, dpi=DPI):
     return Canvas(fig, ax)
 
 
-def saved(canvas, path, region, inches, dpi=DPI, cull=False):
-    """Writes the drawn figure as it looks at region; cull: skip what lies off it (many pictures from one figure)."""
+def saved(canvas, path, region, inches, dpi=DPI, cull=False, keep=None):
+    """Writes the drawn figure as it looks at region; cull: skip what lies off it (many pictures from one figure);
+    keep: draw only what meets this box, the rest of region stays blank (the margin of the overview)."""
     canvas.fig.set_size_inches(*inches)
     if region:
         canvas.ax.set_aspect("equal", adjustable="box")  # the figure has the region's proportions
         canvas.ax.set_xlim(region[0], region[2])
         canvas.ax.set_ylim(region[1], region[3])
-        if cull:
+        if keep:
+            show_only(canvas, keep, margin=0)
+        elif cull:
             show_only(canvas, region)
     canvas.fig.savefig(path, dpi=dpi, facecolor="white")
 
@@ -302,14 +305,14 @@ class Pictures:
         return self.guarded(page, where, make)
 
     def model_parts(self, records, parts, whole=(), every_record=()):
-        """parts: [(file, where, region, put)] of the model. One drawing of the model serves all of them;
+        """parts: [(file, where, region, put[, keep])] of the model (keep: only the objects meeting it are drawn). One drawing of the model serves all of them;
         over the limit of objects each part is drawn by itself. put(path) gets each picture made.
         The parts in whole take their objects from every_record (the whole model), the others from records."""
         if not parts:
             return
         layout = self.doc.modelspace()
         pool = lambda p: every_record if any(p is w for w in whole) else records
-        handles = [{r["handle"] for r in pool(p) if meets(r["box"], p[2])} for p in parts]
+        handles = [{r["handle"] for r in pool(p) if meets(r["box"], kept(p))} for p in parts]
         every = set().union(*handles)
         if len(every) <= MAX_OBJECTS:
             before = len(self.problems)
@@ -325,16 +328,22 @@ class Pictures:
         if len(keep) > MAX_OBJECTS:
             return self.fail("модель", where, f"объектов в картинке: {len(keep)}, предел {MAX_OBJECTS}", "object limit") or True
         canvas = self.guarded("модель", where, lambda: drawn(self.doc, layout, keep, self.until))
-        for name, where, region, put in (group if canvas else ()):
-            path = self.guarded("модель", where, lambda: self.cut_out(canvas, name, region, len(group) > 1))
+        for name, where, region, put, *keep in (group if canvas else ()):
+            path = self.guarded("модель", where, lambda: self.cut_out(canvas, name, region, len(group) > 1, keep))
             if path:
                 put(path)
         return bool(canvas)
 
-    def cut_out(self, canvas, name, region, cull):
-        """One picture from the drawn model: the part at region."""
-        saved(canvas, self.path(name), region, figsize(region[2] - region[0], region[3] - region[1]), cull=cull)
+    def cut_out(self, canvas, name, region, cull, keep=()):
+        """One picture from the drawn model: the part at region; keep: [box] - only the objects meeting it."""
+        saved(canvas, self.path(name), region, figsize(region[2] - region[0], region[3] - region[1]), cull=cull,
+              keep=keep[0] if keep else None)
         return f"images/{name}"
+
+
+def kept(part):
+    """The box whose objects a part of the model draws: its keep, else its region."""
+    return part[4] if len(part) > 4 else part[2]
 
 
 def padded(main):
@@ -359,7 +368,8 @@ def model_pictures(pics, records, main):
     if not main:
         return []
     inside = [r for r in records if meets(r["box"], main)]
-    parts = [("model.png", "обзор модели", padded(main), lambda p: pics.model.append(("Обзор модели", p)))]
+    parts = [("model.png", "обзор модели", padded(main), lambda p: pics.model.append(("Обзор модели", p)),
+              main)]  # the margin stays blank: objects off main (title blocks of the next sheets) are not drawn in it
     for row, col, cell_box in grid(main, len(inside)):
         if any(meets(r["box"], cell_box) for r in inside):
             parts.append((f"model-{row}-{col}.png", f"фрагмент {row}-{col}", cell_box,
