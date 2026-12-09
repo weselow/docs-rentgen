@@ -1,7 +1,11 @@
-"""DXF drawing -> inventory of its model space: document.md, blocks.jsonl, review.md, report.json.
+"""DXF drawing -> inventory of its sheets and model space: document.md, blocks.jsonl, review.md,
+report.json.
 
-Only the model: layouts (sheets), the title block, pictures and the frame are later steps.
-The file is read as it is: units are not converted ($INSUNITS is written as it stands, next to
+Each sheet (paper layout) gets its section: paper, viewports (where on the sheet, what part of the
+model, scale), the title block and what lies on the sheet. The title block is read from a block
+with attributes, else from the captions of its columns (ГОСТ Р 21.101, form 3) on the sheet, else
+from a title block drawn in the model and seen through a viewport of the sheet. Pictures of the
+sheets are a later step. The file is read as it is: units are not converted ($INSUNITS is written as it stands, next to
 the extents, since files say millimetres while holding metre coordinates), text is plain
 (no MTEXT codes), every point is in WCS. What ezdxf repaired or refused, garbled text, raster
 links, proxy objects, external references and objects far off the bulk of the model go to
@@ -23,7 +27,30 @@ from ezdxf.lldxf import const
 from .core import VERSION, cell, review_md, rows_ru
 from .ocr import sha256
 
-SPACE = "Model"  # the only layout read here; the mark of document.md and the "page" of doubts
+SPACE = "Model"  # the "space" of model records in blocks.jsonl
+MODEL_MARK = "модель"  # the mark of the model in document.md (<!-- модель -->) and the "page" of its doubts
+SHEET_MARK = "лист «{}»"  # the mark of a sheet (<!-- лист «1» -->) and the "page" of its doubts: never «лист 1» of MCP pages
+MAIN_VIEWPORT = 1  # id of the viewport that shows the sheet itself, not the model
+OUTSIDE_ROWS = 20  # far objects in review.md: one row per layer, layers past this folded into the last row
+STAMP_TAGS = (("шифр", "шифр"), ("названи", "название"), ("наименован", "объект"), ("раздел", "раздел"),
+              ("стади", "стадия"), ("формат", "формат"), ("листов", "листов"),
+              ("лист", "лист"))  # part of an attribute tag -> field; «листов» before «лист»
+FIELDS_RU = {"шифр": "Шифр", "объект": "Наименование объекта", "раздел": "Раздел", "название": "Название листа",
+             "стадия": "Стадия", "лист": "Лист", "листов": "Листов",
+             "формат": "Формат"}  # fields of a title block, in table order
+FORM3 = {"шифр": (-15, 24, 20), "объект": (-12, 11, 3), "раздел": (-37, -3.6, 3), "название": (-37, -18.6, 3),
+         "стадия": (4.7, -4.4, 3), "лист": (19, -4.4, 3), "листов": (33.5, -4.4, 3),
+         "формат": (18, -30, 3)}  # form 3: value's insertion point from the caption «Стадия», mm (dx, dy, ±x)
+FORM3_DY = 2  # ± mm of paper around a value's row
+FORM3_ROW = {"листов": 32.5, "лист": 16.6}  # captions on the row of «Стадия»: mm to the right of it
+FORM3_REACH = 40  # mm of paper right of «Стадия» where the captions of its own row end
+GRAPH = re.compile(r"графа_(\d+)ф(\d+)", re.I)  # СПДС attribute tag ГРАФА_<graph>Ф<form>
+FORM3_GRAPHS = {1: "шифр", 2: "объект", 3: "раздел", 4: "название", 6: "стадия", 7: "лист",
+                8: "листов"}  # graphs of form 3 (ГОСТ Р 21.101) -> field; 9 (organisation) is no field
+FORM3_BOX = (-137, -36, 49, 28)  # the title block around «Стадия», mm: left, bottom, right, top
+FORMAT_WORD = re.compile(r"^\s*формат\s*:?\s*", re.I)  # «Формат А1» -> «А1»
+LABELS = {"изм", "колуч", "лист", "№док", "подп", "дата", "стадия", "листов", "разраб", "пров",
+          "гип", "нконтр", "утв", "формат"}  # column captions of a title block: never a value
 XDATA = range(1000, 1072)  # group codes of XDATA: LibreDWG dwg2dxf writes it so ezdxf 1.4 fails
 BLOCK_DEPTH = 8  # nested blocks deeper than this are not opened for their texts
 OUTSIDE = 10  # an object whose center is this many quartile spans off the bulk is a doubt
@@ -69,6 +96,29 @@ def join_split_utf8(data):
         if cut:
             lines[i + 1], lines[i + 3] = value[:-cut] + cr, value[-cut:] + lines[i + 3]
     return b"\n".join(lines)
+
+
+def fix_pairs(data):
+    """(data, count): dwg2dxf 0.14 writes memory garbage after ^J inside a text, and a line break in
+    it puts a stray line after the value, which shifts every code/value pair after it. A line where
+    a group code must be and no integer is: an empty one (or a lone \r) is dropped, any other is
+    the rest of the value before it and joins it. count: such lines."""
+    lines, out, count = data.split(b"\n"), [], 0
+    end = [lines.pop()] if lines and not lines[-1].strip() else []  # what follows the last \n
+    i = 0
+    while i < len(lines):
+        code = lines[i].strip()
+        if code.lstrip(b"-").isdigit() or not out:
+            out += lines[i:i + 2]
+            i += 2
+            continue
+        count += 1
+        piece = lines[i].removesuffix(b"\r")
+        if piece:
+            value, cr = (out[-1][:-1], b"\r") if out[-1].endswith(b"\r") else (out[-1], b"")
+            out[-1] = value + piece + cr
+        i += 1
+    return b"\n".join(out + end), count
 
 
 def header_known(data):
@@ -146,13 +196,14 @@ def fix_cut_escapes(text, utf8):
 
 
 def load(path):
-    """(doc, auditor, notes) of a DXF file; notes: encoding, XDATA pairs dropped, cut codes."""
-    text, encoding, replaced, guessed = decode(Path(path).read_bytes())
+    """(doc, auditor, notes) of a DXF file; notes: encoding, XDATA pairs dropped, cut codes, stray lines."""
+    data, strays = fix_pairs(Path(path).read_bytes())
+    text, encoding, replaced, guessed = decode(data)
     text, dropped = strip_xdata(text)
     text, cut = fix_cut_escapes(text, encoding.replace("-", "").lower() == "utf8")
     doc, auditor = recover.read(io.BytesIO(reencode(text)))
     return doc, auditor, {"encoding": encoding, "xdata_dropped": dropped, "replaced": replaced,
-                          "cut": cut, "guessed": guessed}
+                          "cut": cut, "guessed": guessed, "strays": strays}
 
 
 def pt(v):
@@ -266,15 +317,28 @@ def image_record(e):
     return {"file": where, "unread": f"растр по ссылке, в DXF его нет: {where or 'путь не указан'}"}
 
 
-READERS = {"TEXT": text_record, "MTEXT": text_record, "ATTDEF": text_record,
+def viewport_record(e):
+    """VIEWPORT: its center and size on the sheet, the model view it shows, the scale (model units
+    per sheet unit) and the box of the model it shows (no twist: plan views)."""
+    w, h, vh = e.dxf.width, e.dxf.height, e.dxf.view_height
+    view = e.dxf.view_center_point + e.dxf.view_target_point
+    cx, cy = view.x, view.y
+    hw = vh * w / h / 2 if h else 0
+    return {"id": e.dxf.id, "center": pt(e.dxf.center), "size": [round(w, 3), round(h, 3)],
+            "view_center": [round(cx, 3), round(cy, 3)], "view_height": round(vh, 3),
+            "scale": round(vh / h, 4) if h else None,
+            "model_box": [round(v, 3) for v in (cx - hw, cy - vh / 2, cx + hw, cy + vh / 2)] if h and vh else None}
+
+
+READERS = {"TEXT": text_record, "VIEWPORT": viewport_record, "MTEXT": text_record, "ATTDEF": text_record,
            "INSERT": insert_record, "LINE": line_record, "LWPOLYLINE": line_record,
            "POLYLINE": line_record, "DIMENSION": dim_record, "IMAGE": image_record,
            "ACAD_PROXY_ENTITY": lambda e: {"unread": "прокси-объект: данных программы-автора нет"}}
 
 
-def describe(e):
-    """One record of blocks.jsonl for an object of the model."""
-    rec = {"space": SPACE, "handle": e.dxf.handle, "type": e.dxftype(), "layer": e.dxf.layer}
+def describe(e, space):
+    """One record of blocks.jsonl for an object of the model or of a sheet."""
+    rec = {"space": space, "handle": e.dxf.handle, "type": e.dxftype(), "layer": e.dxf.layer}
     reader = READERS.get(rec["type"])
     try:
         rec.update(reader(e) if reader else {})
@@ -283,11 +347,11 @@ def describe(e):
     return rec
 
 
-def place(doc):
-    """Records of the model, each with the box of its object ([] when it has none)."""
+def place(layout, space):
+    """Records of a layout, each with the box of its object ([] when it has none)."""
     cache, records = bbox.Cache(), []
-    for e in doc.modelspace():
-        rec = describe(e)
+    for e in layout:
+        rec = describe(e, space)
         try:
             box = bbox.extents([e], fast=True, cache=cache)
         except READ_ERRORS:  # no box: the object still is in the inventory, only not in extents
@@ -326,14 +390,167 @@ def extents(records):
 
 
 def texts(records):
-    """Every text of the model: its own, attributes and texts inside block references."""
+    """Every text of a space: its own, attributes and texts inside block references, each with
+    its insertion point in WCS and the handle of the record it comes from (owner)."""
     found = []
     for r in records:
         if "text" in r and r["type"] != "DIMENSION":
             found.append({"block": "", "layer": r["layer"], "text": r["text"], "xy": r["xy"],
-                          "height": r["height"]})
-        found += r.get("texts", [])
+                          "height": r["height"], "owner": r["handle"]})
+        found += [{**t, "owner": r["handle"]} for t in r.get("texts", [])]
     return found
+
+
+def center(box):
+    return [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2]
+
+
+def within(p, box):
+    return box[0] <= p[0] <= box[2] and box[1] <= p[1] <= box[3]
+
+
+def label(text):
+    """A text as a column caption: lower case, no spaces or dots («Кол. уч.» -> «колуч»)."""
+    return re.sub(r"[\s.]", "", text.lower())
+
+
+def field_of(tag):
+    """The field of an attribute tag: ГРАФА_<n>Ф3 by its graph number (other forms: none), else by
+    a part of the tag."""
+    graph = GRAPH.fullmatch(tag.strip())
+    if graph:
+        return FORM3_GRAPHS.get(int(graph[1])) if graph[2] == "3" else None
+    low = tag.lower()
+    return next((field for part, field in STAMP_TAGS if part in low), None)
+
+
+def block_stamps(records):
+    """Title blocks drawn as blocks with attributes: references with two known fields or more."""
+    found = []
+    for r in records:
+        fields = collections.defaultdict(list)
+        for tag, value in r.get("attribs", {}).items():
+            if field_of(tag) and value:
+                fields[field_of(tag)].append(value)
+        if len(fields) >= 2:
+            found.append({"source": f"блок {r['name']} с атрибутами", "box": r["box"] or None,
+                          "at": center(r["box"]) if r["box"] else r["xy"], "handle": r["handle"],
+                          "fields": {k: " / ".join(fields[k]) for k in FIELDS_RU if k in fields}})
+    return found
+
+
+def unit_of(head, found):
+    """Drawing units per paper millimetre by the captions «Лист» and «Листов» right of «Стадия» on
+    its very row (|dy| under 1 mm): the nearest gives a first scale, the farthest within FORM3_REACH
+    mm of it the scale; «Листов» of a neighbour frame is never taken. None when there is neither."""
+    sx, sy = head["xy"]
+    row = sorted((t["xy"][0] - sx, FORM3_ROW[label(t["text"])]) for t in found
+                 if label(t["text"]) in FORM3_ROW and t["xy"][0] > sx
+                 and abs(t["xy"][1] - sy) * FORM3_ROW[label(t["text"])] < t["xy"][0] - sx)
+    if not row:
+        return None
+    first = row[0][0] / row[0][1]
+    return [dx / mm for dx, mm in row if dx <= FORM3_REACH * first][-1]
+
+
+def value_at(inside, name, sx, sy, u):
+    """The text of one field: the one nearest to where form 3 has it (FORM3), the tallest for
+    the code; "" when the cell is empty — a neighbour cell is never taken."""
+    dx, dy, wx = FORM3[name]
+    x, y = sx + dx * u, sy + dy * u
+    near = [t for t in inside if abs(t["xy"][0] - x) <= wx * u and abs(t["xy"][1] - y) <= FORM3_DY * u]
+    if not near:
+        return ""
+    best = min(near, key=lambda t: (-t["height"] if name == "шифр" else 0, math.dist(t["xy"], (x, y))))
+    return FORMAT_WORD.sub("", best["text"]) if name == "формат" else best["text"]
+
+
+def stamp_at(head, found):
+    """Fields of a form 3 title block (ГОСТ Р 21.101) by its caption «Стадия»; None when the
+    scale is not found or no field is filled."""
+    u = unit_of(head, found)
+    if not u:
+        return None
+    sx, sy = head["xy"]
+    box = [sx + FORM3_BOX[0] * u, sy + FORM3_BOX[1] * u, sx + FORM3_BOX[2] * u, sy + FORM3_BOX[3] * u]
+    inside = [t for t in found if within(t["xy"], box) and label(t["text"]) not in LABELS]
+    fields = {name: value_at(inside, name, sx, sy, u) for name in FIELDS_RU}
+    if not any(fields.values()):
+        return None
+    return {"source": "подписи граф (ГОСТ Р 21.101, форма 3)", "box": [round(v, 3) for v in box],
+            "at": [sx, sy], "fields": {k: v for k, v in fields.items() if v}}
+
+
+def merged(block, by_labels):
+    """A block with attributes that also has the captions of form 3 inside: one title block,
+    the attributes first, the cells fill only what they lack; «Стадия» is its point."""
+    fields = {**by_labels["fields"], **block["fields"]}
+    block["fields"] = {k: fields[k] for k in FIELDS_RU if k in fields}
+    block["at"] = by_labels["at"]
+
+
+def find_stamps(records, found):
+    """Title blocks of one space: blocks with attributes, then ones found by «Стадия» captions;
+    captions inside a block already found by its attributes add to it, not a second one."""
+    blocks = block_stamps(records)
+    owners = {b["handle"]: b for b in blocks}
+    stamps = list(blocks)
+    for head in (t for t in found if label(t["text"]) == "стадия"):
+        stamp = stamp_at(head, found)
+        if stamp and head["owner"] in owners:
+            merged(owners[head["owner"]], stamp)
+        elif stamp:
+            stamps.append(stamp)
+    return stamps
+
+
+def seen(sheet, model_stamps):
+    """The model title block a sheet shows: the only one whose point («Стадия») is inside the model
+    box of one of the sheet's viewports; marks it with the sheet's name. A viewport that shows more
+    than one is a blank sheet looking at the whole model (its sheets were printed from the model):
+    it gives none and sets the sheet's "many". None when no viewport shows exactly one."""
+    views = [[m for m in model_stamps if vp["model_box"] and within(m["at"], vp["model_box"])]
+             for vp in sheet["viewports"]]
+    one = next((hits[0] for hits in views if len(hits) == 1), None)
+    sheet["many"] = not one and any(len(hits) > 1 for hits in views)
+    if not one:
+        return None
+    one["sheet"] = ", ".join(filter(None, (one.get("sheet"), sheet["name"])))
+    return {"source": f"в модели, через видовой экран ({one['source']})", "box": one["box"],
+            "fields": one["fields"]}
+
+
+def by_number(stamps):
+    """Model title blocks by their sheet number; ones with no number after them, in drawing order."""
+    def key(m):
+        number = re.match(r"\d+", m["fields"].get("лист", ""))
+        return (0, int(number[0])) if number else (1, 0)
+    return sorted(stamps, key=key)
+
+
+def sheet_of(layout):
+    """A sheet: name, paper, records, texts, working viewports (not the sheet's own one)."""
+    records = place(layout, layout.name)
+    plot = layout.dxf_layout.dxf
+    return {"name": layout.name, "paper": [round(plot.paper_width, 1), round(plot.paper_height, 1)],
+            "records": records, "texts": texts(records),
+            "viewports": [r for r in records if "size" in r and r["id"] != MAIN_VIEWPORT]}
+
+
+def empty(sheet):
+    """True when nothing but the sheet's own viewport lies on it."""
+    return all(r["type"] == "VIEWPORT" and r.get("id") == MAIN_VIEWPORT for r in sheet["records"])
+
+
+def sheets_of(doc, model_stamps):
+    """Sheets in tab order, each with its title block: its own, else one seen in the model."""
+    sheets = [sheet_of(l) for l in (doc.layouts.get(n) for n in doc.layouts.names_in_taborder())
+              if not l.is_modelspace]
+    for s in sheets:
+        own = find_stamps(s["records"], s["texts"])
+        s["many"] = False
+        s["stamp"] = own[0] if own else seen(s, model_stamps)
+    return sheets
 
 
 def garbled(text):
@@ -346,8 +563,8 @@ def is_level(text):
     return bool(LEVEL.fullmatch(text.strip()))
 
 
-def doubt(kind, where, reason, readings=None):
-    return {"page": SPACE, "bbox": None, "where": where, "kind": kind,
+def doubt(kind, where, reason, readings=None, page=MODEL_MARK):
+    return {"page": page, "bbox": None, "where": where, "kind": kind,
             "readings": readings or {}, "reason": reason}
 
 
@@ -370,18 +587,77 @@ def audit_doubts(auditor):
     return rows
 
 
+def object_doubts(records, found, page):
+    """Unread objects and garbled texts of one space."""
+    rows = [doubt("unread", f"объект {r['handle']}", f"{r['type']}, слой {r['layer']}: {r['unread']}",
+                  page=page) for r in records if "unread" in r]
+    return rows + [doubt("garbled", xy(t["xy"]), "текст похож на прочитанный не в той кодировке",
+                         {"текст": t["text"]}, page) for t in found if garbled(t["text"])]
+
+
+def far_row(what, rows):
+    kinds = ", ".join(f"{k} {v}" for k, v in sorted(collections.Counter(r["type"] for r in rows).items()))
+    return doubt("outside", box_md(extents(rows)),
+                 f"{what}: объектов: {len(rows)} ({kinds}), далеко от основной части модели")
+
+
+def outside_doubts(records):
+    """Far objects: one row per layer with the count and the common extent, most first; layers
+    past OUTSIDE_ROWS fold into the last row. Models with many frames had thousands of rows."""
+    by_layer = collections.defaultdict(list)
+    for r in outside(records):
+        by_layer[r["layer"]].append(r)
+    groups = sorted(by_layer.items(), key=lambda g: -len(g[1]))
+    rows = [far_row(f"слой {name}", rs) for name, rs in groups[:OUTSIDE_ROWS]]
+    if len(groups) > OUTSIDE_ROWS:
+        rest = groups[OUTSIDE_ROWS - 1:]
+        rows[-1] = far_row(f"ещё слоёв: {len(rest)}", [r for _, rs in rest for r in rs])
+    return rows
+
+
 def doubts_of(doc, auditor, records, found):
-    """All doubts: audit, unread objects and external references, garbled text, far objects."""
-    rows = audit_doubts(auditor)
-    rows += [doubt("unread", f"объект {r['handle']}", f"{r['type']}, слой {r['layer']}: {r['unread']}")
-             for r in records if "unread" in r]
+    """Doubts of the model: audit, unread objects and external references, garbled text, far objects."""
+    rows = audit_doubts(auditor) + object_doubts(records, found, MODEL_MARK)
     rows += [doubt("unread", "весь файл", f"внешняя ссылка (XREF) {b.name}: "
                    f"{b.block.dxf.get('xref_path', '') or 'путь не указан'}")
              for b in doc.blocks if b.block_record.is_xref]
-    rows += [doubt("garbled", xy(t["xy"]), "текст похож на прочитанный не в той кодировке",
-                   {"текст": t["text"]}) for t in found if garbled(t["text"])]
-    rows += [doubt("outside", xy(r["box"]), f"{r['type']}, слой {r['layer']}: "
-                   "далеко от основной части модели") for r in outside(records)]
+    return rows + outside_doubts(records)
+
+
+def sheet_doubts(sheets, model_stamps):
+    """Doubts of the sheets: their objects, a sheet with no title block; one row for all sheets
+    whose viewport shows several model title blocks and one for the model title blocks no sheet
+    shows (only when the file has sheets)."""
+    rows = [d for s in sheets for d in object_doubts(s["records"], s["texts"], SHEET_MARK.format(s["name"]))]
+    rows += [doubt("stamp", "весь лист", "штамп не найден: ни блока с атрибутами, ни подписей граф "
+                   "на листе или в модели через его видовой экран", page=SHEET_MARK.format(s["name"]))
+             for s in sheets if not s["stamp"] and not s["many"] and not empty(s)]
+    many = [s["name"] for s in sheets if s["many"]]
+    if many:
+        rows.append(doubt("stamp", "весь файл", f"листы {', '.join(many)}: видовой экран показывает "
+                          "несколько штампов модели — штамп не сопоставлен"))
+    loose = [m for m in model_stamps if "sheet" not in m]
+    if sheets and loose:
+        codes = ", ".join(dict.fromkeys(m["fields"].get("шифр", "") for m in loose if m["fields"].get("шифр")))
+        rows.append(doubt("stamp", "весь файл", f"штампов в модели: {len(loose)}, к листам не привязаны",
+                          {"шифр": codes} if codes else None))
+    return rows
+
+
+def note_doubts(notes):
+    """Doubts of reading the bytes: replaced bytes, a guessed encoding, cut \\U+ codes, stray lines."""
+    rows = []
+    if notes["replaced"]:  # bytes that do not read in the encoding of the file
+        rows.append(doubt("garbled", "весь файл", f"байт, не читаемых в кодировке файла, заменено на «\ufffd»: "
+                          f"{notes['replaced']}"))
+    if notes["guessed"]:  # no $ACADVER or $DWGCODEPAGE in the header
+        rows.append(doubt("garbled", "весь файл", f"кодировка не указана в заголовке, прочитано как {notes['encoding']}"))
+    if notes["cut"]:  # \U+ codes cut in the middle by the DWG converter
+        rows.append(doubt("garbled", "весь файл", f"обрезанных кодов \\U+ в тексте заменено на «\ufffd» или «?»: "
+                          f"{notes['cut']}"))
+    if notes["strays"]:  # lines inside values from the DWG converter, glued back or dropped
+        rows.append(doubt("garbled", "весь файл", "лишних строк внутри значений (мусор конвертера DWG) "
+                          f"склеено со значением или выброшено: {notes['strays']}"))
     return rows
 
 
@@ -406,7 +682,8 @@ def header(doc, notes, records):
             "codepage": doc.header.get("$DWGCODEPAGE", ""), "read_as": notes["encoding"],
             "xdata_dropped": notes["xdata_dropped"], "extents": extents(records),
             "main_extents": extents([r for r in records if r["handle"] not in far]),
-            "objects": len(records), "ezdxf": ezdxf.__version__}
+            "objects": len(records), "ezdxf": ezdxf.__version__,
+            "sheets": [n for n in doc.layouts.names_in_taborder() if not doc.layouts.get(n).is_modelspace]}
 
 
 def box_md(box):
@@ -416,12 +693,13 @@ def box_md(box):
 def head_md(name, path, h, doubts):
     """Head of document.md: source, reader, version, units as written, extents."""
     return [f"# {name}", "",
-            f"Источник: `{name}`, sha256 `{sha256(Path(path))[:16]}…`. Разбор: ezdxf {h['ezdxf']}, "
-            "только пространство модели (листы, штамп и картинки здесь не разбираются). "
-            f"Метка `<!-- лист {SPACE} -->` — пространство модели.", "",
+            f"Источник: `{name}`, sha256 `{sha256(Path(path))[:16]}…`. Разбор: ezdxf {h['ezdxf']}. "
+            "Каждый лист — раздел `<!-- лист «<имя>» -->` (видовые экраны, штамп, тексты и блоки листа), "
+            f"пространство модели — раздел `<!-- {MODEL_MARK} -->`. Картинок листов здесь нет.", "",
             f"Сомнения разбора — [review.md](review.md): {rows_ru(len(doubts))}.", "",
             "## Заголовок", "", "| Что | Значение |", "|---|---|",
             f"| Версия DXF | {h['acadver']} ({h['release']}) |",
+            f"| Листы | {len(h['sheets'])}: {cell(', '.join(h['sheets']))} |" if h["sheets"] else "| Листы | нет |",
             f"| $INSUNITS | {h['insunits']} ({h['units']}) — как записано в файле, координаты не пересчитаны |",
             f"| Кодовая страница | {h['codepage'] or '—'}, файл прочитан как {h['read_as']} |",
             f"| Габарит | {box_md(h['extents'])} |",
@@ -442,8 +720,8 @@ def layers_md(rows):
     return out + [""]
 
 
-def texts_md(title, found):
-    out = [f"## {title}", "", f"Всего: {len(found)}.", ""]
+def texts_md(title, found, level="##"):
+    out = [f"{level} {title}", "", f"Всего: {len(found)}.", ""]
     if not found:
         return out
     out += ["| X, Y | Слой | Блок | Высота | Текст |", "|---|---|---|---|---|"]
@@ -453,9 +731,9 @@ def texts_md(title, found):
     return out + [""]
 
 
-def inserts_md(records):
+def inserts_md(records, level="##"):
     rows = [r for r in records if r["type"] == "INSERT" and "name" in r]
-    out = ["## Блоки", "", f"Вставок: {len(rows)}. Тексты внутри блоков — в разделе «Тексты».", ""]
+    out = [f"{level} Блоки", "", f"Вставок: {len(rows)}. Тексты внутри блоков — в разделе «Тексты».", ""]
     if not rows:
         return out
     out += ["| Блок | Слой | X, Y | Поворот | Масштаб | Атрибуты |", "|---|---|---|---|---|---|"]
@@ -507,15 +785,74 @@ def body_md(layer_rows, records, found, doubts):
     """Everything after the head: layers, texts, levels, diameters, blocks, dimensions, lines."""
     levels = [t for t in found if is_level(t["text"])]
     diameters = [t for t in found if DIAMETER.search(t["text"])]
-    return ([f"<!-- лист {SPACE} -->", ""] + layers_md(layer_rows) + texts_md("Тексты", found)
+    return (layers_md(layer_rows) + texts_md("Тексты", found)
             + texts_md("Отметки", levels) + texts_md("Диаметры", diameters) + inserts_md(records)
             + dims_md(records) + lines_md(records) + unread_md(doubts))
+
+
+def num(v):
+    return str(int(v)) if float(v).is_integer() else str(round(v, 3))
+
+
+def stamp_md(stamp, many=False):
+    out = ["### Штамп", ""]
+    if many:
+        return out + ["Видовой экран показывает несколько штампов модели — штамп не сопоставлен, "
+                      "все они в разделе «Штампы в модели».", ""]
+    if not stamp:
+        return out + ["Штамп не найден.", ""]
+    return out + [f"Откуда: {stamp['source']}.", "", "| Поле | Значение |", "|---|---|"] + [
+        f"| {FIELDS_RU[k]} | {cell(v)} |" for k, v in stamp["fields"].items()] + [""]
+
+
+def viewports_md(viewports):
+    out = ["### Видовые экраны", "", f"Рабочих: {len(viewports)} (экран самого листа не считается).", ""]
+    if not viewports:
+        return out
+    out += ["| Центр на листе | Размер | Центр в модели | Высота вида | Масштаб | Область модели |",
+            "|---|---|---|---|---|---|"]
+    out += [f"| {xy(v['center'])} | {num(v['size'][0])} × {num(v['size'][1])} | {xy(v['view_center'])} "
+            f"| {num(v['view_height'])} | {'—' if v['scale'] is None else '1 : ' + num(v['scale'])} "
+            f"| {box_md(v['model_box'])} |" for v in viewports]
+    return out + [""]
+
+
+def sheet_md(s):
+    """The section of one sheet: paper, title block, viewports, texts and blocks on it."""
+    counts = collections.Counter(r["type"] for r in s["records"])
+    kinds = ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
+    out = [f"<!-- {SHEET_MARK.format(s['name'])} -->", "", f"## Лист «{s['name']}»", "",
+           f"Бумага: {num(s['paper'][0])} × {num(s['paper'][1])} мм. Объектов на листе: "
+           f"{len(s['records'])}" + (f" ({kinds})" if kinds else "") + ".", ""]
+    if empty(s):
+        return out + ["Лист пуст.", ""]
+    return (out + stamp_md(s["stamp"], s["many"]) + viewports_md(s["viewports"])
+            + texts_md("Тексты", s["texts"], "###") + inserts_md(s["records"], "###"))
+
+
+def model_stamps_md(stamps):
+    out = ["## Штампы в модели", "", f"Найдено: {len(stamps)}.", ""]
+    if not stamps:
+        return out
+    bound = any("sheet" in m for m in stamps)  # the column «Лист» only when some stamp has a sheet
+    head = (["Лист"] if bound else []) + list(FIELDS_RU.values()) + ["Откуда", "Где"]
+    out += ["| " + " | ".join(head) + " |", "|---" * len(head) + "|"]
+    for m in stamps:
+        row = ([m.get("sheet", "—")] if bound else []) + [m["fields"].get(k, "—") for k in FIELDS_RU]
+        out.append("| " + " | ".join(cell(v) for v in row + [m["source"]]) + f" | {box_md(m['box'])} |")
+    return out + [""]
+
+
+def sheet_report(s):
+    return {"name": s["name"], "paper": s["paper"], "objects": len(s["records"]),
+            "counts": dict(collections.Counter(r["type"] for r in s["records"])),
+            "viewports": s["viewports"], "stamp": s["stamp"], "many_stamps": s["many"]}
 
 
 def write_out(out, name, md, doubts, records, report):
     out.mkdir(parents=True, exist_ok=True)
     (out / "document.md").write_text("\n".join(md), encoding="utf-8")
-    (out / "review.md").write_text(review_md(name, doubts, "лист"), encoding="utf-8")
+    (out / "review.md").write_text(review_md(name, doubts, "чертёж"), encoding="utf-8")
     with (out / "blocks.jsonl").open("w", encoding="utf-8") as f:
         for r in records:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
@@ -536,26 +873,25 @@ def failed(path, out, name, reason):
 def convert(path, out, name=None, source=None):
     """Writes document.md, review.md, blocks.jsonl and report.json of a DXF file to out.
     name: the file's real name when it is not the name of its path. source: the file the
-    sha256 is taken of when the DXF is made from another one (DWG). Returns the report."""
+    sha256 is taken of when the DXF is made from another one (DWG). Returns the report;
+    its pages: sheets with something on them and the model (the empty Layout1 is no page)."""
     name = Path(path).name if name is None else name
     doc, auditor, notes = load(path)
-    records = place(doc)
+    records = place(doc.modelspace(), SPACE)
     found = texts(records)
-    doubts = doubts_of(doc, auditor, records, found)
-    if notes["replaced"]:  # bytes that do not read in the encoding of the file
-        doubts.append(doubt("garbled", "весь файл", f"байт, не читаемых в кодировке файла, заменено на «\ufffd»: "
-                            f"{notes['replaced']}"))
-    if notes["guessed"]:  # no $ACADVER or $DWGCODEPAGE in the header
-        doubts.append(doubt("garbled", "весь файл", f"кодировка не указана в заголовке, прочитано как {notes['encoding']}"))
-    if notes["cut"]:  # \U+ codes cut in the middle by the DWG converter
-        doubts.append(doubt("garbled", "весь файл", f"обрезанных кодов \\U+ в тексте заменено на «\ufffd» или «?»: "
-                            f"{notes['cut']}"))
+    model_stamps = by_number(find_stamps(records, found))
+    sheets = sheets_of(doc, model_stamps)
+    doubts = (doubts_of(doc, auditor, records, found) + note_doubts(notes)
+              + sheet_doubts(sheets, model_stamps))
     h, layer_rows = header(doc, notes, records), layers(doc, records)
-    md = head_md(name, source or path, h, doubts) + body_md(layer_rows, records, found, doubts)
+    md = (head_md(name, source or path, h, doubts) + [line for s in sheets for line in sheet_md(s)]
+          + [f"<!-- {MODEL_MARK} -->", ""] + model_stamps_md(model_stamps)
+          + body_md(layer_rows, records, found, doubts))
     report = {"schema_version": VERSION, "source": name, "sha256": sha256(Path(source or path)),
-              "kind": "drawing", "pages": 1, "dxf": h, "layers": layer_rows,
+              "kind": "drawing", "pages": sum(not empty(s) for s in sheets) + 1, "dxf": h, "layers": layer_rows,
               "counts": dict(collections.Counter(r["type"] for r in records)),
               "texts": len(found), "levels": sum(is_level(t["text"]) for t in found),
+              "sheets": [sheet_report(s) for s in sheets], "model_stamps": model_stamps,
               "review": doubts}
-    write_out(Path(out), name, md, doubts, records, report)
+    write_out(Path(out), name, md, doubts, records + [r for s in sheets for r in s["records"]], report)
     return report

@@ -318,6 +318,24 @@ class DrawingTests(unittest.TestCase):
         self.assertIn("обрезанных кодов", review)
         self.assertIn(": 2", review)  # both places counted
 
+    def test_stray_lines_inside_a_value_from_dwg2dxf_are_glued_with_a_doubt(self):
+        # dwg2dxf 0.14 writes memory garbage after ^J of a text; a real line break in it shifts the pairs
+        def fill(doc, msp):
+            msp.add_text("Колодец", dxfattribs={"insert": (0, 0)})
+            msp.add_text("Труба", dxfattribs={"insert": (5, 0)})
+        path = self.build(fill)
+        data = path.read_bytes()
+        nl = b"\r\n" if b"\r\n" in data else b"\n"
+        value = "Колодец".encode() + nl
+        self.assertEqual(data.count(value), 1)
+        path.write_bytes(data.replace(value, value + b"\r" + nl + "мусор".encode() + nl))
+        self.assertRaises(ezdxf.DXFStructureError, ezdxf.recover.readfile, path)  # as it was before the fix
+        report, md, review, _ = self.run_convert(path)
+        self.assertIn("| Колодецмусор |", md)  # the fragment joins the value it broke off from
+        self.assertIn("| Труба |", md)  # the pairs after it are in step again
+        self.assertIn("лишних строк внутри значений", review)
+        self.assertIn(": 2", review)  # the lone \r and the fragment
+
     def test_outputs_and_report_fields(self):
         def fill(doc, msp):
             msp.add_text("а")
@@ -327,8 +345,258 @@ class DrawingTests(unittest.TestCase):
         self.assertTrue(md.startswith("# Чертёж.dxf"))
         self.assertIn("# Проверить по файлу: Чертёж.dxf", review)
         saved = json.loads((out / "report.json").read_text(encoding="utf-8"))
-        self.assertEqual((saved["pages"], saved["counts"], saved["source"]), (1, {"TEXT": 1}, "Чертёж.dxf"))
+        self.assertEqual((saved["pages"], saved["counts"], saved["source"]), (1, {"TEXT": 1}, "Чертёж.dxf"))  # the empty Layout1 of ezdxf.new is no page
         self.assertIn("review", saved)
+
+    # --- sheets, viewports, the title block (docs-rentgen-gis.5) ---
+
+    def form3(self, space, sx, sy, u=1.0, code="12-34-ГП", sheet="2", sheets="5", captions=3):
+        """A title block of ГОСТ Р 21.101 form 3 as plain TEXT, u units per mm, by the caption «Стадия»
+        at sx, sy: captions and values where the real drawings have them (dx, dy in mm)."""
+        def put(text, dx, dy, h=2.5):
+            space.add_text(text, height=h * u, dxfattribs={"insert": (sx + dx * u, sy + dy * u)})
+        for dx, text in ((-135, "Изм."), (-124, "Кол.уч."), (-113, "Лист"), (-102, "№ док."), (-92, "Подп."), (-81, "Дата")):
+            put(text, dx, 5)
+        put("Разраб.", -135, -4.4)
+        put("Петров", -113, -4.4)
+        for dx, text in ((0, "Стадия"), (16.6, "Лист"), (32.5, "Листов"))[:captions]:
+            put(text, dx, 0)
+        for dx, text in ((4.7, "П"), (19, sheet), (33.5, sheets)):
+            if text:
+                put(text, dx, -4.4)
+        put(code, -15, 24, 5)
+        put("Наружные сети водопровода", -12, 11, 3.5)
+        put("Водоснабжение", -37, -3.6, 3.5)
+        put("План сетей М 1:500", -37, -18.6, 3.5)
+        put("ООО Проектная", 1.5, -19.7, 3.5)
+        put("Формат А1", 18, -30)
+
+    def sheet(self, doc, name, size=(841, 594)):
+        layout = doc.layouts.new(name)
+        layout.page_setup(size=size, margins=(0, 0, 0, 0), units="mm")
+        return layout
+
+    def look_at(self, layout, x, y, u):
+        """A working viewport of a sheet onto the model around x, y: 400 × 300 mm of paper, the size
+        in odd units as LibreDWG writes it (only the ratio of the sides holds)."""
+        layout.add_viewport(center=(420, 297), size=(191534, 143650.5), view_center_point=(x, y),
+                            view_height=300 * u)
+
+    def stamp_rows(self, md, sheet):
+        return md.split(f"<!-- лист «{sheet}» -->")[1].split("<!--")[0]
+
+    def test_sheets_are_sections_and_listed_in_the_header(self):
+        def fill(doc, msp):
+            msp.add_line((0, 0), (10, 0))
+            self.sheet(doc, "Лист 1").add_line((0, 0), (5, 5))
+            self.sheet(doc, "Лист 2")
+        report, md, _, out = self.run_convert(self.build(fill))
+        self.assertIn("<!-- лист «Лист 1» -->", md)
+        self.assertIn("<!-- лист «Лист 2» -->", md)
+        self.assertIn("<!-- модель -->", md)
+        self.assertNotIn("<!-- лист «Model» -->", md)
+        self.assertIn("Лист 1, Лист 2", md.split("## Заголовок")[1].split("<!--")[0])  # the list of sheets
+        self.assertLess(md.index("<!-- лист «Лист 1» -->"), md.index("<!-- лист «Лист 2» -->"))
+        self.assertEqual(report["pages"], 2)  # «Лист 1» + the model; the empty «Лист 2» and Layout1 are no pages
+        spaces = {json.loads(l)["space"] for l in (out / "blocks.jsonl").read_text(encoding="utf-8").splitlines()}
+        self.assertIn("Лист 1", spaces)  # objects of a sheet are in blocks.jsonl too
+
+    def test_numbered_sheets_are_not_mcp_pages(self):
+        def fill(doc, msp):
+            self.sheet(doc, "1").add_text("Примечание", dxfattribs={"insert": (10, 10)})
+        report, md, review, _ = self.run_convert(self.build(fill))
+        self.assertIn("<!-- лист «1» -->", md)
+        mcp_page = re.compile(r"^<!-- (?:стр\.|раздел|лист) (\d+) -->[ \t]*$", re.M)  # service/mcp.py PAGE_MARK
+        self.assertIsNone(mcp_page.search(md))  # MCP reads the drawing as one page, as before sheets
+        self.assertIn("| лист «1» |", review)
+        self.assertNotRegex(review, r"(?m)^\| \d+ \|")  # service/mcp.py REVIEW_ROW: no row taken for a page
+        self.assertIn("`<!-- лист «имя» -->` и `<!-- модель -->`", review)  # the head names both marks
+
+    def test_viewport_center_size_and_scale(self):
+        def fill(doc, msp):
+            layout = self.sheet(doc, "Лист 1")
+            layout.add_viewport(center=(400, 300), size=(800, 500), view_center_point=(E, N), view_height=250000)
+        report, md, _, _ = self.run_convert(self.build(fill))
+        part = self.stamp_rows(md, "Лист 1")
+        self.assertIn("### Видовые экраны", part)
+        self.assertIn("| 400.000, 300.000 | 800 × 500 | 2292000.000, 503000.000 | 250000 | 1 : 500 |", part)
+        vp = report["sheets"][-1]["viewports"][0]
+        self.assertEqual(vp["model_box"], [E - 200000, N - 125000, E + 200000, N + 125000])
+
+    def test_stamp_from_block_attributes_on_sheet(self):
+        tags = {"ШИФР_ЧЕРТЕЖА": "12-34-НВ", "НАИМЕНОВАНИЕ_ОБЪЕКТА": "Склад", "НАЗВАНИЕ_ЧЕРТЕЖА": "План сетей",
+                "СТАДИЯ": "Р", "ЛИСТ": "3", "ЛИСТОВ": "7", "ФОРМАТ": "А3"}
+        def fill(doc, msp):
+            block = doc.blocks.new("ШТАМП")
+            for i, tag in enumerate(tags):
+                block.add_attdef(tag, (0, i * 5))
+            layout = self.sheet(doc, "Лист 1", (420, 297))
+            layout.add_blockref("ШТАМП", (230, 5)).add_auto_attribs(tags)
+        report, md, review, _ = self.run_convert(self.build(fill))
+        part = self.stamp_rows(md, "Лист 1")
+        self.assertIn("блок ШТАМП", part)
+        for row in ("| Шифр | 12-34-НВ |", "| Наименование объекта | Склад |", "| Название листа | План сетей |",
+                    "| Стадия | Р |", "| Лист | 3 |", "| Листов | 7 |", "| Формат | А3 |"):
+            self.assertIn(row, part)
+        self.assertEqual(report["sheets"][-1]["stamp"]["fields"]["листов"], "7")
+        self.assertNotIn("штамп не найден", review)
+
+    def test_stamp_from_plain_texts_on_sheet(self):
+        def fill(doc, msp):
+            self.form3(self.sheet(doc, "Лист 1"), 787, 41)
+        report, md, review, _ = self.run_convert(self.build(fill))
+        stamp = self.stamp_rows(md, "Лист 1").split("### Штамп")[1].split("###")[0]
+        for row in ("| Шифр | 12-34-ГП |", "| Наименование объекта | Наружные сети водопровода |",
+                    "| Раздел | Водоснабжение |", "| Название листа | План сетей М 1:500 |", "| Стадия | П |",
+                    "| Лист | 2 |", "| Листов | 5 |", "| Формат | А1 |"):
+            self.assertIn(row, stamp)
+        self.assertNotIn("Петров", stamp)  # signatures are not fields
+        self.assertNotIn("ООО Проектная", stamp)  # nor the organisation
+
+    def test_each_sheet_gets_the_stamp_its_viewport_shows(self):
+        u = 100  # the model in hundredths of a millimetre, as on the real drawings
+        a, b, c = (E, N), (E + 2_000 * u, N), (E + 2_200 * u, N)  # «Стадия» of three frames; c is beside b
+        def fill(doc, msp):
+            self.form3(msp, *a, u, code="12-34-ВК", sheet="1")
+            self.form3(msp, *b, u, code="12-34-НК", sheet="2", sheets="")  # «Листов» left empty
+            self.form3(msp, *c, u, code="12-34-ДР", sheet="9", sheets="9")  # shown by no sheet
+            for name, (x, y) in (("1", a), ("2", b), ("3", (E - 5_000 * u, N))):  # «3» looks at an empty place
+                self.look_at(self.sheet(doc, name), x - 100 * u, y + 100 * u, u)
+        report, md, review, _ = self.run_convert(self.build(fill))
+        stamps = {s["name"]: s["stamp"] for s in report["sheets"] if s["name"] in "123"}
+        self.assertEqual(stamps["1"]["fields"]["шифр"], "12-34-ВК")
+        self.assertEqual(stamps["2"]["fields"]["шифр"], "12-34-НК")
+        self.assertNotIn("листов", stamps["2"]["fields"])  # empty is empty: never the neighbour's «9»
+        self.assertEqual(stamps["2"]["fields"]["лист"], "2")
+        self.assertIsNone(stamps["3"])  # nothing inside its view: not found, not the nearest one
+        rows = [(d["page"], d["reason"]) for d in report["review"] if d["kind"] == "stamp"]
+        self.assertIn(("лист «3»", rows[0][1]), rows)
+        self.assertIn(("модель", "штампов в модели: 1, к листам не привязаны"), rows)  # only the frame «ДР»
+        self.assertIn("12-34-ДР", review)
+        self.assertEqual(len(report["model_stamps"]), 3)
+
+    def test_blank_sheets_showing_the_whole_model_get_no_stamp(self):
+        u = 100
+        frames = ((E + 2_000 * u, "КОД-3", "3"), (E, "КОД-1", "1"), (E + 1_000 * u, "КОД-2", "2"))
+        def fill(doc, msp):
+            for x, code, number in frames:
+                self.form3(msp, x, N, u, code=code, sheet=number, sheets="3")
+            for name in ("Лист1", "Лист2"):  # blank tabs: both look at the whole model
+                self.sheet(doc, name).add_viewport(center=(420, 297), size=(191534, 143650.5),
+                                                  view_center_point=(E + 1_000 * u, N), view_height=3_000 * u)
+        report, md, review, _ = self.run_convert(self.build(fill))
+        self.assertEqual([s["stamp"] for s in report["sheets"] if s["name"].startswith("Лист")], [None, None])
+        self.assertEqual([m["fields"]["шифр"] for m in report["model_stamps"]], ["КОД-1", "КОД-2", "КОД-3"])
+        for m in report["model_stamps"]:  # every frame is a sheet of this drawing: all its fields
+            self.assertEqual((m["fields"]["стадия"], m["fields"]["листов"]), ("П", "3"))
+            self.assertNotIn("sheet", m)
+        rows = [d["reason"] for d in report["review"] if d["kind"] == "stamp"]
+        self.assertEqual(rows, ["листы Лист1, Лист2: видовой экран показывает несколько штампов модели — "
+                                "штамп не сопоставлен", "штампов в модели: 3, к листам не привязаны"])
+        self.assertIn("несколько штампов модели", self.stamp_rows(md, "Лист1"))
+
+    def test_block_attributes_by_form3_graph_numbers(self):
+        tags = {"ГРАФА_1Ф3": "12-34-ОВ", "ГРАФА_2Ф3": "Котельная", "ГРАФА_3Ф3": "Отопление",
+                "ГРАФА_4Ф3": "План", "ГРАФА_5Ф3": "Схема", "ГРАФА_6Ф3": "Р", "ГРАФА_7Ф3": "2",
+                "ГРАФА_8Ф3": "4", "графа_1ф5": "ЧУЖОЙ", "ФОРМАТ": "А2"}
+        def fill(doc, msp):
+            block = doc.blocks.new("ШТАМП_Ф3")
+            for i, tag in enumerate(tags):
+                block.add_attdef(tag, (0, i * 5))
+            self.sheet(doc, "1", (420, 297)).add_blockref("ШТАМП_Ф3", (230, 5)).add_auto_attribs(tags)
+        report, _, _, _ = self.run_convert(self.build(fill))
+        self.assertEqual(report["sheets"][-1]["stamp"]["fields"],
+                         {"шифр": "12-34-ОВ", "объект": "Котельная", "раздел": "Отопление", "название": "План",
+                          "стадия": "Р", "лист": "2", "листов": "4", "формат": "А2"})  # form 5 and graph 5: none
+
+    def test_scale_never_from_listov_of_a_neighbour_frame(self):
+        u = 100
+        def fill(doc, msp):
+            self.form3(msp, E, N, u, code="12-34-ВК", sheet="1", captions=2)  # no caption «Листов»
+            self.form3(msp, E + 841 * u, N, u, code="КОД-Б", sheet="2")  # the next frame on the same row
+            self.look_at(self.sheet(doc, "1"), E - 100 * u, N + 100 * u, u)
+        report, _, _, _ = self.run_convert(self.build(fill))
+        stamp = report["sheets"][-1]["stamp"]
+        self.assertEqual((stamp["fields"]["шифр"], stamp["fields"]["лист"]), ("12-34-ВК", "1"))
+        self.assertEqual(len(report["model_stamps"]), 2)
+
+    def test_stamp_of_plain_texts_inside_a_block_keeps_every_field(self):
+        def fill(doc, msp):
+            self.form3(doc.blocks.new("РАМКА"), 0, 0)
+            msp.add_blockref("РАМКА", (E, N), dxfattribs={"xscale": 100, "yscale": 100})
+            self.look_at(self.sheet(doc, "1"), E - 10_000, N + 10_000, 100)
+        report, _, review, _ = self.run_convert(self.build(fill))
+        self.assertEqual(report["sheets"][-1]["stamp"]["fields"],
+                         {"шифр": "12-34-ГП", "объект": "Наружные сети водопровода", "раздел": "Водоснабжение",
+                          "название": "План сетей М 1:500", "стадия": "П", "лист": "2", "листов": "5", "формат": "А1"})
+        self.assertNotIn("stamp", [d["kind"] for d in report["review"]])
+
+    def test_block_stamp_with_attributes_and_captions_is_one_stamp(self):
+        def fill(doc, msp):
+            block = doc.blocks.new("ШТАМП")
+            self.form3(block, 0, 0)
+            block.add_attdef("ШИФР", (0, -60))
+            block.add_attdef("СТАДИЯ", (10, -60))
+            msp.add_blockref("ШТАМП", (E, N)).add_auto_attribs({"ШИФР": "АТР-1", "СТАДИЯ": "Р"})
+            self.look_at(self.sheet(doc, "1"), E - 100, N + 100, 1)
+        report, md, review, _ = self.run_convert(self.build(fill))
+        self.assertEqual(len(report["model_stamps"]), 1)
+        stamp = report["sheets"][-1]["stamp"]
+        self.assertIn("с атрибутами", stamp["source"])
+        self.assertEqual((stamp["fields"]["шифр"], stamp["fields"]["стадия"]), ("АТР-1", "Р"))  # attributes first
+        self.assertEqual(stamp["fields"]["листов"], "5")  # the cells fill what the attributes lack
+        self.assertNotIn("stamp", [d["kind"] for d in report["review"]])
+
+    def table_widths(self, md, title):
+        """Cells in each row of the first table after the heading title."""
+        rows = [l for l in md.split(title)[1].split("\n\n## ")[0].splitlines() if l.startswith("|")]
+        return [l.count("|") - 1 for l in rows], rows[0]
+
+    def test_model_stamps_table_has_as_many_cells_in_every_row(self):
+        u = 100
+        def fill(doc, msp):
+            self.form3(msp, E, N, u, code="КОД-1", sheet="1")
+            self.form3(msp, E + 1_000 * u, N, u, code="КОД-2", sheet="2")
+            if bound:
+                self.look_at(self.sheet(doc, "1"), E - 100 * u, N + 100 * u, u)
+        for bound in (False, True):
+            report, md, _, _ = self.run_convert(self.build(fill, f"plan{bound}.dxf"))
+            widths, head = self.table_widths(md, "## Штампы в модели")
+            self.assertEqual(len(widths), 4)  # head, separator, two stamps
+            self.assertEqual(len(set(widths)), 1, widths)  # the separator and each row match the head
+            self.assertEqual(head.startswith("| Лист |"), bound)  # the column only when some stamp has a sheet
+
+    def test_captions_with_no_values_are_no_stamp(self):
+        def fill(doc, msp):
+            layout = self.sheet(doc, "1")
+            for dx, text in ((0, "Стадия"), (16.6, "Лист"), (32.5, "Листов")):
+                layout.add_text(text, height=2.5, dxfattribs={"insert": (700 + dx, 40)})
+        report, _, _, _ = self.run_convert(self.build(fill))
+        self.assertIsNone(report["sheets"][-1]["stamp"])
+        self.assertIn("лист «1»", [d["page"] for d in report["review"] if d["kind"] == "stamp"])
+
+    def test_sheet_without_stamp_is_a_doubt_and_empty_sheet_is_not(self):
+        def fill(doc, msp):
+            self.sheet(doc, "Лист 1").add_text("Примечание", dxfattribs={"insert": (10, 10)})
+            self.sheet(doc, "Пустой")
+        report, md, review, _ = self.run_convert(self.build(fill))
+        self.assertIn("Штамп не найден.", self.stamp_rows(md, "Лист 1"))
+        self.assertIn("Лист пуст.", self.stamp_rows(md, "Пустой"))
+        rows = [d for d in report["review"] if d["kind"] == "stamp"]
+        self.assertEqual([d["page"] for d in rows], ["лист «Лист 1»"])
+
+    def test_far_objects_fold_to_one_row_per_layer_at_most_twenty(self):
+        def fill(doc, msp):
+            for i in range(500):  # the bulk: far more objects than the far frames
+                msp.add_line((i, 0), (i, 1))
+            for k in range(30):  # 30 layers of far frames, 5 objects each
+                for j in range(5):
+                    msp.add_line((1e6 * (k + 1) + j, 0), (1e6 * (k + 1) + j, 1), dxfattribs={"layer": f"Р{k}"})
+        report, md, review, _ = self.run_convert(self.build(fill))
+        rows = [d for d in report["review"] if d["kind"] == "outside"]
+        self.assertEqual(len(rows), 20)
+        self.assertIn("объектов: 5", rows[0]["reason"])
+        self.assertIn("ещё слоёв: 11", rows[-1]["reason"])
 
 
 if __name__ == "__main__":
