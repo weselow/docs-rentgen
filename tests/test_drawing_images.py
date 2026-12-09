@@ -29,8 +29,9 @@ def dark_pixels(path):
 
 @unittest.skipUnless(ezdxf, "ezdxf or matplotlib is not installed (pip install -e .[service])")
 class ImageTests(unittest.TestCase):
-    build, run_convert, sheet, form3, look_at = (test_drawing.DrawingTests.__dict__[n] for n in (
-        "build", "run_convert", "sheet", "form3", "look_at"))
+    if ezdxf:  # the class body runs before skipUnless: without ezdxf there is no test_drawing
+        build, run_convert, sheet, form3, look_at = (test_drawing.DrawingTests.__dict__[n] for n in (
+            "build", "run_convert", "sheet", "form3", "look_at"))
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
