@@ -63,6 +63,7 @@ class Settings:
     result_hours: float = 24
     history_days: float = 30
     version: str = "dev"  # RENTGEN_VERSION, baked into the image
+    dwg2dxf: str = ""  # dwg2dxf --version, read at start; '' when LibreDWG is absent
 
     @property
     def max_file_bytes(self):
@@ -442,8 +443,11 @@ def health_report(vl, gpu, settings, jobs):
             busy = jobs.busy()
         except Exception:  # health must answer even when the job database cannot be read
             busy = None
-        return {"status": "ok", "vl": model, "gpu": gpu.status,
-                "version": settings.version, "busy": busy}
+        answer = {"status": "ok", "vl": model, "gpu": gpu.status,
+                  "version": settings.version, "busy": busy}
+        if settings.dwg2dxf:
+            answer["dwg2dxf"] = settings.dwg2dxf
+        return answer
 
     return report
 

@@ -488,6 +488,11 @@ class ApiTests(unittest.TestCase):
         self.vl.status = mock.Mock(side_effect=OSError)
         self.assertEqual(self.client.get("/health").json()["vl"], "unreachable")
 
+    def test_health_shows_dwg2dxf_version_only_when_known(self):
+        self.assertNotIn("dwg2dxf", self.client.get("/health").json())
+        self.settings.dwg2dxf = "dwg2dxf 0.14"
+        self.assertEqual(self.client.get("/health").json()["dwg2dxf"], "dwg2dxf 0.14")
+
     def test_health_busy_only_while_a_job_is_running(self):
         job_id = self.submit()
         self.assertIs(self.client.get("/health").json()["busy"], False)

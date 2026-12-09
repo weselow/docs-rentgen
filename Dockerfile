@@ -5,6 +5,23 @@
 # bring their own CUDA 12.9 libraries as wheels (12.x builds run on driver 535,
 # CUDA 13 builds do not). MinerU and RapidOCR models are not baked in: they go
 # to the /models volume on first run.
+# LibreDWG 0.14 (GPL-3, a separate program): built in its own stage; only dwg2dxf and
+# libredwg.so.0 go to the final image. The release tarball ships a generated configure.
+FROM nvidia/cuda:12.2.2-base-ubuntu22.04@sha256:1a8a738e81d4adbef0c709241f5238cec5bb77186dcb5b2103db293315ed42d1 AS libredwg
+ARG LIBREDWG_VERSION=0.14
+ARG LIBREDWG_SHA256=62ebb73b984f865960f20ed26619ea5f8789d5e3fd088fa40a2598384da81275
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl xz-utils gcc g++ make libc6-dev pkg-config python3 \
+ && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL -o /tmp/libredwg.tar.xz \
+      "https://github.com/LibreDWG/libredwg/releases/download/${LIBREDWG_VERSION}/libredwg-${LIBREDWG_VERSION}.tar.xz" \
+ && echo "${LIBREDWG_SHA256}  /tmp/libredwg.tar.xz" | sha256sum -c - \
+ && tar -xJf /tmp/libredwg.tar.xz -C /tmp \
+ && cd "/tmp/libredwg-${LIBREDWG_VERSION}" \
+ && ./configure --prefix=/opt/libredwg --disable-bindings --disable-static --disable-docs --disable-werror \
+ && make -j"$(nproc)" \
+ && make install-strip
+
 FROM nvidia/cuda:12.2.2-base-ubuntu22.04@sha256:1a8a738e81d4adbef0c709241f5238cec5bb77186dcb5b2103db293315ed42d1
 
 COPY --from=ghcr.io/astral-sh/uv:0.13.12 /uv /usr/local/bin/uv
@@ -13,6 +30,11 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.12 /uv /usr/local/bin/uv
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates gcc libc6-dev \
  && rm -rf /var/lib/apt/lists/*
+
+# LibreDWG: dwg2dxf and its shared library, built in the stage above.
+COPY --from=libredwg /opt/libredwg/bin/dwg2dxf /usr/local/bin/dwg2dxf
+COPY --from=libredwg /opt/libredwg/lib/libredwg.so.0 /usr/local/lib/
+RUN ldconfig
 
 # Build-time only. UV_EXCLUDE_NEWER freezes the resolution of unpinned
 # dependencies to what was on PyPI on that date.

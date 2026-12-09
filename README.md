@@ -271,3 +271,5 @@ uv venv .venv && uv pip install -e ".[service]"
 
 [Apache-2.0](LICENSE), © 2026 weselow.
 
+Для чертежей DWG в образ сервиса собирается LibreDWG 0.14 (лицензия GPL-3). Это отдельная программа `dwg2dxf`, её код в репозиторий не входит.
+
