@@ -1936,7 +1936,16 @@ class ServerTests(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         _, _, headers, body = service.got[0]
         fields, _ = multipart(body, headers["content-type"].partition("boundary=")[2])
-        self.assertEqual(fields["box"], "10 20.5 300 400")
+        self.assertEqual(fields["box"], "10.0 20.5 300.0 400.0")
+
+    def test_box_takes_a_decimal_comma_and_loses_no_digits(self):
+        service, src = self.done()
+        code, _, err = run_cli([src, "--server", service.url, "--out", self.out,
+                                "--box", "1,5", "0", "12345678.125", "10"])
+        self.assertEqual((code, err), (0, ""))
+        _, _, headers, body = service.got[0]
+        fields, _ = multipart(body, headers["content-type"].partition("boundary=")[2])
+        self.assertEqual(fields["box"], "1.5 0.0 12345678.125 10.0")
 
     def test_box_is_checked_before_any_request(self):
         service, src = self.done()

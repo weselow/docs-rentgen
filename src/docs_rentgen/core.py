@@ -232,7 +232,7 @@ def serve(args, key):
     client = Client(args.server, key)
     fields = {"tier": args.tier, "text_ocr": args.text_ocr}
     if args.box:
-        fields["box"] = " ".join(f"{v:.10g}" for v in args.box)
+        fields["box"] = " ".join(repr(v) for v in args.box)
     job = wait_job(client, client.submit(args.pdfs, fields))
     if job["state"] != "done":
         raise ServiceError(job_error(job))
@@ -1651,7 +1651,7 @@ def parser():
     ap.add_argument("--out", type=Path, default=Path.cwd() / "docs-rentgen",
                     help="one subfolder per PDF (named by its stem)")
     ap.add_argument("--tier", default="advanced", choices=["basic", "standard", "advanced"])
-    ap.add_argument("--box", nargs=4, type=float, metavar=("X0", "Y0", "X1", "Y1"),
+    ap.add_argument("--box", nargs=4, metavar=("X0", "Y0", "X1", "Y1"),
                     help="только для чертежей (с --server): рамка в координатах модели; в опись и "
                          "картинки модели попадают объекты, чей габарит её пересекает")
     ap.add_argument("--server", metavar="ADDRESS",
@@ -1688,7 +1688,7 @@ def check_mode(ap, args):
                  "MinerU уже готов, на этом компьютере)")
     if args.box:
         try:
-            args.box = parse_box(" ".join(map(str, args.box)))
+            args.box = parse_box(" ".join(args.box))
         except ValueError as exc:
             ap.error(f"--box: {exc}")
         if not args.server:

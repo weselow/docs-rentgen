@@ -282,6 +282,16 @@ class McpTests(unittest.TestCase):
                          ("proj", "basic", "скан.pdf"))
         self.assertEqual((self.jobs.dir(job["id"]) / "in" / "f0.pdf").read_bytes(), PDF)
 
+    def test_submit_box_is_checked_and_stored(self):
+        data = base64.b64encode(PDF).decode()
+        job = self.ok("submit_document", filename="план.dxf", content_base64=data, box="10 20,5 300 400")
+        self.assertEqual(self.jobs.get(job["id"])["box"], [10.0, 20.5, 300.0, 400.0])
+        self.assertEqual(self.ok("job_status", id=job["id"])["box"], [10.0, 20.5, 300.0, 400.0])
+        for bad in ("5 0 1 9", "1 2 3", "0 0 nan 1"):
+            self.assertIn("box", self.refused("submit_document", filename="план.dxf", content_base64=data, box=bad))
+        blank = self.ok("submit_document", filename="план.dxf", content_base64=data, box="  ")
+        self.assertIsNone(self.jobs.get(blank["id"])["box"])
+
     def test_submit_by_a_link_connects_to_the_checked_address(self):
         self.serve("files.example", "/dir/%D1%81%D0%BC%D0%B5%D1%82%D0%B0.pdf?x=1", PDF)
         job = self.ok("submit_document", url="https://files.example/dir/%D1%81%D0%BC%D0%B5%D1%82%D0%B0.pdf?x=1")

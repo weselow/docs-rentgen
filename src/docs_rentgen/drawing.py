@@ -709,10 +709,20 @@ def box_md(box):
     return "—" if box is None else f"X {box[0]:.3f} … {box[2]:.3f}, Y {box[1]:.3f} … {box[3]:.3f}"
 
 
+def box_num(v):
+    """A box coordinate as plain digits: up to 3 decimals, no zeros at the end, no exponent."""
+    text = f"{v:.3f}".rstrip("0").rstrip(".")
+    return "0" if text == "-0" else text
+
+
+def box_text(box):
+    return f"{box_num(box[0])}, {box_num(box[1])} — {box_num(box[2])}, {box_num(box[3])}"
+
+
 def box_line(h):
     """The line of the box of the job in the head of document.md; none without a box."""
     b = h.get("box")
-    return [f"Рамка: {b[0]:g}, {b[1]:g} — {b[2]:g}, {b[3]:g}", ""] if b else []
+    return [f"Рамка: {box_text(b)}", ""] if b else []
 
 
 def head_md(name, path, h, doubts):
@@ -823,7 +833,7 @@ def stamp_md(stamp, many=False):
     out = ["### Штамп", ""]
     if many:
         return out + ["Видовой экран показывает несколько штампов модели — штамп не сопоставлен, "
-                      "все они в разделе «Штампы в модели».", ""]
+                      "все они в разделе «Штампы в модели» (при рамке задания — те, что в рамке).", ""]
     if not stamp:
         return out + ["Штамп не найден.", ""]
     return out + [f"Откуда: {stamp['source']}.", "", "| Поле | Значение |", "|---|---|"] + [
@@ -932,7 +942,8 @@ def hit(r, box):
     """True when the object's box meets box; an object with no box, by its insertion point."""
     if r["box"]:
         return drawing_images.meets(r["box"], box)
-    return "xy" in r and within(r["xy"], box)
+    point = r.get("xy") or r.get("at")  # a record has «xy», a title block «at»
+    return point is not None and within(point, box)
 
 
 def model_part(records, box):
@@ -944,13 +955,13 @@ def model_part(records, box):
     if not box:
         return records, found, stamps, stamps
     shown = [r for r in records if hit(r, box)]
-    return shown, texts(shown), stamps, [m for m in stamps if drawing_images.meets(m["box"], box)]
+    return shown, texts(shown), stamps, [m for m in stamps if hit(m, box)]
 
 
 def box_doubts(records, box):
     if not box or records:
         return []
-    return [doubt("box", "рамка", f"в рамке {box[0]:g}, {box[1]:g} — {box[2]:g}, {box[3]:g} нет ни одного "
+    return [doubt("box", "рамка", f"в рамке {box_text(box)} нет ни одного "
                   "объекта модели: вероятно, перепутаны координаты")]
 
 
@@ -970,7 +981,7 @@ def convert(path, out, name=None, source=None, box=None):
                                    model_stamps, box or main_box(records), records)
     attach_images(sheets, model_stamps, pictures)
     doubts = (doubts_of(doc, auditor, records, found) + box_doubts(records, box) + note_doubts(notes)
-              + sheet_doubts(sheets, all_stamps) + image_doubts(pictures))
+              + sheet_doubts(sheets, model_stamps) + image_doubts(pictures))
     h, layer_rows = header(doc, notes, records, box), layers(doc, records)
     md = (head_md(name, source or path, h, doubts) + [line for s in sheets for line in sheet_md(s, pictures.sheets.get(s["name"]))]
           + [f"<!-- {MODEL_MARK} -->", ""] + model_images_md(pictures.model)

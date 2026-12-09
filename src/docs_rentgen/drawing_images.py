@@ -301,13 +301,15 @@ class Pictures:
             return f"images/{name}"
         return self.guarded(page, where, make)
 
-    def model_parts(self, records, parts):
+    def model_parts(self, records, parts, whole=(), every_record=()):
         """parts: [(file, where, region, put)] of the model. One drawing of the model serves all of them;
-        over the limit of objects each part is drawn by itself. put(path) gets each picture made."""
+        over the limit of objects each part is drawn by itself. put(path) gets each picture made.
+        The parts in whole take their objects from every_record (the whole model), the others from records."""
         if not parts:
             return
         layout = self.doc.modelspace()
-        handles = [{r["handle"] for r in records if meets(r["box"], p[2])} for p in parts]
+        pool = lambda p: every_record if any(p is w for w in whole) else records
+        handles = [{r["handle"] for r in pool(p) if meets(r["box"], p[2])} for p in parts]
         every = set().union(*handles)
         if len(every) <= MAX_OBJECTS:
             before = len(self.problems)
@@ -394,5 +396,6 @@ def make(doc, out, records, sheets, stamps, main, shown=None):
         path = pics.sheet(doc.layouts.get(s["name"]), number, s, records)
         if path:
             pics.sheets[s["name"]] = path
-    pics.model_parts(shown, frame_pictures(pics, stamps) + model_pictures(pics, shown, main))
+    frames = frame_pictures(pics, stamps)  # a frame of a title block is drawn whole, whatever the box of the job
+    pics.model_parts(shown, frames + model_pictures(pics, shown, main), frames, records)
     return pics
