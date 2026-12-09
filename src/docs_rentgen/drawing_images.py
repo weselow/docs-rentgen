@@ -92,13 +92,15 @@ def figsize(width, height):
 
 def paper_limits(layout):
     """((x0, y0), (x1, y1)) of the paper in paper units: the limits of the layout; when the file has
-    none (ezdxf would put its default 420 x 297) or they are empty, the paper size as in document.md."""
+    none (ezdxf would put its default 420 x 297) or they are empty, the paper size as in document.md,
+    which the file keeps in mm whatever the units of the sheet."""
     plot = layout.dxf_layout.dxf
     (x0, y0), (x1, y1) = layout.get_paper_limits()
     unset = (x0, y0, x1, y1) == (0, 0, *DEFAULT_LIMITS) or not plot.hasattr("limmax")  # ezdxf writes the default back
     if not unset and x1 - x0 > 0 and y1 - y0 > 0:
         return (x0, y0), (x1, y1)
-    return (0, 0), (plot.paper_width, plot.paper_height)
+    per_mm = 1 / 25.4 if plot.get("plot_paper_units", 1) == 0 else 1  # paper units per mm of the paper size
+    return (0, 0), (plot.paper_width * per_mm, plot.paper_height * per_mm)
 
 
 def sheet_view(layout):
