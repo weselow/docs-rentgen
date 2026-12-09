@@ -89,6 +89,7 @@ def error_response(exc):
 # --- keys ---------------------------------------------------------------------------------
 
 KEY_MIN = 16  # shortest accepted client key, characters
+OPEN_CLIENT = "dashboard"  # client of jobs sent through the open dashboard: no key may take it
 
 
 def parse_keys(text):
@@ -105,6 +106,9 @@ def parse_keys(text):
             raise ValueError(f"RENTGEN_KEYS: ключ клиента {name} короче {KEY_MIN} знаков")
         if name in keys:
             raise ValueError(f"RENTGEN_KEYS: имя {name} повторяется")
+        if name == OPEN_CLIENT:
+            raise ValueError(f"RENTGEN_KEYS: имя {OPEN_CLIENT} занято открытым дашбордом, "
+                             "возьмите другое")
         keys[name] = key
     if not keys:
         raise ValueError("RENTGEN_KEYS: нет ни одного ключа")
@@ -315,33 +319,41 @@ def check_before_reading(request, settings):
     return multipart_boundary(request)
 
 
+async def accept(request, settings, jobs, client):
+    """The one way a multipart body becomes a job: POST /jobs and the dashboard form. Checks
+    before reading, the queue, the body, tier and text_ocr, then Jobs.submit for this client.
+    Returns the job id; any refusal is an ApiError."""
+    boundary = check_before_reading(request, settings)
+    if len(await run_in_threadpool(jobs.list, ("queued",))) >= settings.max_queue:
+        raise ApiError(503, "queue_full", "Очередь заполнена, попробуйте позже")
+    folder = settings.data / "incoming"
+    folder.mkdir(parents=True, exist_ok=True)
+    upload = Upload(settings, folder)
+    try:
+        await upload.read(request, boundary)
+        tier = upload.fields.get("tier", "advanced")
+        text_ocr = upload.fields.get("text_ocr", "paddle-vl")
+        if not upload.files:
+            raise bad_request("Не приложено ни одного файла: поле file")
+        if tier not in TIERS or text_ocr not in TEXT_OCR:
+            raise bad_request("tier — одно из " + ", ".join(TIERS) + "; text_ocr — одно из " + ", ".join(TEXT_OCR))
+        job_id = await run_in_threadpool(jobs.submit, client, upload.files, tier, text_ocr)
+    except QueueFull:
+        raise ApiError(503, "queue_full", "Очередь заполнена, попробуйте позже") from None
+    except ValueError as exc:  # the last guard of Jobs.submit
+        raise bad_request("Задание не принято: проверьте файлы, tier и text_ocr") from exc
+    except ClientDisconnect:
+        raise bad_request("Клиент оборвал передачу") from None
+    finally:
+        await run_in_threadpool(upload.cleanup)
+    request.state.job = job_id
+    return job_id
+
+
 def make_submit(settings, jobs):
     async def submit(request: Request):
         client = client_of(request, settings)
-        boundary = check_before_reading(request, settings)
-        if len(await run_in_threadpool(jobs.list, ("queued",))) >= settings.max_queue:
-            raise ApiError(503, "queue_full", "Очередь заполнена, попробуйте позже")
-        folder = settings.data / "incoming"
-        folder.mkdir(parents=True, exist_ok=True)
-        upload = Upload(settings, folder)
-        try:
-            await upload.read(request, boundary)
-            tier = upload.fields.get("tier", "advanced")
-            text_ocr = upload.fields.get("text_ocr", "paddle-vl")
-            if not upload.files:
-                raise bad_request("Не приложено ни одного файла: поле file")
-            if tier not in TIERS or text_ocr not in TEXT_OCR:
-                raise bad_request("tier — одно из " + ", ".join(TIERS) + "; text_ocr — одно из " + ", ".join(TEXT_OCR))
-            job_id = await run_in_threadpool(jobs.submit, client, upload.files, tier, text_ocr)
-        except QueueFull:
-            raise ApiError(503, "queue_full", "Очередь заполнена, попробуйте позже") from None
-        except ValueError as exc:  # the last guard of Jobs.submit
-            raise bad_request("Задание не принято: проверьте файлы, tier и text_ocr") from exc
-        except ClientDisconnect:
-            return Json({"error": "bad_request", "message": "Клиент оборвал передачу"}, 400)
-        finally:
-            await run_in_threadpool(upload.cleanup)
-        request.state.job = job_id
+        job_id = await accept(request, settings, jobs, client)
         job = await run_in_threadpool(jobs.get, job_id)
         return Json({"id": job_id, "state": "queued", "position": job and job["position"]}, 202)
 

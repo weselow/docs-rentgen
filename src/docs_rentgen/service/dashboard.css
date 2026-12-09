@@ -8,6 +8,13 @@ header{display:flex;justify-content:space-between;align-items:baseline;gap:1rem;
 h1{font:600 1.6rem/1.2 "Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;letter-spacing:-.01em;margin:0 0 .35rem}
 .lead{margin:0 0 .2rem;font-size:1.05rem}.lead .err{color:var(--err)}
 .meta{margin:0 0 2rem;color:var(--mute);font-size:.87rem}
+.up{display:flex;flex-wrap:wrap;align-items:flex-end;gap:.8rem 1.4rem;margin:-1rem 0 2rem;padding:1rem 0;border-top:1px solid var(--rule);border-bottom:1px solid var(--rule)}
+.up label{display:flex;flex-direction:column;gap:.3rem;font-size:.82rem;font-weight:600;color:var(--mute)}
+.up input,.up select,.up button{font:inherit;font-size:.92rem;color:var(--ink)}
+.up input{max-width:22rem}
+.up select{background:var(--bg);border:1px solid var(--rule);border-radius:2px;padding:.3rem .5rem}
+.up button{background:var(--k2);color:var(--bg);border:0;border-radius:2px;padding:.45rem 1.2rem;font-weight:600;cursor:pointer}
+.up input:focus-visible,.up select:focus-visible,.up button:focus-visible{outline:2px solid var(--link);outline-offset:2px}
 table{border-collapse:collapse;width:100%}
 thead th{font-weight:600;font-size:.82rem;color:var(--mute);text-align:left;padding:0 .9rem .5rem 0;vertical-align:bottom}
 td{padding:.6rem .9rem .6rem 0;border-top:1px solid var(--rule);vertical-align:top}

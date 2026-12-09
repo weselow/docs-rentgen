@@ -1,6 +1,7 @@
-"""Dashboard of the service (docs/SERVICE.md, "Дашборд"): one read-only page with every job of
-every client, for the owner of the installation. Closed by the same key as the API unless
-RENTGEN_DASHBOARD_OPEN=1. The page loads nothing from anywhere and shows no document text.
+"""Dashboard of the service (docs/SERVICE.md, "Дашборд"): one page with every job of every
+client, for the owner of the installation, and a form above the table that sends files as a job.
+Closed by the same key as the API unless RENTGEN_DASHBOARD_OPEN=1. The page loads nothing from
+anywhere and shows no document text.
 Its two links, the result zip and review.md, always need a key, and the dashboard serves them
 itself: the API only lets a client to its own jobs.
 """
@@ -19,13 +20,15 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
 from starlette.routing import Route
 
+from docs_rentgen import core
 from docs_rentgen.service import api
 from docs_rentgen.service.jobs import STAMP, now
 from docs_rentgen.service.retention import expired
 
 CHALLENGE = 'Basic realm="docs-rentgen"'  # the browser then asks for a name (free) and the key
 NO_KEY = "Нужен ключ: в окне пароля введите его паролем, имя любое"
-CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'"
+OPEN_CLIENT = api.OPEN_CLIENT  # the client of a job sent through the open dashboard without a key
 INLINE_REVIEW = 'inline; filename="review.md"'  # shown in the browser as text, never as a page
 THEMES = ("light", "dark")  # the first is the default and the answer to anything unknown
 THEME_COOKIE = "rentgen_theme"
@@ -228,22 +231,52 @@ def switch(theme):
                              f'<a href="/dashboard?theme={t}">{words[t]}</a>' for t in THEMES)
 
 
+def choice(name, values, default):
+    options = "".join(f'<option value="{v}"{" selected" if v == default else ""}>{v}</option>'
+                      for v in values)
+    return f'<select name="{name}">{options}</select>'
+
+
+def form():
+    """Files as one job, with the defaults of POST /jobs; the answer brings the browser back."""
+    accept = ",".join(sorted(core.SOURCES))
+    return ('<form class="up" method="post" action="/dashboard/jobs" enctype="multipart/form-data">'
+            f'<label>Файлы<input type="file" name="file" multiple required accept="{accept}"></label>'
+            f'<label>Уровень MinerU{choice("tier", api.TIERS, "advanced")}</label>'
+            f'<label>Текст сканов{choice("text_ocr", api.TEXT_OCR, "paddle-vl")}</label>'
+            "<button>Распознать</button></form>\n")
+
+
+def frame(title, body, theme, refresh=""):
+    """The page around a body: the head, the style, the theme."""
+    dark = ' data-theme="dark"' if theme == "dark" else ""
+    return (f'<!doctype html>\n<html lang="ru"{dark}>\n<head>\n<meta charset="utf-8">\n'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">\n' + refresh
+            + f"<title>{title}</title>\n<style>{STYLE}</style>\n</head>\n<body><main>\n"
+            + body + "</main></body>\n</html>\n")
+
+
 def page(jobs, theme="light"):
-    """The whole dashboard: every job of jobs.list() in one table; reloads itself while any job
-    is queued or running."""
+    """The whole dashboard: the upload form and every job of jobs.list() in one table; reloads
+    itself while any job is queued or running."""
     at = now()
     live = any(job["state"] in ("queued", "running") for job in jobs)
     refresh = f'<meta http-equiv="refresh" content="{REFRESH_S}">\n' if live else ""
-    dark = ' data-theme="dark"' if theme == "dark" else ""
     update = (f"обновляется раз в {REFRESH_S} секунд, пока есть задания в работе или в очереди"
               if live else "сама не обновляется: заданий в работе и в очереди нет")
-    return (f'<!doctype html>\n<html lang="ru"{dark}>\n<head>\n<meta charset="utf-8">\n'
-            '<meta name="viewport" content="width=device-width,initial-scale=1">\n' + refresh
-            + f"<title>Задания docs-rentgen</title>\n<style>{STYLE}</style>\n</head>\n<body><main>\n"
-            f'<header><h1>Задания docs-rentgen</h1><p class="theme">{switch(theme)}</p></header>\n'
-            f'<p class="lead">{summary(jobs)}</p>\n'
-            f'<p class="meta">Время по UTC. Страница собрана в {at:%H:%M:%S}, {update}.</p>\n'
-            + (table(jobs, at) if jobs else "") + "</main></body>\n</html>\n")
+    return frame("Задания docs-rentgen",
+                 f'<header><h1>Задания docs-rentgen</h1><p class="theme">{switch(theme)}</p></header>\n'
+                 f'<p class="lead">{summary(jobs)}</p>\n'
+                 f'<p class="meta">Время по UTC. Страница собрана в {at:%H:%M:%S}, {update}.</p>\n'
+                 + form() + (table(jobs, at) if jobs else ""), theme, refresh)
+
+
+def refusal(exc, theme="light"):
+    """Why the form's files were not taken, as a page with the way back: the browser shows it."""
+    return frame("Задание не принято",
+                 "<header><h1>Задание не принято</h1></header>\n"
+                 f'<p class="lead">{esc(exc.message)}</p>\n'
+                 '<p><a href="/dashboard">Вернуться к заданиям</a></p>\n', theme)
 
 
 # --- the routes ------------------------------------------------------------------------------
@@ -257,10 +290,13 @@ def key_name(request, settings):
 
 
 async def need_key(request, settings, optional=False):
-    """Without a valid key: 401 and a question that makes the browser show its password window.
-    optional: RENTGEN_DASHBOARD_OPEN lets the page go without a key; the links never go."""
-    if key_name(request, settings) is None and not (optional and settings.dashboard_open):
+    """The client of the key, or None on the open page. Without a valid key: 401 and a question
+    that makes the browser show its password window. optional: RENTGEN_DASHBOARD_OPEN lets the
+    page and the form go without a key; the links never go."""
+    name = key_name(request, settings)
+    if name is None and not (optional and settings.dashboard_open):
         raise api.ApiError(401, "unauthorized", NO_KEY, {"WWW-Authenticate": CHALLENGE})
+    return name
 
 
 async def ready(request, settings, jobs):
@@ -326,6 +362,21 @@ def make_page(settings, jobs):
     return dashboard
 
 
+def make_upload(settings, jobs):
+    async def dashboard_upload(request: Request):
+        client = await need_key(request, settings, optional=True)
+        if client is None:  # the open dashboard: its jobs have a client of their own
+            client = request.state.client = OPEN_CLIENT
+        try:
+            await api.accept(request, settings, jobs, client)
+        except api.ApiError as exc:  # a person reads this one: a page, not JSON
+            theme = theme_of(request.cookies.get(THEME_COOKIE))
+            return HTMLResponse(refusal(exc, theme), exc.status, headers={"Content-Security-Policy": CSP})
+        return RedirectResponse("/dashboard", status_code=303)
+
+    return dashboard_upload
+
+
 def make_zip(settings, jobs):
     async def dashboard_zip(request: Request):
         job = await ready(request, settings, jobs)
@@ -351,7 +402,8 @@ def make_review(settings, jobs):
 
 
 def routes(settings, jobs):
-    """The routes of the dashboard: the page and its two links, for any valid key."""
+    """The routes of the dashboard: the page, its form and its two links, for any valid key."""
     return [Route("/dashboard", make_page(settings, jobs), methods=["GET"]),
+            Route("/dashboard/jobs", make_upload(settings, jobs), methods=["POST"]),
             Route("/dashboard/jobs/{job_id}/result", make_zip(settings, jobs), methods=["GET"]),
             Route("/dashboard/jobs/{job_id}/review", make_review(settings, jobs), methods=["GET"])]
