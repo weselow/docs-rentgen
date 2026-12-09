@@ -512,6 +512,7 @@ class JobsTests(unittest.TestCase):
         self.assertEqual((job["state"], job["error"]), ("failed", "timeout"))
         self.assertIn("mineru_s", job["steps"])
 
+    @unittest.skipUnless(ezdxf, "ezdxf is in the service group")  # without it core fails on the import, before dwg2dxf
     def test_dwg2dxf_killed_at_its_limit_is_timeout_with_a_fractional_rest(self):
         job_id = self.jobs.submit("proj", [self.src("план.dwg", b"AC1027")])
         clock = self.fake_clock()
