@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import contextlib
 import io
+import itertools
 import re
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -173,12 +175,18 @@ class ImageTests(unittest.TestCase):
 
     def test_time_limit_holds_inside_a_big_block(self):
         path = self.block_model(20000)  # one INSERT: one object at the top level
-        started = time.monotonic()
-        with mock.patch.object(drawing_images, "MAX_SECONDS", 0.05):
+        # A fake clock: every look at it is 1 ms later, whatever the machine. Alone on the real clock the test
+        # would not notice the check inside the block missing: the first picture of a process spends some 0.3 s
+        # on preparation, more than MAX_SECONDS, so the limit fires at the first object, before the block.
+        ticks = itertools.count(0, 0.001)
+        with mock.patch.object(drawing_images, "MAX_SECONDS", 0.05), \
+                mock.patch.object(drawing_images, "time", types.SimpleNamespace(monotonic=lambda: next(ticks))), \
+                mock.patch.object(drawing_images, "tamed", wraps=drawing_images.tamed) as through:  # called for every entity right after the limits
             report, md, review, out = self.run_convert(path)
+        self.assertGreater(through.call_count, 1)  # the drawing got inside the block: more than its one INSERT
+        self.assertLess(through.call_count, 2000)  # and the limit stopped it there: about 50 entities, not 20000 lines
         self.assertFalse((out / "images" / "model.png").exists())
         self.assertIn("дольше", review)
-        self.assertLess(time.monotonic() - started, 5)  # it took over 10 s before the limit reached blocks
 
     def test_drawn_objects_are_counted_with_blocks_opened(self):
         with mock.patch.object(drawing_images, "MAX_DRAWN", 50):
