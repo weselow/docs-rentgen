@@ -86,10 +86,42 @@ class DrawingTests(unittest.TestCase):
         self.assertEqual(report["dxf"]["read_as"], "cp1251")
         self.assertNotIn("garbled", review)
 
-    def test_not_utf8_nor_cp1251_is_an_explicit_error(self):
-        path = self.dir / "bad.dxf"
-        path.write_bytes(b"0\nSECTION\n\x98\x98\n")  # 0x98 is undefined in CP1251
-        with self.assertRaisesRegex(ValueError, "neither UTF-8 nor CP1251"):
+    def mtext_bytes(self, text):
+        """UTF-8 DXF with one MTEXT whose text sits in group 1, and its bytes."""
+        def fill(doc, msp):
+            msp.add_mtext(text, dxfattribs={"layer": "ТЕКСТ"})
+        path = self.build(fill)
+        return path, path.read_bytes()
+
+    def test_mtext_chunk_cut_inside_a_cyrillic_letter_is_joined(self):
+        # LibreDWG cuts a long MTEXT every 250 bytes: group 3 ends with a lead byte, the next starts with its pair
+        text = "Колодец канализационный"
+        path, data = self.mtext_bytes(text)
+        raw = text.encode("utf-8")
+        nl = b"\r\n" if b"\r\n" in data else b"\n"
+        whole = b"1" + nl + raw + nl
+        self.assertEqual(data.count(whole), 1)
+        cut = b"3" + nl + raw[:5] + nl + b"1" + nl + raw[5:] + nl  # 5 bytes: the 3rd letter is cut
+        path.write_bytes(data.replace(whole, cut))
+        self.assertRaises(UnicodeDecodeError, path.read_bytes().decode, "utf-8")
+        report, md, review, _ = self.run_convert(path)
+        self.assertIn(text, md)
+        self.assertEqual(report["dxf"]["read_as"], "utf-8")
+        self.assertNotIn("garbled", review)
+
+    def test_bytes_that_read_in_no_encoding_are_replaced_and_a_doubt(self):
+        path, data = self.mtext_bytes("Труба ХХ")
+        raw = "ХХ".encode("utf-8")
+        path.write_bytes(data.replace(raw, b"\x98\x98"))  # 0x98 is undefined in CP1251, not UTF-8
+        report, md, review, _ = self.run_convert(path)
+        self.assertIn("Труба", md)
+        self.assertIn("garbled", review)
+        self.assertIn("заменено", review)
+
+    def test_binary_dxf_is_an_explicit_error(self):
+        path = self.dir / "bin.dxf"
+        path.write_bytes(b"AutoCAD Binary DXF\r\n\x1a\x00")
+        with self.assertRaisesRegex(ValueError, "binary DXF"):
             drawing.convert(path, self.dir / "out")
 
     def test_block_with_attributes_and_inner_text(self):

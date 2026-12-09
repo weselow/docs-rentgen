@@ -41,16 +41,48 @@ DIM_RU = {0: "линейный", 1: "параллельный", 2: "углово
 READ_ERRORS = (ezdxf.DXFError, ValueError, ArithmeticError, AttributeError, TypeError)
 
 
+def unfinished_tail(value):
+    """How many bytes at the end of value start a UTF-8 character that is not finished."""
+    for k in range(1, min(4, len(value)) + 1):
+        b = value[-k]
+        if b < 0x80:
+            return 0
+        if b >= 0xC0:  # the lead byte: how long the character is by its first bits
+            return k if k < (2 if b < 0xE0 else 3 if b < 0xF0 else 4) else 0
+    return 0
+
+
+def join_split_utf8(data):
+    """LibreDWG writes a long MTEXT in chunks (group 3 ..., then group 1) cut every 250 bytes,
+    which splits a two-byte letter: the chunk ends with its lead byte, the next one starts with
+    the continuation byte. The bytes of the unfinished character move to the start of the next
+    chunk, where they join; the text of the MTEXT stays the same."""
+    lines = data.split(b"\n")  # pairs of lines: group code, value
+    for i in range(0, len(lines) - 3, 2):
+        if lines[i].strip() != b"3" or lines[i + 2].strip() not in (b"3", b"1"):
+            continue
+        value, cr = lines[i + 1], b""
+        if value.endswith(b"\r"):
+            value, cr = value[:-1], b"\r"
+        cut = unfinished_tail(value)
+        if cut:
+            lines[i + 1], lines[i + 3] = value[:-cut] + cr, value[-cut:] + lines[i + 3]
+    return b"\n".join(lines)
+
+
 def decode(data):
-    """(text, encoding): UTF-8, else CP1251; anything else is an explicit error."""
+    """(text, encoding, replaced): UTF-8 (also after join_split_utf8), else CP1251; else UTF-8
+    with U+FFFD for the bytes that do not read, replaced is their count."""
     if data.startswith(b"AutoCAD Binary DXF"):
         raise ValueError("binary DXF is not supported: save it as ASCII DXF")
-    for encoding in ("utf-8-sig", "cp1251"):
+    joined = join_split_utf8(data)
+    for source, encoding in ((data, "utf-8-sig"), (joined, "utf-8-sig"), (data, "cp1251")):
         try:
-            return data.decode(encoding), encoding.removesuffix("-sig")
+            return source.decode(encoding), encoding.removesuffix("-sig"), 0
         except UnicodeDecodeError:
             continue
-    raise ValueError("DXF text is neither UTF-8 nor CP1251")
+    text = joined.decode("utf-8-sig", errors="replace")
+    return text, "utf-8", text.count("\ufffd")
 
 
 def strip_xdata(text):
@@ -81,10 +113,10 @@ def reencode(text):
 
 def load(path):
     """(doc, auditor, notes) of a DXF file; notes: encoding and XDATA pairs dropped."""
-    text, encoding = decode(Path(path).read_bytes())
+    text, encoding, replaced = decode(Path(path).read_bytes())
     text, dropped = strip_xdata(text)
     doc, auditor = recover.read(io.BytesIO(reencode(text)))
-    return doc, auditor, {"encoding": encoding, "xdata_dropped": dropped}
+    return doc, auditor, {"encoding": encoding, "xdata_dropped": dropped, "replaced": replaced}
 
 
 def pt(v):
@@ -462,6 +494,9 @@ def convert(path, out, name=None):
     records = place(doc)
     found = texts(records)
     doubts = doubts_of(doc, auditor, records, found)
+    if notes["replaced"]:  # bytes that read neither as UTF-8 nor as CP1251
+        doubts.append(doubt("garbled", "весь файл", f"байт, не читаемых как UTF-8, заменено на «\ufffd»: "
+                            f"{notes['replaced']}"))
     h, layer_rows = header(doc, notes, records), layers(doc, records)
     md = head_md(name, path, h, doubts) + body_md(layer_rows, records, found, doubts)
     report = {"schema_version": VERSION, "source": name, "sha256": sha256(Path(path)),
