@@ -529,6 +529,25 @@ class DrawingTests(unittest.TestCase):
         self.assertEqual(stamp["fields"]["листов"], "5")  # the cells fill what the attributes lack
         self.assertNotIn("stamp", [d["kind"] for d in report["review"]])
 
+    def table_widths(self, md, title):
+        """Cells in each row of the first table after the heading title."""
+        rows = [l for l in md.split(title)[1].split("\n\n## ")[0].splitlines() if l.startswith("|")]
+        return [l.count("|") - 1 for l in rows], rows[0]
+
+    def test_model_stamps_table_has_as_many_cells_in_every_row(self):
+        u = 100
+        def fill(doc, msp):
+            self.form3(msp, E, N, u, code="КОД-1", sheet="1")
+            self.form3(msp, E + 1_000 * u, N, u, code="КОД-2", sheet="2")
+            if bound:
+                self.look_at(self.sheet(doc, "1"), E - 100 * u, N + 100 * u, u)
+        for bound in (False, True):
+            report, md, _, _ = self.run_convert(self.build(fill, f"plan{bound}.dxf"))
+            widths, head = self.table_widths(md, "## Штампы в модели")
+            self.assertEqual(len(widths), 4)  # head, separator, two stamps
+            self.assertEqual(len(set(widths)), 1, widths)  # the separator and each row match the head
+            self.assertEqual(head.startswith("| Лист |"), bound)  # the column only when some stamp has a sheet
+
     def test_captions_with_no_values_are_no_stamp(self):
         def fill(doc, msp):
             layout = self.sheet(doc, "1")

@@ -807,9 +807,12 @@ def model_stamps_md(stamps):
     out = ["## Штампы в модели", "", f"Найдено: {len(stamps)}.", ""]
     if not stamps:
         return out
-    out += ["| Лист | " + " | ".join(FIELDS_RU.values()) + " | Откуда | Где |", "|---" * 9 + "|"]
-    out += [f"| {cell(m.get('sheet', '—'))} | " + " | ".join(cell(m["fields"].get(k, "—")) for k in FIELDS_RU)
-            + f" | {cell(m['source'])} | {box_md(m['box'])} |" for m in stamps]
+    bound = any("sheet" in m for m in stamps)  # the column «Лист» only when some stamp has a sheet
+    head = (["Лист"] if bound else []) + list(FIELDS_RU.values()) + ["Откуда", "Где"]
+    out += ["| " + " | ".join(head) + " |", "|---" * len(head) + "|"]
+    for m in stamps:
+        row = ([m.get("sheet", "—")] if bound else []) + [m["fields"].get(k, "—") for k in FIELDS_RU]
+        out.append("| " + " | ".join(cell(v) for v in row + [m["source"]]) + f" | {box_md(m['box'])} |")
     return out + [""]
 
 
