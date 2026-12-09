@@ -29,14 +29,22 @@ from .ocr import sha256
 
 SPACE = "Model"  # the "space" of model records in blocks.jsonl
 MODEL_MARK = "модель"  # the mark of the model in document.md (<!-- модель -->) and the "page" of its doubts
+SHEET_MARK = "лист «{}»"  # the mark of a sheet (<!-- лист «1» -->) and the "page" of its doubts: never «лист 1» of MCP pages
 MAIN_VIEWPORT = 1  # id of the viewport that shows the sheet itself, not the model
 OUTSIDE_ROWS = 20  # far objects in review.md: one row per layer, layers past this folded into the last row
-STAMP_TAGS = (("шифр", "шифр"), ("наименован", "наименование"), ("названи", "наименование"),
+STAMP_TAGS = (("шифр", "шифр"), ("названи", "название"), ("наименован", "объект"), ("раздел", "раздел"),
               ("стади", "стадия"), ("формат", "формат"), ("листов", "листов"),
               ("лист", "лист"))  # part of an attribute tag -> field; «листов» before «лист»
-FIELDS_RU = {"шифр": "Шифр", "наименование": "Наименование", "стадия": "Стадия", "лист": "Лист",
-             "листов": "Листов", "формат": "Формат"}  # fields of a title block, in table order
-FORM3 = {"стадия": 0.0, "лист": 15.0, "листов": 32.5}  # mm from «Стадия» to the column centers, form 3
+FIELDS_RU = {"шифр": "Шифр", "объект": "Наименование объекта", "раздел": "Раздел", "название": "Название листа",
+             "стадия": "Стадия", "лист": "Лист", "листов": "Листов",
+             "формат": "Формат"}  # fields of a title block, in table order
+FORM3 = {"шифр": (-15, 24, 20), "объект": (-12, 11, 3), "раздел": (-37, -3.6, 3), "название": (-37, -18.6, 3),
+         "стадия": (4.7, -4.4, 3), "лист": (19, -4.4, 3), "листов": (33.5, -4.4, 3),
+         "формат": (18, -30, 3)}  # form 3: value's insertion point from the caption «Стадия», mm (dx, dy, ±x)
+FORM3_DY = 2  # ± mm of paper around a value's row
+FORM3_ROW = (("листов", 32.5), ("лист", 16.6))  # captions on the row of «Стадия»: mm to the right of it
+FORM3_BOX = (-137, -36, 49, 28)  # the title block around «Стадия», mm: left, bottom, right, top
+FORMAT_WORD = re.compile(r"^\s*формат\s*:?\s*", re.I)  # «Формат А1» -> «А1»
 LABELS = {"изм", "колуч", "лист", "№док", "подп", "дата", "стадия", "листов", "разраб", "пров",
           "гип", "нконтр", "утв", "формат"}  # column captions of a title block: never a value
 XDATA = range(1000, 1072)  # group codes of XDATA: LibreDWG dwg2dxf writes it so ezdxf 1.4 fails
@@ -354,13 +362,14 @@ def extents(records):
 
 
 def texts(records):
-    """Every text of the model: its own, attributes and texts inside block references."""
+    """Every text of a space: its own, attributes and texts inside block references, each with
+    its insertion point in WCS and the handle of the record it comes from (owner)."""
     found = []
     for r in records:
         if "text" in r and r["type"] != "DIMENSION":
             found.append({"block": "", "layer": r["layer"], "text": r["text"], "xy": r["xy"],
-                          "height": r["height"], "c": center(r["box"]) if r["box"] else r["xy"]})
-        found += [{**t, "c": t["xy"]} for t in r.get("texts", [])]
+                          "height": r["height"], "owner": r["handle"]})
+        found += [{**t, "owner": r["handle"]} for t in r.get("texts", [])]
     return found
 
 
@@ -392,63 +401,84 @@ def block_stamps(records):
                 fields[field_of(tag)].append(value)
         if len(fields) >= 2:
             found.append({"source": f"блок {r['name']} с атрибутами", "box": r["box"] or None,
+                          "at": center(r["box"]) if r["box"] else r["xy"], "handle": r["handle"],
                           "fields": {k: " / ".join(fields[k]) for k in FIELDS_RU if k in fields}})
     return found
 
 
 def unit_of(head, found):
-    """Drawing units per paper millimetre: the distance from «Стадия» to «Листов» or «Лист»
-    on its row; else the caption's height taken as 2.5 mm."""
-    sx, sy = head["c"]
-    for name in ("листов", "лист"):
-        dx = [t["c"][0] - sx for t in found if label(t["text"]) == name and t["c"][0] > sx
-              and abs(t["c"][1] - sy) < 0.2 * (t["c"][0] - sx)]
+    """Drawing units per paper millimetre: the distance from «Стадия» to «Листов» (else «Лист»)
+    to the right of it on its very row (|dy| under 1 mm); None when there is neither."""
+    sx, sy = head["xy"]
+    for name, mm in FORM3_ROW:
+        dx = [t["xy"][0] - sx for t in found if label(t["text"]) == name and t["xy"][0] > sx
+              and abs(t["xy"][1] - sy) < (t["xy"][0] - sx) / mm]
         if dx:
-            return min(dx) / FORM3[name]
-    return head["height"] / 2.5 or None
+            return min(dx) / mm
+    return None
 
 
-def under(inside, x, y, u):
-    """The value under a column caption at x, y: the text nearest to one row (5 mm) lower."""
-    near = [t for t in inside if abs(t["c"][0] - x) < 7 * u and y - 9 * u < t["c"][1] < y - u]
+def value_at(inside, name, sx, sy, u):
+    """The text of one field: the one nearest to where form 3 has it (FORM3), the tallest for
+    the code; "" when the cell is empty — a neighbour cell is never taken."""
+    dx, dy, wx = FORM3[name]
+    x, y = sx + dx * u, sy + dy * u
+    near = [t for t in inside if abs(t["xy"][0] - x) <= wx * u and abs(t["xy"][1] - y) <= FORM3_DY * u]
     if not near:
         return ""
-    return min(near, key=lambda t: abs(t["c"][0] - x) + abs(t["c"][1] - y + 5 * u))["text"]
+    best = min(near, key=lambda t: (-t["height"] if name == "шифр" else 0, math.dist(t["xy"], (x, y))))
+    return FORMAT_WORD.sub("", best["text"]) if name == "формат" else best["text"]
 
 
 def stamp_at(head, found):
-    """Fields of a form 3 title block (185 × 55 mm) by its caption «Стадия»: the code is the
-    tallest text above the caption row, the name — texts of the middle column, top down."""
+    """Fields of a form 3 title block (ГОСТ Р 21.101) by its caption «Стадия»; None when the
+    scale is not found or no field is filled."""
     u = unit_of(head, found)
     if not u:
         return None
-    sx, sy = head["c"]
-    box = [sx - 142.5 * u, sy - 37.5 * u, sx + 42.5 * u, sy + 22.5 * u]
-    inside = [t for t in found if within(t["c"], box) and label(t["text"]) not in LABELS]
-    fields = {name: under(inside, sx + off * u, sy, u) for name, off in FORM3.items()}
-    top = [t for t in inside if t["c"][0] > sx - 77.5 * u and t["c"][1] > sy + 2.5 * u]
-    middle = [t for t in inside if sx - 77.5 * u < t["c"][0] < sx - 7.5 * u and t["c"][1] < sy + 2.5 * u]
-    fields["шифр"] = max(top, key=lambda t: t["height"])["text"] if top else ""
-    fields["наименование"] = " / ".join(t["text"] for t in sorted(middle, key=lambda t: -t["c"][1]))
+    sx, sy = head["xy"]
+    box = [sx + FORM3_BOX[0] * u, sy + FORM3_BOX[1] * u, sx + FORM3_BOX[2] * u, sy + FORM3_BOX[3] * u]
+    inside = [t for t in found if within(t["xy"], box) and label(t["text"]) not in LABELS]
+    fields = {name: value_at(inside, name, sx, sy, u) for name in FIELDS_RU}
+    if not any(fields.values()):
+        return None
     return {"source": "подписи граф (ГОСТ Р 21.101, форма 3)", "box": [round(v, 3) for v in box],
-            "fields": {k: fields[k] for k in FIELDS_RU if fields.get(k)}}
+            "at": [sx, sy], "fields": {k: v for k, v in fields.items() if v}}
+
+
+def merged(block, by_labels):
+    """A block with attributes that also has the captions of form 3 inside: one title block,
+    the attributes first, the cells fill only what they lack; «Стадия» is its point."""
+    fields = {**by_labels["fields"], **block["fields"]}
+    block["fields"] = {k: fields[k] for k in FIELDS_RU if k in fields}
+    block["at"] = by_labels["at"]
 
 
 def find_stamps(records, found):
-    """Title blocks of one space: blocks with attributes, then ones found by «Стадия» captions."""
-    heads = [t for t in found if label(t["text"]) == "стадия"]
-    return block_stamps(records) + [s for s in (stamp_at(h, found) for h in heads) if s]
+    """Title blocks of one space: blocks with attributes, then ones found by «Стадия» captions;
+    captions inside a block already found by its attributes add to it, not a second one."""
+    blocks = block_stamps(records)
+    owners = {b["handle"]: b for b in blocks}
+    stamps = list(blocks)
+    for head in (t for t in found if label(t["text"]) == "стадия"):
+        stamp = stamp_at(head, found)
+        if stamp and head["owner"] in owners:
+            merged(owners[head["owner"]], stamp)
+        elif stamp:
+            stamps.append(stamp)
+    return stamps
 
 
 def seen(viewports, model_stamps, name):
-    """The model title block a sheet shows: inside the model box of one of its viewports, the one
-    nearest to the box's lower right corner. Marks it with the sheet's name."""
+    """The model title block a sheet shows: its point («Стадия») inside the model box of one of the
+    sheet's viewports, the one nearest to the box's lower right corner; None when none is inside.
+    Marks it with the sheet's name."""
     for vp in viewports:
         box = vp["model_box"]
-        hits = [m for m in model_stamps if box and m["box"] and within(center(m["box"]), box)]
+        hits = [m for m in model_stamps if box and within(m["at"], box)]
         if hits:
-            best = min(hits, key=lambda m: math.dist(center(m["box"]), (box[2], box[1])))
-            best["sheet"] = name
+            best = min(hits, key=lambda m: math.dist(m["at"], (box[2], box[1])))
+            best["sheet"] = ", ".join(filter(None, (best.get("sheet"), name)))
             return {"source": f"в модели, через видовой экран ({best['source']})",
                     "box": best["box"], "fields": best["fields"]}
     return None
@@ -552,9 +582,9 @@ def doubts_of(doc, auditor, records, found):
 def sheet_doubts(sheets, model_stamps):
     """Doubts of the sheets: their objects, a sheet with no title block, model title blocks no
     sheet shows (only when the file has sheets)."""
-    rows = [d for s in sheets for d in object_doubts(s["records"], s["texts"], s["name"])]
+    rows = [d for s in sheets for d in object_doubts(s["records"], s["texts"], SHEET_MARK.format(s["name"]))]
     rows += [doubt("stamp", "весь лист", "штамп не найден: ни блока с атрибутами, ни подписей граф "
-                   "на листе или в модели через его видовой экран", page=s["name"])
+                   "на листе или в модели через его видовой экран", page=SHEET_MARK.format(s["name"]))
              for s in sheets if not s["stamp"] and not empty(s)]
     if sheets:
         rows += [doubt("stamp", box_md(m["box"]), "штамп в модели не сопоставлен с листом",
@@ -609,7 +639,7 @@ def head_md(name, path, h, doubts):
     """Head of document.md: source, reader, version, units as written, extents."""
     return [f"# {name}", "",
             f"Источник: `{name}`, sha256 `{sha256(Path(path))[:16]}…`. Разбор: ezdxf {h['ezdxf']}. "
-            "Каждый лист — раздел `<!-- лист <имя> -->` (видовые экраны, штамп, тексты и блоки листа), "
+            "Каждый лист — раздел `<!-- лист «<имя>» -->` (видовые экраны, штамп, тексты и блоки листа), "
             f"пространство модели — раздел `<!-- {MODEL_MARK} -->`. Картинок листов здесь нет.", "",
             f"Сомнения разбора — [review.md](review.md): {rows_ru(len(doubts))}.", "",
             "## Заголовок", "", "| Что | Значение |", "|---|---|",
@@ -733,7 +763,7 @@ def sheet_md(s):
     """The section of one sheet: paper, title block, viewports, texts and blocks on it."""
     counts = collections.Counter(r["type"] for r in s["records"])
     kinds = ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
-    out = [f"<!-- лист {s['name']} -->", "", f"## Лист «{s['name']}»", "",
+    out = [f"<!-- {SHEET_MARK.format(s['name'])} -->", "", f"## Лист «{s['name']}»", "",
            f"Бумага: {num(s['paper'][0])} × {num(s['paper'][1])} мм. Объектов на листе: "
            f"{len(s['records'])}" + (f" ({kinds})" if kinds else "") + ".", ""]
     if empty(s):
@@ -761,7 +791,7 @@ def sheet_report(s):
 def write_out(out, name, md, doubts, records, report):
     out.mkdir(parents=True, exist_ok=True)
     (out / "document.md").write_text("\n".join(md), encoding="utf-8")
-    (out / "review.md").write_text(review_md(name, doubts, "лист"), encoding="utf-8")
+    (out / "review.md").write_text(review_md(name, doubts, "чертёж"), encoding="utf-8")
     with (out / "blocks.jsonl").open("w", encoding="utf-8") as f:
         for r in records:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")

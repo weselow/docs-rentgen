@@ -1483,19 +1483,22 @@ def cell(text, limit=300):
 
 def review_md(name, doubts, unit=None):
     """review.md: summary by kind, then one row per doubt, by page and top of the box.
-    unit: marks of an office file («стр.», «раздел», «лист»); None — pages with frames."""
+    unit: marks of an office file («стр.», «раздел», «лист»), «чертёж» (sheets and the model);
+    None — pages with frames."""
     where = ("рамка — доли ширины и высоты страницы (x0, y0, x1, y1)" if unit is None else
              "«Где» — лист, рисунок или весь файл")
+    marks = ("`<!-- лист «имя» -->` и `<!-- модель -->`" if unit == "чертёж" else
+             f"`<!-- {unit or 'стр.'} N -->`")
+    column = "Лист" if unit == "чертёж" else (unit or "стр.").capitalize()
     head = [f"# Проверить по {'PDF' if name.lower().endswith('.pdf') else 'файлу'}: {name}", "",
-            f"Всё, в чём разбор не уверен. {'Страница' if unit is None else unit.capitalize()}"
-            " — как в метках "
-            f"`<!-- {unit or 'стр.'} N -->` document.md, {where}.", ""]
+            f"Всё, в чём разбор не уверен. {'Страница' if unit is None else column}"
+            f" — как в метках {marks} document.md, {where}.", ""]
     if not doubts:
         return "\n".join(head + ["Сомнений нет.", ""])
     kinds = collections.Counter(k for d in doubts for k in d["kind"].split(", "))
     head += ["| Вид | Строк | Что это |", "|---|---|---|"]
     head += [f"| {k} | {kinds[k]} | {v} |" for k, v in KIND_RU.items() if kinds[k]]
-    head += ["", f"| {(unit or 'стр.').capitalize()} | {'Рамка' if unit is None else 'Где'} "
+    head += ["", f"| {column} | {'Рамка' if unit is None else 'Где'} "
                  "| Вид | Что прочитано | Причина |", "|---|---|---|---|---|"]
     for d in doubts:
         box = d.get("where") or ", ".join(f"{v:.2f}" for v in d["bbox"])
