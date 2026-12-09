@@ -1,6 +1,7 @@
 """docs_rentgen.drawing: inventory of the model of a DXF file. DXF files are built here by ezdxf."""
 from __future__ import annotations
 
+import re
 import json
 import tempfile
 import unittest
@@ -137,7 +138,41 @@ class DrawingTests(unittest.TestCase):
         self.assertIn("Труба", md)
         self.assertIn("garbled", review)
 
-    def test_old_dxf_is_read_in_its_code_page_even_if_it_is_valid_utf8_too(self):
+    def headerless(self, text, drop, encoding="utf-8"):
+        """DXF with one text; drop: the header variable removed from an R2018 file, or None for a
+        hand-written old-style file with no HEADER at all."""
+        if drop is None:
+            s = f"0\nSECTION\n2\nENTITIES\n0\nTEXT\n8\n0\n10\n1.0\n20\n2.0\n30\n0.0\n40\n2.5\n1\n{text}\n0\nENDSEC\n0\nEOF\n"
+            path = self.dir / "nohead.dxf"
+        else:
+            path, data = self.mtext_bytes(text)
+            s, n = re.subn(r"  9\r?\n\$" + drop + r"\r?\n *\d+\r?\n[^\r\n]*\r?\n", "", data.decode("utf-8"), count=1)
+            self.assertEqual(n, 1)
+        path.write_bytes(s.encode(encoding))
+        return path
+
+    def test_r2018_without_codepage_is_read_as_utf8_and_a_doubt(self):
+        report, md, review, _ = self.run_convert(self.headerless("Колодец канализационный", "DWGCODEPAGE"))
+        self.assertIn("Колодец канализационный", md)
+        self.assertEqual(report["dxf"]["read_as"], "utf-8")
+        self.assertIn("кодировка не указана в заголовке, прочитано как utf-8", review)
+
+    def test_dxf_without_header_in_utf8_is_read_right(self):
+        report, md, review, _ = self.run_convert(self.headerless("Колодец канализационный", None))
+        self.assertIn("Колодец канализационный", md)
+        self.assertIn("кодировка не указана в заголовке", review)
+
+    def test_dxf_without_header_in_cp1251_is_read_right(self):
+        report, md, review, _ = self.run_convert(self.headerless("Колодец канализационный", None, "cp1251"))
+        self.assertIn("Колодец канализационный", md)
+        self.assertEqual(report["dxf"]["read_as"], "cp1251")
+        self.assertIn("кодировка не указана в заголовке, прочитано как cp1251", review)
+
+    def test_dxf_with_both_variables_has_no_encoding_doubt(self):
+        _, _, review, _ = self.run_convert(self.mtext_bytes("Труба")[0])
+        self.assertNotIn("кодировка не указана", review)
+
+    def test_old_dxf_is_read_in_its_code_page_not_as_utf8(self):
         doc_path = self.dir / "old1252.dxf"
         doc = ezdxf.new("R2000")
         doc.modelspace().add_text("Café", dxfattribs={"insert": (1, 1)})  # new() is cp1252

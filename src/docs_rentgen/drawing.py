@@ -33,7 +33,6 @@ LEVEL = re.compile(r"(?:отм\.?\s*)?[+\-±]?\d{1,4}[,.]\d{1,3}|[+\-±]\d{1,4}"
 DIAMETER = re.compile(r"(?<![A-Za-zА-Яа-яЁё])(?:Ду|ДУ|ду|DN|Dn|d|D|ф|Ф|Ø|ø|⌀)\s?\d{2,4}")  # d325, Ду300, ф63
 UTF8_AS_1251 = re.compile("(?:[РС][Ё-Џё-џҐґ -¿"
                           "–-›№€™]){2}")  # «РџСЂ»: UTF-8 read as CP1251
-UNICODE_TAIL = re.compile(rb"\\U(?:\+[0-9A-Fa-f]{0,3})?$")  # «\U+04»: a code cut before its 4 digits
 LATIN1 = re.compile("[À-ÿ]{3}")  # «Ïðîåêò»: CP1251 read as CP1252
 CYRILLIC = re.compile("[А-яЁё]")
 UNITS_RU = {0: "без единиц", 1: "дюймы", 2: "футы", 4: "мм", 5: "см", 6: "м", 7: "км"}
@@ -54,17 +53,11 @@ def unfinished_tail(value):
     return 0
 
 
-def unfinished_escape(value):
-    """How many bytes at the end of value start a \\U+XXXX code of ezdxf that is not finished."""
-    m = UNICODE_TAIL.search(value)
-    return len(m.group()) if m else 0
-
-
 def join_split_utf8(data):
     """LibreDWG writes a long MTEXT in chunks (group 3 ..., then group 1) cut every 250 bytes,
     which splits a two-byte letter (the chunk ends with its lead byte, the next one starts with
-    the continuation byte) or a \\U+XXXX code. The unfinished bytes move to the start of the next
-    chunk, where they join; the text of the MTEXT stays the same."""
+    the continuation byte). The unfinished bytes move to the start of the next chunk, where they
+    join; the text of the MTEXT stays the same. A cut \\U+XXXX code ezdxf joins itself."""
     lines = data.split(b"\n")  # pairs of lines: group code, value
     for i in range(0, len(lines) - 3, 2):
         if lines[i].strip() != b"3" or lines[i + 2].strip() not in (b"3", b"1"):
@@ -72,30 +65,47 @@ def join_split_utf8(data):
         value, cr = lines[i + 1], b""
         if value.endswith(b"\r"):
             value, cr = value[:-1], b"\r"
-        cut = unfinished_tail(value) or unfinished_escape(value)
+        cut = unfinished_tail(value)
         if cut:
             lines[i + 1], lines[i + 3] = value[:-cut] + cr, value[-cut:] + lines[i + 3]
     return b"\n".join(lines)
 
 
+def header_known(data):
+    """True when the header holds both $ACADVER and $DWGCODEPAGE: only then the encoding is known."""
+    seen, tag = set(), None
+    for code, value in recover.bytes_loader(io.BytesIO(data)):
+        if code == 9:
+            tag = value if value in (b"$ACADVER", b"$DWGCODEPAGE") else None
+        elif tag and code in (1, 3):
+            seen.add(tag)
+            tag = None
+    return len(seen) == 2
+
+
 def decode(data):
-    """(text, encoding, replaced): by $ACADVER, as ezdxf reads the file. R2007 and newer: UTF-8
-    (also after join_split_utf8); older: the $DWGCODEPAGE one. Bytes that do not read become
-    U+FFFD, replaced is their count."""
+    """(text, encoding, replaced, guessed): by $ACADVER, as ezdxf reads the file. R2007 and newer:
+    UTF-8 (also after join_split_utf8); older: the $DWGCODEPAGE one. When the header lacks
+    either variable the encoding is guessed: strict UTF-8, joined UTF-8, then CP1251 (guessed is
+    True). Bytes that do not read become U+FFFD, replaced is their count."""
     if data.startswith(b"AutoCAD Binary DXF"):
         raise ValueError("binary DXF is not supported: save it as ASCII DXF")
+    known = header_known(data)
     encoding = recover.detect_encoding(recover.bytes_loader(io.BytesIO(data)))
-    if encoding.replace("-", "").lower() != "utf8":
+    if known and encoding.replace("-", "").lower() != "utf8":
         text = data.decode(encoding, errors="replace")
-        return text, encoding, text.count("\ufffd")
+        return text, encoding, text.count("\ufffd"), False
     joined = join_split_utf8(data)
     for source in (data, joined):
         try:
-            return source.decode("utf-8-sig"), "utf-8", 0
+            return source.decode("utf-8-sig"), "utf-8", 0, not known
         except UnicodeDecodeError:
             continue
+    if not known:
+        text = data.decode("cp1251", errors="replace")
+        return text, "cp1251", text.count("\ufffd"), True
     text = joined.decode("utf-8-sig", errors="replace")
-    return text, "utf-8", text.count("\ufffd")
+    return text, "utf-8", text.count("\ufffd"), False
 
 
 def strip_xdata(text):
@@ -137,12 +147,12 @@ def fix_cut_escapes(text, utf8):
 
 def load(path):
     """(doc, auditor, notes) of a DXF file; notes: encoding, XDATA pairs dropped, cut codes."""
-    text, encoding, replaced = decode(Path(path).read_bytes())
+    text, encoding, replaced, guessed = decode(Path(path).read_bytes())
     text, dropped = strip_xdata(text)
     text, cut = fix_cut_escapes(text, encoding.replace("-", "").lower() == "utf8")
     doc, auditor = recover.read(io.BytesIO(reencode(text)))
     return doc, auditor, {"encoding": encoding, "xdata_dropped": dropped, "replaced": replaced,
-                          "cut": cut}
+                          "cut": cut, "guessed": guessed}
 
 
 def pt(v):
@@ -535,6 +545,8 @@ def convert(path, out, name=None, source=None):
     if notes["replaced"]:  # bytes that do not read in the encoding of the file
         doubts.append(doubt("garbled", "весь файл", f"байт, не читаемых в кодировке файла, заменено на «\ufffd»: "
                             f"{notes['replaced']}"))
+    if notes["guessed"]:  # no $ACADVER or $DWGCODEPAGE in the header
+        doubts.append(doubt("garbled", "весь файл", f"кодировка не указана в заголовке, прочитано как {notes['encoding']}"))
     if notes["cut"]:  # \U+ codes cut in the middle by the DWG converter
         doubts.append(doubt("garbled", "весь файл", f"обрезанных кодов \\U+ в тексте заменено на «\ufffd» или «?»: "
                             f"{notes['cut']}"))
