@@ -80,6 +80,10 @@ class DrawingTests(unittest.TestCase):
         return report, (out / "document.md").read_text(encoding="utf-8"), \
             (out / "review.md").read_text(encoding="utf-8"), out
 
+    def test_box_with_no_object_is_counted_in_the_summary_of_review(self):
+        _, _, review, _ = self.run_box([1000, 1000, 2000, 2000])
+        self.assertIn("| box | 1 |", review)  # the summary by kind, not only the row below it
+
     def test_without_a_box_everything_stays_and_nothing_about_a_box_is_written(self):
         report, md, review, _ = self.run_convert(self.box_plan())
         self.assertIn("Снаружи", md)
