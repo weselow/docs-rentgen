@@ -4,8 +4,8 @@ report.json.
 Each sheet (paper layout) gets its section: paper, viewports (where on the sheet, what part of the
 model, scale), the title block and what lies on the sheet. The title block is read from a block
 with attributes, else from the captions of its columns (ГОСТ Р 21.101, form 3) on the sheet, else
-from a title block drawn in the model and seen through a viewport of the sheet. Pictures of the
-sheets are a later step. The file is read as it is: units are not converted ($INSUNITS is written as it stands, next to
+from a title block drawn in the model and seen through a viewport of the sheet. Pictures (PNG, images/) are
+made by drawing_images: of the sheets, of the frames of the model's title blocks and of the model. The file is read as it is: units are not converted ($INSUNITS is written as it stands, next to
 the extents, since files say millimetres while holding metre coordinates), text is plain
 (no MTEXT codes), every point is in WCS. What ezdxf repaired or refused, garbled text, raster
 links, proxy objects, external references and objects far off the bulk of the model go to
@@ -24,6 +24,7 @@ import ezdxf  # registers the "dxfreplace" codec error handler used by reencode
 from ezdxf import bbox, recover
 from ezdxf.lldxf import const
 
+from . import drawing_images
 from .core import VERSION, cell, review_md, rows_ru
 from .ocr import sha256
 
@@ -478,7 +479,7 @@ def stamp_at(head, found):
     if not any(fields.values()):
         return None
     return {"source": "подписи граф (ГОСТ Р 21.101, форма 3)", "box": [round(v, 3) for v in box],
-            "at": [sx, sy], "fields": {k: v for k, v in fields.items() if v}}
+            "at": [sx, sy], "units_per_mm": round(u, 6), "fields": {k: v for k, v in fields.items() if v}}
 
 
 def merged(block, by_labels):
@@ -487,6 +488,7 @@ def merged(block, by_labels):
     fields = {**by_labels["fields"], **block["fields"]}
     block["fields"] = {k: fields[k] for k in FIELDS_RU if k in fields}
     block["at"] = by_labels["at"]
+    block["units_per_mm"] = by_labels["units_per_mm"]
 
 
 def find_stamps(records, found):
@@ -540,6 +542,22 @@ def sheet_of(layout):
 def empty(sheet):
     """True when nothing but the sheet's own viewport lies on it."""
     return all(r["type"] == "VIEWPORT" and r.get("id") == MAIN_VIEWPORT for r in sheet["records"])
+
+
+def drawn(sheet):
+    """True when a picture of the sheet is made: it has something on it and does not show many title
+    blocks of the model (those are pictures of their frames)."""
+    return not sheet["many"] and not empty(sheet)
+
+
+def attach_images(sheets, stamps, pictures):
+    """The path of each picture next to what it shows: a sheet, a title block of the model."""
+    for s in sheets:
+        if s["name"] in pictures.sheets:
+            s["image"] = pictures.sheets[s["name"]]
+    for i, m in enumerate(stamps, 1):
+        if i in pictures.frames:
+            m["image"] = pictures.frames[i]
 
 
 def sheets_of(doc, model_stamps):
@@ -695,7 +713,7 @@ def head_md(name, path, h, doubts):
     return [f"# {name}", "",
             f"Источник: `{name}`, sha256 `{sha256(Path(path))[:16]}…`. Разбор: ezdxf {h['ezdxf']}. "
             "Каждый лист — раздел `<!-- лист «<имя>» -->` (видовые экраны, штамп, тексты и блоки листа), "
-            f"пространство модели — раздел `<!-- {MODEL_MARK} -->`. Картинок листов здесь нет.", "",
+            f"пространство модели — раздел `<!-- {MODEL_MARK} -->`. Картинки — в папке images/.", "",
             f"Сомнения разбора — [review.md](review.md): {rows_ru(len(doubts))}.", "",
             "## Заголовок", "", "| Что | Значение |", "|---|---|",
             f"| Версия DXF | {h['acadver']} ({h['release']}) |",
@@ -817,8 +835,12 @@ def viewports_md(viewports):
     return out + [""]
 
 
-def sheet_md(s):
-    """The section of one sheet: paper, title block, viewports, texts and blocks on it."""
+def image_md(title, path):
+    return [f"![{title}]({path})", ""]
+
+
+def sheet_md(s, picture=None):
+    """The section of one sheet: paper, picture, title block, viewports, texts and blocks on it."""
     counts = collections.Counter(r["type"] for r in s["records"])
     kinds = ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
     out = [f"<!-- {SHEET_MARK.format(s['name'])} -->", "", f"## Лист «{s['name']}»", "",
@@ -826,11 +848,29 @@ def sheet_md(s):
            f"{len(s['records'])}" + (f" ({kinds})" if kinds else "") + ".", ""]
     if empty(s):
         return out + ["Лист пуст.", ""]
+    if s["many"]:
+        out += ["Картинки листа нет: он показывает всю модель, рамки листов — картинки в разделе «Штампы в модели».", ""]
+    out += image_md(f"Лист {s['name']}", picture) if picture else []
     return (out + stamp_md(s["stamp"], s["many"]) + viewports_md(s["viewports"])
             + texts_md("Тексты", s["texts"], "###") + inserts_md(s["records"], "###"))
 
 
-def model_stamps_md(stamps):
+def frames_md(stamps, frames):
+    """Pictures of the frames of the model title blocks: one line each."""
+    out = []
+    for i, m in enumerate(stamps, 1):
+        if i in frames:
+            what = ", ".join(filter(None, (m["fields"].get("шифр"), "лист " + m["fields"]["лист"]
+                                           if m["fields"].get("лист") else "", m["fields"].get("формат"))))
+            out += [f"Рамка {i} ({what}):", ""] + image_md(f"Рамка {i}", frames[i])
+    return out
+
+
+def model_images_md(pictures):
+    return [x for label, path in pictures for x in [f"{label}:", ""] + image_md(label, path)]
+
+
+def model_stamps_md(stamps, frames=None):
     out = ["## Штампы в модели", "", f"Найдено: {len(stamps)}.", ""]
     if not stamps:
         return out
@@ -840,13 +880,24 @@ def model_stamps_md(stamps):
     for m in stamps:
         row = ([m.get("sheet", "—")] if bound else []) + [m["fields"].get(k, "—") for k in FIELDS_RU]
         out.append("| " + " | ".join(cell(v) for v in row + [m["source"]]) + f" | {box_md(m['box'])} |")
-    return out + [""]
+    return out + [""] + frames_md(stamps, frames or {})
+
+
+def main_box(records):
+    """Box of the main part of the model: its objects but the far ones; None when none has a box."""
+    far = {id(r) for r in outside(records)}
+    return extents([r for r in records if id(r) not in far])
+
+
+def image_doubts(pictures):
+    return [doubt("image", where, reason, page=page) for page, where, reason in pictures.problems]
 
 
 def sheet_report(s):
     return {"name": s["name"], "paper": s["paper"], "objects": len(s["records"]),
             "counts": dict(collections.Counter(r["type"] for r in s["records"])),
-            "viewports": s["viewports"], "stamp": s["stamp"], "many_stamps": s["many"]}
+            "viewports": s["viewports"], "stamp": s["stamp"], "many_stamps": s["many"],
+            **({"image": s["image"]} if s.get("image") else {})}
 
 
 def write_out(out, name, md, doubts, records, report):
@@ -881,17 +932,21 @@ def convert(path, out, name=None, source=None):
     found = texts(records)
     model_stamps = by_number(find_stamps(records, found))
     sheets = sheets_of(doc, model_stamps)
+    pictures = drawing_images.make(doc, out, records, [(i, s) for i, s in enumerate(sheets, 1) if drawn(s)],
+                                   model_stamps, main_box(records))
+    attach_images(sheets, model_stamps, pictures)
     doubts = (doubts_of(doc, auditor, records, found) + note_doubts(notes)
-              + sheet_doubts(sheets, model_stamps))
+              + sheet_doubts(sheets, model_stamps) + image_doubts(pictures))
     h, layer_rows = header(doc, notes, records), layers(doc, records)
-    md = (head_md(name, source or path, h, doubts) + [line for s in sheets for line in sheet_md(s)]
-          + [f"<!-- {MODEL_MARK} -->", ""] + model_stamps_md(model_stamps)
+    md = (head_md(name, source or path, h, doubts) + [line for s in sheets for line in sheet_md(s, pictures.sheets.get(s["name"]))]
+          + [f"<!-- {MODEL_MARK} -->", ""] + model_images_md(pictures.model)
+          + model_stamps_md(model_stamps, pictures.frames)
           + body_md(layer_rows, records, found, doubts))
     report = {"schema_version": VERSION, "source": name, "sha256": sha256(Path(source or path)),
               "kind": "drawing", "pages": sum(not empty(s) for s in sheets) + 1, "dxf": h, "layers": layer_rows,
               "counts": dict(collections.Counter(r["type"] for r in records)),
               "texts": len(found), "levels": sum(is_level(t["text"]) for t in found),
               "sheets": [sheet_report(s) for s in sheets], "model_stamps": model_stamps,
-              "review": doubts}
+              "model_images": [p for _, p in pictures.model], "review": doubts}
     write_out(Path(out), name, md, doubts, records + [r for s in sheets for r in s["records"]], report)
     return report

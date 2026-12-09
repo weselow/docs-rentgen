@@ -21,7 +21,7 @@ dependencies = [
 [project.optional-dependencies]
 # The service (python -m docs_rentgen.service, the Docker image). The docs-rentgen command
 # does not need it. httpx: starlette.testclient, used by tests/test_api.py. ezdxf: DXF drawings
-# (docs_rentgen.drawing).
+# (docs_rentgen.drawing), matplotlib: their pictures (docs_rentgen.drawing_images).
 service = [
     "starlette==1.10.0",
     "uvicorn==0.55.0",
@@ -29,6 +29,7 @@ service = [
     "mcp==2.3.0",
     "httpx==0.29.0",
     "ezdxf==1.4.5",
+    "matplotlib==3.11.2",
 ]
 
 [project.urls]
