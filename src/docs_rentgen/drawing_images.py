@@ -11,6 +11,8 @@ import sys
 import time
 from pathlib import Path
 
+from ezdxf.math import Vec2
+
 DPI = 150  # picture resolution
 SIDE = 20  # inches of the longer side of a model picture: 3000 px at DPI
 MAX_PIXELS = 8000  # longer side of a sheet picture at most: over it the dpi is lowered, the paper is not cut
@@ -21,6 +23,7 @@ TOTAL_SECONDS = 120  # time for all pictures of one drawing; after it the rest i
 GRID_AFTER = 4000  # objects in the main part of the model over which fragments are drawn as well
 CELL_OBJECTS = 2000  # objects per fragment, about
 GRID_MAX = 4  # fragments per side at most
+DEFAULT_LIMITS = (420, 297)  # the limits ezdxf puts in a layout that has none
 PAD = 0.02  # margin of the overview, share of the main part's size
 STAMP_MM = 186  # width of a form 3 title block, mm of paper: the scale of a block stamp with no captions
 PAPER = {"1": (841, 594), "2": (594, 420), "3": (420, 297), "4": (297, 210),
@@ -45,8 +48,9 @@ def turned(size, landscape):
 
 def paper_of(text):
     """(width, height) in mm of a format such as «А1 (841х594)», «А3х3», «Формат А4 / Книжная»,
-    «Формат А4 / А4х3 (297х630)»; None when not read. The size in brackets wins over the letter;
-    А0..А3 lie flat, А4 stands; «АnхK» is the short side K times and lies flat (ГОСТ 2.301);
+    «Формат А4 / А4х3 (297х630)»; None when not read. The size in brackets wins over the letter and
+    says nothing of the orientation (ГОСТ 2.301): the longer side is the width; А0..А3 lie flat,
+    А4 with no size and no word stands; «АnхK» is the short side K times and lies flat;
     «Книжная» and «Альбомная» say how it lies."""
     t = (text or "").lower()
     found, size = list(FORMAT.finditer(t)), SIZE.search(t)
@@ -60,10 +64,8 @@ def paper_of(text):
         dims = (PAPER[fmt[1]][1] * k, PAPER[fmt[1]][0])
     else:
         dims = PAPER[fmt[1]]
-    word = True if "альбомн" in t else False if "книжн" in t else None
-    if word is None:
-        word = True if k else None if size else fmt[1] != "4"
-    return dims if word is None else turned(dims, word)
+    word = True if "альбомн" in t else False if "книжн" in t else bool(k or size) or fmt[1] != "4"
+    return turned(dims, word)
 
 
 def frame_of(stamp):
@@ -88,9 +90,20 @@ def figsize(width, height):
     return max(width * k, 1), max(height * k, 1)
 
 
+def paper_limits(layout):
+    """((x0, y0), (x1, y1)) of the paper in paper units: the limits of the layout; when the file has
+    none (ezdxf would put its default 420 x 297) or they are empty, the paper size as in document.md."""
+    plot = layout.dxf_layout.dxf
+    (x0, y0), (x1, y1) = layout.get_paper_limits()
+    unset = (x0, y0, x1, y1) == (0, 0, *DEFAULT_LIMITS) or not plot.hasattr("limmax")  # ezdxf writes the default back
+    if not unset and x1 - x0 > 0 and y1 - y0 > 0:
+        return (x0, y0), (x1, y1)
+    return (0, 0), (plot.paper_width, plot.paper_height)
+
+
 def sheet_view(layout):
     """Paper of a sheet: (limits [x0, y0, x1, y1] in paper units, inches [w, h]); None when it has none."""
-    (x0, y0), (x1, y1) = layout.get_paper_limits()
+    (x0, y0), (x1, y1) = paper_limits(layout)
     k = 1 if layout.dxf_layout.dxf.get("plot_paper_units", 1) == 0 else 1 / 25.4  # inches per paper unit
     if x1 - x0 <= 0 or y1 - y0 <= 0:
         return None
@@ -134,9 +147,53 @@ def show_only(canvas, region):
         artist.set_visible(meets(box, wide))
 
 
-def drawn(doc, layout, keep, until):
+HEIGHT_RATIO = 3  # a multi-line attribute whose MTEXT is this many times higher or lower than the attribute: the MTEXT is wrong
+MIN_LINE_PIXELS = 1.5  # a line is not thinner than this many pixels of the picture
+
+
+def mtext_fixed(entity):
+    """An ATTRIB/ATTDEF with an embedded MTEXT whose character height is not near the height of the
+    attribute itself (dwg2dxf writes 68-120 for 2-4): a copy with the MTEXT at the attribute's height; else entity."""
+    height = entity.dxf.get("height", 0)
+    mtext = entity.virtual_mtext_entity()
+    ratio = mtext.dxf.char_height / height if height > 0 else 1
+    if 1 / HEIGHT_RATIO < ratio < HEIGHT_RATIO:
+        return entity
+    mtext.dxf.char_height = height
+    clone = entity.copy()
+    clone.set_mtext(mtext, graphic_properties=False)
+    return clone
+
+
+def fit_fixed(entity):
+    """A TEXT/ATTRIB/ATTDEF fitted (halign 3, 5) to a second point that cannot be: (0, 0) or far off
+    the length the text should have: a copy aligned left at the first point; else entity."""
+    ax, ay = Vec2(entity.dxf.get("align_point", (0, 0)))
+    x, y = Vec2(entity.dxf.get("insert", (0, 0)))
+    length = 0.6 * entity.dxf.get("height", 1) * max(len(entity.dxf.get("text", "")), 1)
+    dist = math.hypot(ax - x, ay - y)
+    if (ax, ay) != (0, 0) and length / 5 < dist < length * 5:
+        return entity
+    clone = entity.copy()
+    clone.dxf.halign, clone.dxf.valign = 0, 0
+    clone.dxf.discard("align_point")
+    return clone
+
+
+def tamed(entity):
+    """What to draw instead of entity when dwg2dxf wrote a text so that ezdxf would draw huge letters."""
+    kind = entity.dxftype()
+    if kind in ("ATTRIB", "ATTDEF") and entity.has_embedded_mtext_entity:
+        return mtext_fixed(entity)
+    if kind in ("TEXT", "ATTRIB", "ATTDEF") and entity.dxf.get("halign", 0) in (3, 5):
+        return fit_fixed(entity)
+    return entity
+
+
+def drawn(doc, layout, keep, until, dpi=DPI):
     """Draws layout on a new figure and returns its Canvas. keep: handles of the top level
-    objects to draw, None - all. IMAGE (raster links to other disks) is never drawn, on any level."""
+    objects to draw, None - all. IMAGE (raster links to other disks) is never drawn, on any level.
+    dpi: of the picture to be saved; lines are drawn not thinner than MIN_LINE_PIXELS of it."""
     from ezdxf.addons.drawing import Frontend, RenderContext
     from ezdxf.addons.drawing.config import BackgroundPolicy, ColorPolicy, Configuration, ImagePolicy
     from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
@@ -153,13 +210,13 @@ def drawn(doc, layout, keep, until):
                 raise PictureTooBig
             if time.monotonic() > until:
                 raise PictureTimeout
-            super().draw_entity(entity, properties)
+            super().draw_entity(tamed(entity), properties)
 
     fig = Figure(figsize=(SIDE, SIDE), dpi=DPI)
     FigureCanvasAgg(fig)
     ax = fig.add_axes((0, 0, 1, 1))
     config = Configuration(background_policy=BackgroundPolicy.WHITE, color_policy=ColorPolicy.COLOR,
-                           image_policy=ImagePolicy.IGNORE)
+                           image_policy=ImagePolicy.IGNORE, min_lineweight=MIN_LINE_PIXELS * 72 / dpi)  # points
     Limited(RenderContext(doc), MatplotlibBackend(ax, adjust_figure=False), config).draw_layout(
         layout, filter_func=None if keep is None else (lambda e: e.dxf.handle in keep))
     return Canvas(fig, ax)
@@ -238,32 +295,39 @@ class Pictures:
 
         def make():
             view = sheet_view(layout)
-            canvas = drawn(self.doc, layout, None, self.until)
-            long_side = max(view[1]) if view else SIDE
-            saved(canvas, self.path(name), view and view[0], view[1] if view else (SIDE, SIDE),
-                  min(DPI, MAX_PIXELS / long_side))
+            dpi = min(DPI, MAX_PIXELS / max(view[1])) if view else DPI
+            canvas = drawn(self.doc, layout, None, self.until, dpi)
+            saved(canvas, self.path(name), view and view[0], view[1] if view else (SIDE, SIDE), dpi)
             return f"images/{name}"
         return self.guarded(page, where, make)
 
     def model_parts(self, records, parts):
         """parts: [(file, where, region, put)] of the model. One drawing of the model serves all of them;
         over the limit of objects each part is drawn by itself. put(path) gets each picture made."""
+        if not parts:
+            return
         layout = self.doc.modelspace()
         handles = [{r["handle"] for r in records if meets(r["box"], p[2])} for p in parts]
-        every = set().union(*handles) if parts else set()
-        groups = [(every, parts)] if len(every) <= MAX_OBJECTS else [(h, [p]) for h, p in zip(handles, parts)]
-        for keep, group in groups:
-            self.model_group(layout, keep, group)
+        every = set().union(*handles)
+        if len(every) <= MAX_OBJECTS:
+            before = len(self.problems)
+            if self.model_group(layout, every, parts) or len(parts) < 2 or self.expired():
+                return
+            del self.problems[before:]  # the whole model did not fit its limits: each part by itself, its own limit
+        for keep, part in zip(handles, parts):
+            self.model_group(layout, keep, [part])
 
     def model_group(self, layout, keep, group):
+        """True when the figure of the group was drawn (or cannot be: too many objects)."""
         where = group[0][1] if len(group) == 1 else "модель"
         if len(keep) > MAX_OBJECTS:
-            return self.fail("модель", where, f"объектов в картинке: {len(keep)}, предел {MAX_OBJECTS}", "object limit")
+            return self.fail("модель", where, f"объектов в картинке: {len(keep)}, предел {MAX_OBJECTS}", "object limit") or True
         canvas = self.guarded("модель", where, lambda: drawn(self.doc, layout, keep, self.until))
         for name, where, region, put in (group if canvas else ()):
             path = self.guarded("модель", where, lambda: self.cut_out(canvas, name, region, len(group) > 1))
             if path:
                 put(path)
+        return bool(canvas)
 
     def cut_out(self, canvas, name, region, cull):
         """One picture from the drawn model: the part at region."""

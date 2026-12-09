@@ -40,7 +40,9 @@ class ImageTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_formats_are_read_in_mm_of_paper(self):
-        for text, size in (("А1 (841х594)", (841, 594)), ("А4", (210, 297)), ("А2", (594, 420)), ("А3 (420x297)", (420, 297)),
+        for text, size in (("А1 (841х594)", (841, 594)), ("А4", (210, 297)),
+                           # the size in brackets says nothing of the orientation: the longer side is the width
+                           ("А1 (594х841)", (841, 594)), ("А4 (210х297)", (297, 210)), ("А3 (297х420) / Книжная", (297, 420)), ("А2", (594, 420)), ("А3 (420x297)", (420, 297)),
                            # a multiple: the short side K times, lies flat (ГОСТ 2.301); the size in brackets wins
                            ("А3х3 (420х891)", (891, 420)), ("A3x3", (891, 420)), ("А4х3", (630, 297)),
                            ("А2х3", (1260, 594)), ("А4х5 (297х1051)", (1051, 297)),
@@ -235,6 +237,87 @@ class ImageTests(unittest.TestCase):
         for line in lines:
             self.assertRegex(line, r"^WARNING: drawing picture not made: [a-z ]+$")
         self.assertIn("формат не прочитан", review)  # the details are in review.md
+
+    def ink_box(self, path):
+        """Box of the not white pixels of a picture: (left, top, right, bottom)."""
+        with Image.open(path) as im:
+            return im.convert("L").point(lambda v: 255 if v < 200 else 0).getbbox()
+
+    def drawn_text(self, add, size=(6, 3)):
+        """A model of one line 0..100 and a text added by add(msp), drawn as 100 x 50 units; the ink box of its picture."""
+        doc = ezdxf.new("R2010")
+        add(doc, doc.modelspace())
+        canvas = drawing_images.drawn(doc, doc.modelspace(), None, time.monotonic() + 60)
+        drawing_images.saved(canvas, self.dir / "t.png", [0, 0, 100, 50], size, dpi=50)
+        return self.ink_box(self.dir / "t.png")
+
+    def test_attribute_with_a_huge_embedded_mtext_is_drawn_at_its_own_height(self):
+        def add(doc, msp):
+            block = doc.blocks.new("ШТАМП")
+            block.add_attdef("НАЗВАНИЕ", (10, 10), "Название листа", dxfattribs={"height": 2.5})
+            attrib = msp.add_blockref("ШТАМП", (0, 0)).add_attrib("НАЗВАНИЕ", "Название листа", (10, 10), dxfattribs={"height": 2.5})
+            mtext = ezdxf.entities.MText.new(dxfattribs={"insert": (10, 10), "char_height": 100})
+            mtext.text = "Название листа"
+            attrib.embed_mtext(mtext)
+            attrib.dxf.height = 2.5  # as dwg2dxf writes it: the attribute 2.5, its MTEXT 100
+        box = self.drawn_text(add)
+        self.assertIsNotNone(box)
+        self.assertLess(box[2], 300 * 0.6)  # a text of 2.5 units lies at 10..40 of 100; the huge one covered the right half
+        self.assertLess(box[3] - box[1], 150 * 0.3)
+
+    def test_text_fitted_to_a_second_point_that_cannot_be_is_drawn_left_aligned(self):
+        for halign, point in ((5, (0, 0)), (5, (5000, 10)), (3, (5000, 60)), (3, (0, 0))):
+            def add(doc, msp):
+                msp.add_text("Название листа", height=3, dxfattribs={"insert": (10, 10), "halign": halign, "valign": 0, "align_point": point})
+            box = self.drawn_text(add)
+            self.assertLess(box[2], 300 * 0.6, (halign, point))
+            self.assertLess(box[3] - box[1], 150 * 0.3, (halign, point))
+            self.assertGreater(box[0], 300 * 0.05, (halign, point))  # not turned about the origin
+
+    def test_fit_to_a_sound_second_point_is_left_as_it_was(self):
+        def add(doc, msp):
+            msp.add_text("Название", height=3, dxfattribs={"insert": (10, 10), "halign": 5, "valign": 0, "align_point": (40, 10)})
+        box = self.drawn_text(add)
+        self.assertGreater(box[2], 300 * 0.3)  # stretched to x = 40 of 100
+
+    def test_lines_are_not_thinner_than_one_and_a_half_pixels_of_the_picture(self):
+        doc = ezdxf.new("R2010")
+        doc.modelspace().add_line((0, 0), (100, 50))
+        canvas = drawing_images.drawn(doc, doc.modelspace(), None, time.monotonic() + 60, 60)
+        widths = [a.get_linewidth() for a in canvas.ax.lines]
+        self.assertTrue(widths)
+        self.assertTrue(all(w >= 1.5 * 72 / 60 - 1e-9 for w in widths), widths)  # points: 1.5 px at 60 dpi
+
+    def test_sheet_with_no_limits_takes_the_paper_size(self):
+        def fill(doc, msp):
+            layout = doc.layouts.new("Лист 1")  # no page_setup: no limits in the file
+            layout.dxf_layout.dxf.paper_width, layout.dxf_layout.dxf.paper_height = 594, 420
+            layout.dxf_layout.dxf.discard("limmin"), layout.dxf_layout.dxf.discard("limmax")
+            layout.add_line((10, 10), (500, 400))
+        report, md, review, out = self.run_convert(self.build(fill))
+        self.assertEqual(report["sheets"][1]["paper"], [594.0, 420.0])
+        with Image.open(out / "images" / "sheet-2.png") as im:  # A2, not the default 420 x 297 of ezdxf
+            self.assertAlmostEqual(im.width, 594 / 25.4 * 150, delta=3)
+            self.assertAlmostEqual(im.height, 420 / 25.4 * 150, delta=3)
+
+    def test_when_the_whole_model_hits_its_limit_the_frames_are_drawn_one_by_one(self):
+        def fill(doc, msp):
+            self.form3(msp, 1000, 500)
+            msp.add_line((300, 600), (900, 900))
+        real = drawing_images.drawn
+        calls = []
+
+        def once(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise drawing_images.PictureTimeout
+            return real(*args, **kwargs)
+        with mock.patch.object(drawing_images, "drawn", side_effect=once):
+            report, md, review, out = self.run_convert(self.build(fill))
+        self.assertGreater(len(calls), 2)  # the whole model once, then each part
+        names = {p.name for p in (out / "images").glob("*.png")}
+        self.assertTrue({"model.png", "frame-1.png"} <= names)
+        self.assertNotIn("дольше", review)  # the row of the failed whole figure is gone: the parts are drawn
 
 
 if __name__ == "__main__":
