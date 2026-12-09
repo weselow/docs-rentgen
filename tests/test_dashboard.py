@@ -34,9 +34,11 @@ HOSTILE_NAMES = ['<script>alert("x").doc', "<img src=x onerror=alert(1)>.doc", "
 HOSTILE_CLIENT = "<b>клиент</b>&сын"
 HOSTILE_MESSAGE = "причина <script>alert(1)</script> & ещё"
 TAGS = {"html", "head", "meta", "title", "style", "body", "main", "header", "h1", "p", "table",
-        "thead", "tbody", "tr", "th", "td", "br", "a", "b", "span", "i", "small", "details", "summary"}
+        "thead", "tbody", "tr", "th", "td", "br", "a", "b", "span", "i", "small", "details", "summary",
+        "form", "label", "input", "select", "option", "button"}
 ATTRS = {"lang", "data-theme", "charset", "name", "content", "http-equiv", "class", "href", "title",
-         "style", "role", "aria-label", "colspan", "scope"}  # no src: nothing to load, nothing to run
+         "style", "role", "aria-label", "colspan", "scope", "method", "action", "enctype", "type",
+         "multiple", "required", "accept", "value", "selected"}  # no src: nothing to load, nothing to run
 
 
 class FakeOCR:
@@ -368,6 +370,7 @@ class DashboardTests(unittest.TestCase):
         rules = {rule.split()[0]: rule for rule in response.headers["content-security-policy"].split(";")}
         self.assertEqual(rules["default-src"].strip(), "default-src 'none'")  # nothing from anywhere
         self.assertNotIn("script-src", rules)                             # so no script at all
+        self.assertEqual(rules["form-action"].strip(), "form-action 'self'")  # the form posts only here
         self.assertTrue(all("'unsafe-inline'" not in rule for name, rule in rules.items()
                             if name != "style-src"), rules)               # styles only, no script
         found = Shape(response.text)
@@ -379,6 +382,81 @@ class DashboardTests(unittest.TestCase):
             self.assertRegex(link, r"^/dashboard/jobs/[0-9a-f]{32}/(result|review)$")
         for style in (value for name, value in found.attrs if name == "style"):
             self.assertRegex(style, r"^width:\d+\.\d%$")                     # bar widths, nothing else
+
+    # --- the upload form ------------------------------------------------------------------------
+
+    def upload(self, *names, headers=None, **fields):
+        """POST /dashboard/jobs as the browser sends the form; the answer is not followed."""
+        return self.client.post("/dashboard/jobs", files=[("file", (name, BODY)) for name in names],
+                                data=fields, headers=headers or {}, follow_redirects=False)
+
+    def test_page_has_the_upload_form_above_the_table(self):
+        self.run_job("скан.doc")
+        text = self.page()
+        self.assertIn('<form class="up" method="post" action="/dashboard/jobs" '
+                      'enctype="multipart/form-data">', text)
+        self.assertIn('<input type="file" name="file" multiple required', text)
+        self.assertIn('<option value="advanced" selected>advanced</option>', text)   # the API default
+        self.assertIn('<option value="paddle-vl" selected>paddle-vl</option>', text)
+        for value in (*api.TIERS, *api.TEXT_OCR):
+            self.assertIn(f'<option value="{value}"', text)
+        self.assertIn("<button>Распознать</button>", text)
+        self.assertLess(text.index("<form"), text.index("<table"))
+        self.settings.dashboard_open = True
+        self.assertIn("<form", self.client.get("/dashboard").text)          # the open page has it too
+
+    def test_form_upload_makes_a_job_of_the_key_client(self):
+        response = self.upload("скан.doc", "смета.doc", headers=basic("x", KEYS["agent"]),
+                               tier="basic", text_ocr="rapidocr")
+        self.assertEqual(response.status_code, 303, response.text)
+        self.assertEqual(response.headers["location"], "/dashboard")      # back to the list
+        [job] = self.jobs.list()
+        self.assertEqual((job["client"], job["tier"], job["text_ocr"], job["state"]),
+                         ("agent", "basic", "rapidocr", "queued"))
+        self.assertEqual([f["name"] for f in job["files"]], ["скан.doc", "смета.doc"])
+        [line] = [line for line in self.logs() if line["event"] == "http"]
+        self.assertEqual((line["method"], line["status"], line["client"], line["job"]),
+                         ("POST", 303, "agent", job["id"]))
+        self.assertEqual(self.upload("а.doc", headers=bearer(KEYS["proj"])).status_code, 303)
+        self.assertEqual(self.jobs.list()[-1]["tier"], "advanced")       # the defaults of the API
+
+    def test_open_dashboard_uploads_without_a_key_as_dashboard(self):
+        self.settings.dashboard_open = True
+        self.assertEqual(self.upload("а.doc").status_code, 303)
+        self.assertEqual(self.upload("б.doc", headers=bearer(KEYS["proj"])).status_code, 303)
+        self.assertEqual([job["client"] for job in self.jobs.list()], ["dashboard", "proj"])
+
+    def test_closed_dashboard_refuses_an_upload_without_a_key(self):
+        for headers in ({}, bearer(WRONG), basic("x", WRONG)):
+            self.assert_refused(self.upload("а.doc", headers=headers))
+        self.assertEqual(self.jobs.list(), [])
+
+    def test_upload_errors_are_html_pages_with_their_status(self):
+        key = bearer(KEYS["proj"])
+        cases = [(lambda: self.upload("а.<b>x", headers=key), 400, "«.&lt;b&gt;x»"),  # escaped
+                 (lambda: self.upload(headers=key), 400, "multipart/form-data"),  # no file: no form
+                 (lambda: self.upload("а.doc", headers=key, tier="huge"), 400, "tier — одно из")]
+        for make, status, said in cases:
+            with self.subTest(said=said):
+                response = make()
+                self.assertEqual(response.status_code, status, response.text)
+                self.assertTrue(response.headers["content-type"].startswith("text/html"))
+                self.assertIn(said, response.text)
+                self.assertIn('<a href="/dashboard">', response.text)       # the way back
+                self.assertNotIn("<b>x", response.text)
+                self.assertIn("form-action 'self'", response.headers["content-security-policy"])
+                found = Shape(response.text)
+                self.assertLessEqual(set(found.tags), TAGS)
+        self.settings.max_file_mb = 0.000001
+        response = self.upload("а.doc", headers=key)
+        self.assertEqual(response.status_code, 413)
+        self.assertIn("Файл больше", response.text)
+        self.settings.max_file_mb, self.settings.max_queue = 200, 0
+        response = self.upload("а.doc", headers=key)
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("Очередь заполнена", response.text)
+        self.assertEqual(self.jobs.list(), [])
+        self.assertEqual(list((self.settings.data / "incoming").iterdir()), [])  # nothing left behind
 
     # --- the key --------------------------------------------------------------------------------
 
