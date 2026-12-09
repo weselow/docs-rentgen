@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     state TEXT NOT NULL,
     tier TEXT NOT NULL,
     text_ocr TEXT NOT NULL,
+    box TEXT,                               -- JSON [x0, y0, x1, y1] of a drawing's model, or NULL
     files TEXT NOT NULL,                    -- JSON [{name, path, pages, blocks, doubts}]
     steps TEXT NOT NULL DEFAULT '{}',       -- JSON {wait_s, mineru_s, blocks_s, merge_s, run_s}
     error TEXT,
@@ -173,13 +174,14 @@ def unpack(row):
     """A database row with its JSON columns read."""
     job = dict(row)
     job["files"], job["steps"] = json.loads(job["files"]), json.loads(job["steps"])
+    job["box"] = json.loads(job["box"]) if job["box"] else None
     return job
 
 
 def public(job, position):
     """A job as the API, dashboard and MCP see it: no disk names, no owner."""
     keys = ("id", "client", "state", "created", "started", "finished", "tier", "text_ocr",
-            "error", "message", "result_until", "deleted", "attempts", "steps")
+            "box", "error", "message", "result_until", "deleted", "attempts", "steps")
     files = [{k: f.get(k) for k in ("name", "pages", "blocks", "doubts")} for f in job["files"]]
     return {**{k: job[k] for k in keys}, "position": position, "files": files}
 
@@ -221,6 +223,12 @@ class Jobs:
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute(SCHEMA)
+        self._migrate()
+
+    def _migrate(self):
+        """A database made before the box column gets it (ALTER TABLE; the old jobs have no box)."""
+        if "box" not in {r["name"] for r in self._db.execute("PRAGMA table_info(jobs)")}:
+            self._db.execute("ALTER TABLE jobs ADD COLUMN box TEXT")
 
     def close(self):
         with self._lock:
@@ -243,11 +251,14 @@ class Jobs:
 
     # --- for the API and MCP ---------------------------------------------------------
 
-    def submit(self, client, files, tier="advanced", text_ocr="paddle-vl"):
-        """files: [(real name, temporary path or bytes)]. Returns the job id."""
+    def submit(self, client, files, tier="advanced", text_ocr="paddle-vl", box=None):
+        """files: [(real name, temporary path or bytes)]. box: [x0, y0, x1, y1] of a drawing's
+        model, or None. Returns the job id."""
         check_files(files)
         if tier not in TIERS or text_ocr not in TEXT_OCR:
             raise ValueError("bad tier or text_ocr")
+        if box is not None:
+            box = core.parse_box(" ".join(map(str, box)))  # the last guard: ValueError
         if self._all("SELECT COUNT(*) FROM jobs WHERE state = 'queued'")[0][0] >= self.max_queue:
             raise QueueFull()
         job_id = secrets.token_hex(16)
@@ -257,7 +268,7 @@ class Jobs:
             (self.dir(job_id) / "in").mkdir(parents=True)
             for f, (_, src) in zip(stored, files):
                 place(src, self.dir(job_id) / "in" / f["path"])
-            self._insert(job_id, client, stored, tier, text_ocr)
+            self._insert(job_id, client, stored, tier, text_ocr, box)
         except BaseException:
             drop(self.dir(job_id))
             raise
@@ -265,14 +276,15 @@ class Jobs:
         log("job_queued", job=job_id, client=client, state="queued", files=len(files))
         return job_id
 
-    def _insert(self, job_id, client, stored, tier, text_ocr):
+    def _insert(self, job_id, client, stored, tier, text_ocr, box):
         with self._lock:  # the count again: another submit may have filled the queue meanwhile
             if self._db.execute("SELECT COUNT(*) FROM jobs WHERE state = 'queued'"
                                 ).fetchone()[0] >= self.max_queue:
                 raise QueueFull()
-            self._db.execute("INSERT INTO jobs (id, client, state, tier, text_ocr, files, created)"
-                             " VALUES (?, ?, 'queued', ?, ?, ?, ?)",
-                             (job_id, client, tier, text_ocr, json.dumps(stored), iso(now())))
+            self._db.execute("INSERT INTO jobs (id, client, state, tier, text_ocr, box, files, created)"
+                             " VALUES (?, ?, 'queued', ?, ?, ?, ?, ?)",
+                             (job_id, client, tier, text_ocr, json.dumps(box) if box else None,
+                              json.dumps(stored), iso(now())))
 
     def get(self, job_id):
         """The job as GET /jobs/{id} shows it, or None. Clients are filtered by the caller."""
@@ -578,7 +590,7 @@ class Worker:
         pairs = [(folder / "in" / f["path"], f["name"]) for f in files]
         try:
             reports = core.rentgen(pairs, out, parse, read, self.engines.ocr, self.settings.dpi,
-                                   dwg_to_dxf)
+                                   dwg_to_dxf, job["box"])
             for f, report in zip(files, reports):
                 f.update(pages=report["pages"], doubts=len(report["review"]),
                          blocks=count_lines(out / Path(f["name"]).stem / "blocks.jsonl"))

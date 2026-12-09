@@ -379,9 +379,11 @@ def frame_pictures(pics, stamps):
     return parts
 
 
-def make(doc, out, records, sheets, stamps, main):
+def make(doc, out, records, sheets, stamps, main, shown=None):
     """All pictures of a drawing. sheets: [(tab number, sheet)] to draw; main: box of the main part
-    of the model, None when it has no boxes."""
+    of the model (the job's box), None when it has no boxes. records: the whole model, for the sheets;
+    shown: the records of the model pictures (the job's box), by default all."""
+    shown = records if shown is None else shown
     pics = Pictures(doc, out)
     try:
         import matplotlib  # noqa: F401
@@ -392,5 +394,5 @@ def make(doc, out, records, sheets, stamps, main):
         path = pics.sheet(doc.layouts.get(s["name"]), number, s, records)
         if path:
             pics.sheets[s["name"]] = path
-    pics.model_parts(records, frame_pictures(pics, stamps) + model_pictures(pics, records, main))
+    pics.model_parts(shown, frame_pictures(pics, stamps) + model_pictures(pics, shown, main))
     return pics

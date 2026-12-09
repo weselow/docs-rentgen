@@ -691,8 +691,9 @@ def layers(doc, records):
     return rows
 
 
-def header(doc, notes, records):
-    """The drawing's header: version, units as written, code page, extents, object count."""
+def header(doc, notes, records, box=None):
+    """The drawing's header: version, units as written, code page, extents, object count; box:
+    the job's box of the model, when it has one."""
     units = doc.header.get("$INSUNITS", 0)
     far = {r["handle"] for r in outside(records)}
     return {"acadver": doc.dxfversion, "release": const.acad_release.get(doc.dxfversion, "?"),
@@ -700,12 +701,18 @@ def header(doc, notes, records):
             "codepage": doc.header.get("$DWGCODEPAGE", ""), "read_as": notes["encoding"],
             "xdata_dropped": notes["xdata_dropped"], "extents": extents(records),
             "main_extents": extents([r for r in records if r["handle"] not in far]),
-            "objects": len(records), "ezdxf": ezdxf.__version__,
+            "objects": len(records), "ezdxf": ezdxf.__version__, **({"box": box} if box else {}),
             "sheets": [n for n in doc.layouts.names_in_taborder() if not doc.layouts.get(n).is_modelspace]}
 
 
 def box_md(box):
     return "—" if box is None else f"X {box[0]:.3f} … {box[2]:.3f}, Y {box[1]:.3f} … {box[3]:.3f}"
+
+
+def box_line(h):
+    """The line of the box of the job in the head of document.md; none without a box."""
+    b = h.get("box")
+    return [f"Рамка: {b[0]:g}, {b[1]:g} — {b[2]:g}, {b[3]:g}", ""] if b else []
 
 
 def head_md(name, path, h, doubts):
@@ -722,7 +729,7 @@ def head_md(name, path, h, doubts):
             f"| Кодовая страница | {h['codepage'] or '—'}, файл прочитан как {h['read_as']} |",
             f"| Габарит | {box_md(h['extents'])} |",
             f"| Габарит основной части | {box_md(h['main_extents'])} |",
-            f"| Объектов в модели | {h['objects']} |", ""]
+            f"| Объектов в модели | {h['objects']} |", ""] + box_line(h)
 
 
 def yes(flag):
@@ -921,23 +928,50 @@ def failed(path, out, name, reason):
     return report
 
 
-def convert(path, out, name=None, source=None):
+def hit(r, box):
+    """True when the object's box meets box; an object with no box, by its insertion point."""
+    if r["box"]:
+        return drawing_images.meets(r["box"], box)
+    return "xy" in r and within(r["xy"], box)
+
+
+def model_part(records, box):
+    """(records, texts, title blocks) of the model inside box; without a box, all of them. The
+    title blocks are found among all the records: a block whose rectangle meets the box is kept,
+    the sheets still match them all. Returns (shown records, shown texts, all stamps, shown stamps)."""
+    found = texts(records)
+    stamps = by_number(find_stamps(records, found))
+    if not box:
+        return records, found, stamps, stamps
+    shown = [r for r in records if hit(r, box)]
+    return shown, texts(shown), stamps, [m for m in stamps if drawing_images.meets(m["box"], box)]
+
+
+def box_doubts(records, box):
+    if not box or records:
+        return []
+    return [doubt("box", "рамка", f"в рамке {box[0]:g}, {box[1]:g} — {box[2]:g}, {box[3]:g} нет ни одного "
+                  "объекта модели: вероятно, перепутаны координаты")]
+
+
+def convert(path, out, name=None, source=None, box=None):
     """Writes document.md, review.md, blocks.jsonl and report.json of a DXF file to out.
     name: the file's real name when it is not the name of its path. source: the file the
     sha256 is taken of when the DXF is made from another one (DWG). Returns the report;
-    its pages: sheets with something on them and the model (the empty Layout1 is no page)."""
+    its pages: sheets with something on them and the model (the empty Layout1 is no page).
+    box: [x0, y0, x1, y1] in model coordinates; the model's inventory and pictures keep the objects
+    whose box meets it (sheets are not filtered); None: everything."""
     name = Path(path).name if name is None else name
     doc, auditor, notes = load(path)
-    records = place(doc.modelspace(), SPACE)
-    found = texts(records)
-    model_stamps = by_number(find_stamps(records, found))
-    sheets = sheets_of(doc, model_stamps)
-    pictures = drawing_images.make(doc, out, records, [(i, s) for i, s in enumerate(sheets, 1) if drawn(s)],
-                                   model_stamps, main_box(records))
+    every = place(doc.modelspace(), SPACE)
+    records, found, all_stamps, model_stamps = model_part(every, box)
+    sheets = sheets_of(doc, all_stamps)
+    pictures = drawing_images.make(doc, out, every, [(i, s) for i, s in enumerate(sheets, 1) if drawn(s)],
+                                   model_stamps, box or main_box(records), records)
     attach_images(sheets, model_stamps, pictures)
-    doubts = (doubts_of(doc, auditor, records, found) + note_doubts(notes)
-              + sheet_doubts(sheets, model_stamps) + image_doubts(pictures))
-    h, layer_rows = header(doc, notes, records), layers(doc, records)
+    doubts = (doubts_of(doc, auditor, records, found) + box_doubts(records, box) + note_doubts(notes)
+              + sheet_doubts(sheets, all_stamps) + image_doubts(pictures))
+    h, layer_rows = header(doc, notes, records, box), layers(doc, records)
     md = (head_md(name, source or path, h, doubts) + [line for s in sheets for line in sheet_md(s, pictures.sheets.get(s["name"]))]
           + [f"<!-- {MODEL_MARK} -->", ""] + model_images_md(pictures.model)
           + model_stamps_md(model_stamps, pictures.frames)
@@ -947,6 +981,6 @@ def convert(path, out, name=None, source=None):
               "counts": dict(collections.Counter(r["type"] for r in records)),
               "texts": len(found), "levels": sum(is_level(t["text"]) for t in found),
               "sheets": [sheet_report(s) for s in sheets], "model_stamps": model_stamps,
-              "model_images": [p for _, p in pictures.model], "review": doubts}
+              "model_images": [p for _, p in pictures.model], "review": doubts, **({"box": box} if box else {})}
     write_out(Path(out), name, md, doubts, records + [r for s in sheets for r in s["records"]], report)
     return report

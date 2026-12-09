@@ -38,6 +38,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.routing import Route
 
+from docs_rentgen import core
 from docs_rentgen.service import api
 from docs_rentgen.service.jobs import TEXT_OCR, TIERS, QueueFull, log, now
 from docs_rentgen.service.retention import expired
@@ -524,11 +525,18 @@ def build_server(settings, jobs):
                             "имя не видно.")] = None,
             tier: Annotated[str, Field(description="Глубина разбора: basic, standard или advanced "
                             "(по умолчанию, самый точный и медленный).")] = "advanced",
+            box: Annotated[str | None, Field(description="Только для чертежей DWG и DXF: рамка "
+                           "«x0 y0 x1 y1» в координатах модели. В опись и картинки модели попадают "
+                           "объекты, чей габарит её пересекает. Листы не режутся.")] = None,
     ) -> dict[str, Any]:
         if bool(url) == bool(content_base64):
             raise ToolError("Нужно что-то одно: url, либо content_base64 вместе с filename")
         if tier not in TIERS:
             raise ToolError("tier — одно из " + ", ".join(TIERS))
+        try:
+            frame = core.parse_box(box) if box and box.strip() else None
+        except ValueError as exc:
+            raise ToolError(f"box: {exc}") from None
         if len(await run_in_threadpool(jobs.list, ("queued",))) >= settings.max_queue:  # as the API: before any download
             raise ToolError("Очередь заполнена, попробуйте позже")
         if url:
@@ -543,7 +551,7 @@ def build_server(settings, jobs):
             raise ToolError("С content_base64 нужен filename: имя файла с расширением")
         check_given_name(name)
         try:
-            job_id = await run_in_threadpool(jobs.submit, CLIENT.get(), [(name, data)], tier, TEXT_OCR[0])
+            job_id = await run_in_threadpool(jobs.submit, CLIENT.get(), [(name, data)], tier, TEXT_OCR[0], frame)
         except QueueFull:
             raise ToolError("Очередь заполнена, попробуйте позже") from None
         except ValueError:

@@ -213,12 +213,26 @@ def refused(exc, address):
     return Unavailable(text) if exc.code >= 500 else ServiceError(text)
 
 
+def parse_box(text):
+    """The box of a job «x0 y0 x1 y1» (model coordinates of a drawing) -> [x0, y0, x1, y1], floats.
+    Numbers are split by blanks; a decimal comma is read as a point. ValueError on anything else."""
+    try:
+        box = [float(v.replace(",", ".")) for v in str(text).split()]
+    except ValueError:
+        raise ValueError("рамка — четыре числа через пробел: x0 y0 x1 y1") from None
+    if len(box) != 4 or not all(math.isfinite(v) for v in box) or box[0] >= box[2] or box[1] >= box[3]:
+        raise ValueError("рамка — четыре числа x0 y0 x1 y1, где x0 меньше x1 и y0 меньше y1")
+    return box
+
+
 def serve(args, key):
     """A run through the service: all the files in one job, then the job's zip into args.out,
     a folder per file, and a JSON line per file. The job is left on the service (the dashboard
     shows it; the term deletes it), so there is no DELETE."""
     client = Client(args.server, key)
     fields = {"tier": args.tier, "text_ocr": args.text_ocr}
+    if args.box:
+        fields["box"] = " ".join(f"{v:.10g}" for v in args.box)
     job = wait_job(client, client.submit(args.pdfs, fields))
     if job["state"] != "done":
         raise ServiceError(job_error(job))
@@ -1574,7 +1588,7 @@ def convert(pdf, mineru_zip, out, ocr=None, dpi=240, block_text=None, lines_cach
     return report
 
 
-def rentgen(files, out, parse, read, ocr, dpi=240, dwg_to_dxf=None):
+def rentgen(files, out, parse, read, ocr, dpi=240, dwg_to_dxf=None, box=None):
     """files: [(path, name)], the file on disk and its real name (the service keeps f0.pdf).
     parse(paths) -> [mineru_zip], one per file, same order (another count: RuntimeError);
     read(crops) -> {block_key: text} from PaddleOCR-VL, or None: RapidOCR only. Writes
@@ -1584,7 +1598,8 @@ def rentgen(files, out, parse, read, ocr, dpi=240, dwg_to_dxf=None):
     parse. Reports come in the order of files. A generator: yields each file's report right after its
     convert, so the caller prints a file's line before the next one starts. The report is
     convert's one plus the step times: mineru_s (one parse call for all files), blocks_s
-    (read_blocks), merge_s (this file's convert)."""
+    (read_blocks), merge_s (this file's convert). box: [x0, y0, x1, y1] in model coordinates, for
+    drawings only (drawing.convert); other files ignore it."""
     drawings = [Path(name).suffix.lower() in DRAWINGS for _, name in files]
     docs = [f for f, d in zip(files, drawings) if not d]
     paths = [path for path, _ in docs]
@@ -1602,14 +1617,14 @@ def rentgen(files, out, parse, read, ocr, dpi=240, dwg_to_dxf=None):
     for (path, name), drawing in zip(files, drawings):
         start = time.time()
         if drawing:
-            r = convert_drawing(path, out / Path(name).stem, name, dwg_to_dxf)
+            r = convert_drawing(path, out / Path(name).stem, name, dwg_to_dxf, box)
         else:
             z, block_text, cache = next(done)
             r = convert(path, z, out / Path(name).stem, ocr, dpi, block_text, cache, name=name)
         yield {**r, **steps, "merge_s": round(time.time() - start)}
 
 
-def convert_drawing(path, out, name, dwg_to_dxf):
+def convert_drawing(path, out, name, dwg_to_dxf, box=None):
     """drawing.convert of a DXF, or of the DXF that dwg_to_dxf makes of a DWG. Imported here:
     ezdxf belongs to the service group, a command without drawings does not need it."""
     from . import drawing
@@ -1619,7 +1634,7 @@ def convert_drawing(path, out, name, dwg_to_dxf):
     try:
         with tempfile.TemporaryDirectory() as folder:
             dxf = dwg_to_dxf(path, folder) if is_dwg else path
-            return drawing.convert(dxf, out, name, source=path)  # sha256 of the client's file
+            return drawing.convert(dxf, out, name, source=path, box=box)  # sha256 of the client's file
     except (*drawing.READ_ERRORS, OSError, RuntimeError) as exc:  # JobTimeout is none of these
         reason = f"чертёж не прочитан: {exc if isinstance(exc, ValueError) else type(exc).__name__}"
         print(f"WARNING: {name}: {type(exc).__name__}", file=sys.stderr)
@@ -1636,6 +1651,9 @@ def parser():
     ap.add_argument("--out", type=Path, default=Path.cwd() / "docs-rentgen",
                     help="one subfolder per PDF (named by its stem)")
     ap.add_argument("--tier", default="advanced", choices=["basic", "standard", "advanced"])
+    ap.add_argument("--box", nargs=4, type=float, metavar=("X0", "Y0", "X1", "Y1"),
+                    help="только для чертежей (с --server): рамка в координатах модели; в опись и "
+                         "картинки модели попадают объекты, чей габарит её пересекает")
     ap.add_argument("--server", metavar="ADDRESS",
                     help="адрес сервиса, например http://gpu-host:8080; ключ клиента — "
                          f"из переменной {KEY_ENV}")
@@ -1668,6 +1686,13 @@ def check_mode(ap, args):
         ap.error("не задано, чем разбирать файлы: --server <адрес сервиса> (разбор на сервисе, "
                  f"ключ — из переменной {KEY_ENV}) или --mineru-zip <zip> (один файл, разбор "
                  "MinerU уже готов, на этом компьютере)")
+    if args.box:
+        try:
+            args.box = parse_box(" ".join(map(str, args.box)))
+        except ValueError as exc:
+            ap.error(f"--box: {exc}")
+        if not args.server:
+            ap.error("--box работает только с --server: чертежи разбирает сервис")
     if args.server and "://" not in args.server:
         ap.error("--server: адрес с протоколом, например http://gpu-host:8080")
     if args.mineru_zip and len(args.pdfs) != 1:

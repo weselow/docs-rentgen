@@ -177,7 +177,7 @@ class ApiTests(unittest.TestCase):
         self.assertTrue(self.worker.step())
         done = self.client.get(f"/jobs/{job_id}", headers=bearer(KEYS["proj"])).json()
         self.assertEqual(set(done), {"id", "state", "position", "created", "started", "finished",
-                                     "tier", "text_ocr", "files", "steps", "error", "message",
+                                     "tier", "text_ocr", "box", "files", "steps", "error", "message",
                                      "result_until"})  # no client, no attempts, no disk names
         self.assertEqual((done["state"], done["error"], done["message"]), ("done", None, None))
         self.assertEqual([f["name"] for f in done["files"]], ["скан изысканий.doc", "смета.doc"])
@@ -424,6 +424,16 @@ class ApiTests(unittest.TestCase):
         ok = self.post(file_part("а.doc"), field_part("tier", "basic"), field_part("text_ocr", "rapidocr"))
         job = self.client.get(f"/jobs/{ok.json()['id']}", headers=bearer(KEYS["proj"])).json()
         self.assertEqual((job["tier"], job["text_ocr"]), ("basic", "rapidocr"))
+
+    def test_box_is_stored_shown_and_checked(self):
+        ok = self.post(file_part("план.dxf"), field_part("box", "10 20,5 300 400"))
+        self.assertEqual(ok.status_code, 202, ok.text)
+        job = self.client.get(f"/jobs/{ok.json()['id']}", headers=bearer(KEYS["proj"])).json()
+        self.assertEqual(job["box"], [10.0, 20.5, 300.0, 400.0])
+        plain = self.client.get(f"/jobs/{self.submit()}", headers=bearer(KEYS["proj"])).json()
+        self.assertIsNone(plain["box"])
+        for bad in ("1 2 3", "5 0 1 9", "a b c d", "0 0 inf 1"):
+            self.assert_error(self.post(file_part("план.dxf"), field_part("box", bad)), 400, "bad_request")
 
     def test_full_queue_is_refused_before_the_body_is_read(self):
         for i in range(3):

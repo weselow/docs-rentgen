@@ -52,6 +52,43 @@ class DrawingTests(unittest.TestCase):
         self.assertIn("2292000.000, 503000.000", md)  # the OCS point with -X is flipped back
         self.assertNotIn("-2292000", md)
 
+    def box_plan(self, fill_more=None):
+        def fill(doc, msp):
+            msp.add_text("Внутри", dxfattribs={"insert": (5, 5)})
+            msp.add_text("Снаружи", dxfattribs={"insert": (500, 500)})
+            msp.add_line((-50, 50), (150, 50))  # no vertex inside the box, the object crosses it
+        return self.build(fill)
+
+    def test_box_keeps_the_objects_whose_extent_meets_it(self):
+        out = self.dir / "out"
+        report = drawing.convert(self.box_plan(), out, box=[0, 0, 100, 100])
+        md = (out / "document.md").read_text(encoding="utf-8")
+        self.assertIn("Внутри", md)
+        self.assertNotIn("Снаружи", md)  # outside the box
+        self.assertEqual((report["box"], report["dxf"]["objects"]), ([0, 0, 100, 100], 2))  # text + the crossing line
+        self.assertIn("Рамка: 0, 0 — 100, 100", md)
+        self.assertNotIn("Снаружи", (out / "blocks.jsonl").read_text(encoding="utf-8"))
+
+    def test_box_with_no_object_is_a_doubt_in_review(self):
+        report, md, review, _ = self.run_box([1000, 1000, 2000, 2000])
+        self.assertIn("нет ни одного объекта модели", review)
+        self.assertEqual(report["dxf"]["objects"], 0)
+
+    def run_box(self, box):
+        out = self.dir / "out"
+        report = drawing.convert(self.box_plan(), out, box=box)
+        return report, (out / "document.md").read_text(encoding="utf-8"), \
+            (out / "review.md").read_text(encoding="utf-8"), out
+
+    def test_without_a_box_everything_stays_and_nothing_about_a_box_is_written(self):
+        report, md, review, _ = self.run_convert(self.box_plan())
+        self.assertIn("Снаружи", md)
+        self.assertEqual(report["dxf"]["objects"], 3)
+        self.assertNotIn("Рамка", md)
+        self.assertNotIn("box", report)
+        self.assertNotIn("box", report["dxf"])
+        self.assertNotIn("нет ни одного объекта", review)
+
     def test_header_keeps_units_as_written_with_extents(self):
         def fill(doc, msp):
             msp.add_line((E, N), (E + 100, N + 50))
