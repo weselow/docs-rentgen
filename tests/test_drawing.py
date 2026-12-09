@@ -340,7 +340,7 @@ class DrawingTests(unittest.TestCase):
         def fill(doc, msp):
             msp.add_text("а")
         report, md, review, out = self.run_convert(self.build(fill), name="Чертёж.dxf")
-        self.assertEqual(sorted(p.name for p in out.iterdir()),
+        self.assertEqual(sorted(p.name for p in out.iterdir() if p.name != "images"),  # pictures: test_drawing_images
                          ["blocks.jsonl", "document.md", "report.json", "review.md"])
         self.assertTrue(md.startswith("# Чертёж.dxf"))
         self.assertIn("# Проверить по файлу: Чертёж.dxf", review)
