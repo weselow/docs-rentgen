@@ -865,6 +865,7 @@ class MineruTierTests(unittest.TestCase):
     def test_mineru_tier_office_only_batch_uses_flash(self):
         """MinerU accepts office files only at flash; a mixed batch keeps the chosen tier."""
         self.assertEqual(core.mineru_tier([Path("a.docx"), Path("b.XLSX")], "advanced"), "flash")
+        self.assertEqual(core.mineru_tier([Path("a.odt"), Path("b.ODS"), Path("c.odp")], "advanced"), "flash")
         self.assertEqual(core.mineru_tier([Path("a.docx"), Path("b.pdf")], "advanced"), "advanced")
         self.assertEqual(core.mineru_tier([Path("a.pdf")], "basic"), "basic")
 
@@ -1211,6 +1212,64 @@ class OtherInputTests(unittest.TestCase):
         self.assertIn("формулы без сохранённого значения: 1 (C1)", row["reason"])
         self.assertEqual(report["table_checks"][0]["missing"], ["777"])
 
+    ODF = ('xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+           'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" '
+           'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"')
+
+    def ods(self, rows, name="smeta.ods"):
+        body = ('<table:table table:name="Смета">' + rows + '</table:table>')
+        return office_zip(self.tmp / name, {
+            "mimetype": "application/vnd.oasis.opendocument.spreadsheet",
+            "content.xml": f"<office:document-content {self.ODF}><office:body><office:spreadsheet>"
+                           f"{body}</office:spreadsheet></office:body></office:document-content>"})
+
+    def ods_rows(self):
+        return ('<table:table-row>'
+                '<table:table-cell office:value-type="string"><text:p>Итого по главе 12</text:p></table:table-cell>'
+                '<table:table-cell office:value-type="float" office:value="13450.75"><text:p>13 450,75</text:p></table:table-cell>'
+                '<table:table-cell office:value-type="percentage" office:value="0.15"/>'
+                '<table:table-cell office:value-type="float" office:value="777"/>'
+                '<table:table-cell office:value-type="date" office:date-value="2023-03-15"/>'
+                '<table:table-cell table:number-columns-repeated="1000000"/></table:table-row>'
+                '<table:table-row table:number-rows-repeated="1000000"><table:table-cell table:number-columns-repeated="16384"/></table:table-row>')
+
+    def test_ods_checked_against_file(self):
+        table = ("<table><tr><td>Итого по главе 12</td><td>13450,75</td><td>15%</td>"
+                 "<td>15.03.2023</td><td>999</td></tr></table>")
+        z = self.mineru([[{"type": "table", "content": [{"type": "table_body", "content": table}]}]],
+                        "ods")
+        out = self.tmp / "out"
+        report = convert(self.ods(self.ods_rows()), z, out, FakeOCR([]))
+        md = (out / "document.md").read_text(encoding="utf-8")
+        self.assertIn("<!-- лист 1 -->", md)  # an ODS is a book of sheets
+        (row,) = report["review"]
+        self.assertEqual((row["page"], row["where"], row["kind"]), (1, "лист «Смета»", "ods"))
+        # decimal comma 13450,75 matches; 777 lost, 999 invented; empty repeats cost nothing
+        self.assertIn("нет в выводе MinerU: 777; лишние: 999", row["reason"])
+
+    def test_ods_all_numbers_match(self):
+        table = "<table><tr><td>Итого по главе 12</td><td>13450,75</td><td>15%</td><td>777</td></tr></table>"
+        z = self.mineru([[{"type": "table", "content": [{"type": "table_body", "content": table}]}]],
+                        "ods")
+        report = convert(self.ods(self.ods_rows()), z, self.tmp / "out", FakeOCR([]))
+        self.assertEqual(report["review"], [])
+
+    def test_ods_repeat_bomb_refused(self):
+        rows = ('<table:table-row table:number-rows-repeated="100000">'
+                '<table:table-cell office:value-type="float" office:value="1" '
+                'table:number-columns-repeated="100000"/></table:table-row>')
+        with self.assertRaises(core.OfficeTooBig):
+            core.ods_sheets(self.ods(rows))
+
+    def test_odt_has_sections_and_no_number_check(self):
+        z = self.mineru([[{"type": "text", "content": [{"type": "text", "content": "Пояснительная записка"}]}]],
+                        "odt")
+        src = office_zip(self.tmp / "zapiska.odt", {"mimetype": "application/vnd.oasis.opendocument.text"})
+        out = self.tmp / "out"
+        report = convert(src, z, out, FakeOCR([]))
+        self.assertIn("<!-- раздел 1 -->", (out / "document.md").read_text(encoding="utf-8"))
+        self.assertEqual(report["table_checks"], [])
+
     def test_xlsx_all_numbers_match(self):
         table = ("<table><tr><td>Итого по главе 12</td><td>12,345.68</td><td>30</td>"
                  "<td>15.00%</td><td>777</td></tr></table>")
@@ -1522,7 +1581,7 @@ class MainTests(unittest.TestCase):
 
     def test_formats(self):
         names = ["a.pdf", "b.JPG", "c.jpeg", "d.png", "e.webp", "f.bmp", "g.docx", "h.doc",
-                 "i.xlsx", "j.xls"]
+                 "i.xlsx", "j.xls", "l.odt", "m.ods", "n.odp"]
         for n in names:
             (self.tmp / n).write_bytes(b"x")
         (self.tmp / "k.txt").write_bytes(b"x")

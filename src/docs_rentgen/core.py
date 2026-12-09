@@ -58,7 +58,7 @@ VL_BELOW = 0.85  # PaddleOCR-VL re-reads a scan block whose weakest RapidOCR lin
 VERSION = 1
 
 PICTURES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}  # MinerU reads them; fitz opens as 1 page
-OFFICE = {".docx", ".doc", ".xlsx", ".xls"}            # MinerU reads them without OCR
+OFFICE = {".docx", ".doc", ".xlsx", ".xls", ".odt", ".ods", ".odp"}            # MinerU reads them without OCR
 SOURCES = {".pdf"} | PICTURES | OFFICE
 DROP = {"page_number", "aside_text"}          # page numbers, the frame's side column
 VISUAL = {"image", "chart"}
@@ -946,6 +946,9 @@ def read_blocks(jobs, reader, ocr, dpi=240):
 W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 X_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 R_ID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+ODF_OFFICE = "{urn:oasis:names:tc:opendocument:xmlns:office:1.0}"
+ODF_TABLE = "{urn:oasis:names:tc:opendocument:xmlns:table:1.0}"
+ODF_TEXT = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}"
 MC_FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
 DATE_FORMATS = set(range(14, 23)) | set(range(45, 48))  # built-in Excel date and time formats
 DATE_CODE = re.compile(r"[dmyhs]", re.I)
@@ -1139,6 +1142,63 @@ def xls_sheets(path):
     return sheets
 
 
+ODS_CELLS_MAX = 5_000_000  # filled cells of an ODS with repeats counted: a repeat bomb stops here
+BOOKS = (".xlsx", ".xls", ".ods")  # files whose sheets are checked against the file itself
+ODS_NUMBER = {"float", "percentage", "currency"}  # value types whose office:value is a number
+ODS_COMMA = re.compile(r"(?<=\d),(?=\d)")
+
+
+def ods_decimal(text):
+    """MinerU writes an ODS number cell as office:value with a decimal comma («13450,75»):
+    a comma between digits is a decimal mark, not the thousands grouping of excel_numbers."""
+    return ODS_COMMA.sub(".", text or "")
+
+
+def ods_sheets(path):
+    """The same as xlsx_sheets for an .ods, from content.xml: numbers are office:value, texts
+    the string cells; dates and times are left out. Repeated cells and rows
+    (table:number-columns-repeated, number-rows-repeated) count as often as they repeat, empty
+    ones not at all; more than ODS_CELLS_MAX filled cells is OfficeTooBig.
+    OfficeFileError when content.xml is missing, broken or too big."""
+    with office_parts(path) as z:
+        root = read_part(z, "content.xml")
+    sheet_root = root.find(f"{ODF_OFFICE}body/{ODF_OFFICE}spreadsheet")
+    if sheet_root is None:
+        raise OfficeFileError("нет office:spreadsheet")
+    sheets, total = [], 0
+    for table in sheet_root.findall(ODF_TABLE + "table"):
+        numbers, texts = [], []
+        for row in table.iter(ODF_TABLE + "table-row"):
+            try:
+                row_times = int(row.get(ODF_TABLE + "number-rows-repeated") or 1)
+                for c in row.findall(ODF_TABLE + "table-cell"):
+                    kind = c.get(ODF_OFFICE + "value-type")
+                    if kind in ODS_NUMBER:
+                        value = float(c.get(ODF_OFFICE + "value"))
+                        if not math.isfinite(value):
+                            continue
+                        found, into = value, numbers
+                    elif kind == "string":
+                        found = c.get(ODF_OFFICE + "string-value")
+                        if found is None:
+                            found = " ".join("".join(p.itertext()) for p in c.iter(ODF_TEXT + "p"))
+                        found, into = ods_decimal(found), texts
+                    else:
+                        continue
+                    times = row_times * int(c.get(ODF_TABLE + "number-columns-repeated") or 1)
+                    total += times
+                    if total > ODS_CELLS_MAX:
+                        raise OfficeTooBig(f"ячеек с повторами больше {ODS_CELLS_MAX}")
+                    into.extend([found] * times)
+            except (TypeError, ValueError) as exc:
+                if isinstance(exc, OfficeFileError):
+                    raise
+                raise OfficeFileError(f"таблица «{table.get(ODF_TABLE + 'name')}»: "
+                                      f"{type(exc).__name__}") from exc
+        sheets.append((table.get(ODF_TABLE + "name"), numbers, texts, []))
+    return sheets
+
+
 def excel_numbers(text, lone=False):
     """Numbers as MinerU writes Excel values, «12,345.67» (the comma groups thousands),
     «1.50E+10»: [(value, decimals)], decimals of «1.50E+10» are 2 - 10 = -8. Dates and
@@ -1234,7 +1294,7 @@ class OfficeMerger(Merger):
     def unit(self):
         if self.word:
             return "стр."
-        return "лист" if self.suffix in (".xlsx", ".xls") else "раздел"
+        return "лист" if self.suffix in BOOKS else "раздел"
 
     def merge(self):
         # pass one only collects picture crops: the warning and the doubt wait for pass two
@@ -1252,7 +1312,7 @@ class OfficeMerger(Merger):
                     self.md.append(f"<!-- стр. {page_no} -->")
                 self.md.extend(p for p in self.office_block(block, page_no) if p)
             self.sheet_words.append(" ".join(words))
-        if self.suffix in (".xlsx", ".xls") and not self.collect:
+        if self.suffix in BOOKS and not self.collect:
             self.check_book()
         return "\n\n".join(self.md) + "\n"
 
@@ -1337,7 +1397,7 @@ class OfficeMerger(Merger):
     def check_book(self):
         kind = self.suffix[1:]
         try:
-            sheets = (xlsx_sheets if kind == "xlsx" else xls_sheets)(self.src)
+            sheets = {"xlsx": xlsx_sheets, "xls": xls_sheets, "ods": ods_sheets}[kind](self.src)
         except ValueError as exc:  # OfficeFileError, or a broken number format in styles
             print(f"WARNING: {self.src.name}: no check against the file: {type(exc).__name__}",
                   file=sys.stderr)
@@ -1348,6 +1408,7 @@ class OfficeMerger(Merger):
                        f"{len(self.sheet_words)}: сверка чисел пропущена", {})
             return
         for page_no, (sheet, words) in enumerate(zip(sheets, self.sheet_words), 1):
+            words = ods_decimal(words) if kind == "ods" else words
             self.check_sheet(page_no, sheet, words, kind)
 
     def check_sheet(self, page_no, sheet, words, kind):
@@ -1386,7 +1447,7 @@ def office_head(src, m, engine, doubts, name):
              "лист": "листы книги"}[m.unit]
     checked = (f"Листов сверено с файлом: {len(m.checks)}, с расхождениями: "
                f"{sum(bool(c['missing'] or c['extra']) for c in m.checks)}. "
-               if m.suffix in (".xlsx", ".xls") else "")
+               if m.suffix in BOOKS else "")
     if m.suffix == ".xls":
         checked += "У XLS сверяются только числа: формулы не сверяются, их сохранённые результаты сверяются как числа. "
     return [f"# {name}", "",
@@ -1399,6 +1460,7 @@ def office_head(src, m, engine, doubts, name):
 KIND_RU = {"office": "офисный файл слишком велик для распаковки",
            "picture": "текст рисунка из офисного файла: RapidOCR не уверена",
            "xlsx": "числа или формулы XLSX не сошлись с самим файлом",
+           "ods": "числа ODS не сошлись с самим файлом",
            "xls": "числа XLS не сошлись с самим файлом (формулы у XLS не сверяются)",
            "numbers_differ": "PaddleOCR-VL и RapidOCR прочли разные числа",
            "vl_rejected": "ответ PaddleOCR-VL отброшен (выдумка или обрыв), оставлен RapidOCR",
