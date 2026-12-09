@@ -104,6 +104,38 @@ def mineru_parse(paths, out_dir, tier, gpu, timeout) -> list[Path]:
     return [zips[path.stem] for path in paths]
 
 
+def dwg_to_dxf(path, out_dir, timeout) -> Path:
+    """Convert a DWG to DXF with LibreDWG's dwg2dxf and return the DXF path.
+
+    Errors carry only the tail of the program output: no client file names.
+    """
+    out = Path(out_dir) / "out.dxf"
+    cmd = ["dwg2dxf", "-y", "-o", str(out), str(path)]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=timeout)
+    except OSError as exc:
+        raise RuntimeError(f"dwg2dxf could not start: {type(exc).__name__}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"dwg2dxf timed out after {timeout} s") from exc
+    if result.returncode or not out.is_file():
+        tail = "\n".join((result.stdout + result.stderr).splitlines()[-5:])[-1000:]
+        tail = tail.replace(str(path), "<file>").replace(Path(path).name, "<file>")
+        raise RuntimeError(f"dwg2dxf exited with code {result.returncode}: {tail}")
+    return out
+
+
+def dwg2dxf_version(timeout=10) -> str:
+    """First line of dwg2dxf --version, or '' when LibreDWG is not installed."""
+    try:
+        result = subprocess.run(["dwg2dxf", "--version"], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    lines = (result.stdout or result.stderr).strip().splitlines()
+    return lines[0].strip()[:100] if lines and not result.returncode else ""
+
+
 def _failure_reason(exc):
     if isinstance(exc, urllib.error.HTTPError):
         return f"HTTP {exc.code}"

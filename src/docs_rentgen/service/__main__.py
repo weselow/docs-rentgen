@@ -62,7 +62,8 @@ def read_settings(environ):
         mcp_max_mb=number(environ, "RENTGEN_MCP_MAX_MB", 20, float, 0.001),
         result_hours=number(environ, "RENTGEN_RESULT_HOURS", 24),
         history_days=number(environ, "RENTGEN_HISTORY_DAYS", 30),
-        version=environ.get("RENTGEN_VERSION") or "dev")
+        version=environ.get("RENTGEN_VERSION") or "dev",
+        dwg2dxf=engine_module.dwg2dxf_version())
 
 
 def keep_model(vl, stop, first=MODEL_RETRY_FIRST, longest=MODEL_RETRY_LAST):

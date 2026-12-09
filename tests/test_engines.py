@@ -225,6 +225,53 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(process.communicate.call_args.kwargs["timeout"], 30)
 
 
+class DwgTests(unittest.TestCase):
+    def run_dwg(self, root, result=None, side_effect=None, make_out=True):
+        source = root / "secret-plan.dwg"
+        def fake(cmd, **kwargs):
+            if make_out:
+                Path(cmd[cmd.index("-o") + 1]).write_text("0\nEOF\n")
+            return result
+        with mock.patch.object(engines.subprocess, "run", side_effect=side_effect or fake) as run:
+            return source, run, engines.dwg_to_dxf(source, root, 5)
+
+    def test_dwg_to_dxf_runs_program_without_shell(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, run, out = self.run_dwg(root, mock.Mock(returncode=0, stdout="", stderr=""))
+            self.assertEqual(out, root / "out.dxf")
+            self.assertEqual(run.call_args.args[0],
+                             ["dwg2dxf", "-y", "-o", str(root / "out.dxf"), str(source)])
+            self.assertEqual(run.call_args.kwargs["timeout"], 5)
+            self.assertFalse(run.call_args.kwargs.get("shell"))
+
+    def test_dwg_to_dxf_error_has_output_tail_but_no_file_name(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bad = mock.Mock(returncode=1, stdout="", stderr="ERROR reading secret-plan.dwg: bad header")
+            with self.assertRaisesRegex(RuntimeError, "code 1: ERROR reading <file>: bad header") as ctx:
+                self.run_dwg(Path(folder), bad, make_out=False)
+            self.assertNotIn("secret-plan", str(ctx.exception))
+
+    def test_dwg_to_dxf_timeout_and_missing_program(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                self.run_dwg(Path(folder), side_effect=subprocess.TimeoutExpired("dwg2dxf", 5))
+            with self.assertRaisesRegex(RuntimeError, "could not start"):
+                self.run_dwg(Path(folder), side_effect=FileNotFoundError())
+
+    def test_dwg_to_dxf_without_output_file_is_an_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(RuntimeError, "code 0"):
+                self.run_dwg(Path(folder), mock.Mock(returncode=0, stdout="", stderr=""), make_out=False)
+
+    def test_dwg2dxf_version_first_line_or_empty(self):
+        ok = mock.Mock(returncode=0, stdout="dwg2dxf 0.14\nmore\n", stderr="")
+        with mock.patch.object(engines.subprocess, "run", return_value=ok):
+            self.assertEqual(engines.dwg2dxf_version(), "dwg2dxf 0.14")
+        with mock.patch.object(engines.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertEqual(engines.dwg2dxf_version(), "")
+
+
 class OllamaTests(unittest.TestCase):
     def setUp(self):
         self.calls = []
