@@ -1,7 +1,8 @@
 """Pictures (PNG) of a drawing: one per sheet, one per title-block frame in the model, the
 overview of the model and, for a big model, a grid of fragments. White background, ezdxf drawing
-addon on matplotlib (backend Agg). A picture over its limits (objects, seconds) is not drawn: a
-row in review.md and a WARNING in stderr. Without matplotlib no pictures are made."""
+addon on matplotlib (backend Agg). The model is drawn once and its pictures are cut from that one
+figure by the axes limits. A picture over its limits (objects, seconds, seconds for all pictures) is
+not drawn: a row in review.md and a WARNING in stderr. Without matplotlib no pictures are made."""
 from __future__ import annotations
 
 import math
@@ -11,52 +12,70 @@ import time
 from pathlib import Path
 
 DPI = 150  # picture resolution
-SIDE = 20  # inches of the longer side of a picture: 3000 px at DPI
-MAX_OBJECTS = 30000  # objects in one picture; over it the picture is not drawn
+SIDE = 20  # inches of the longer side of a model picture: 3000 px at DPI
+MAX_PIXELS = 8000  # longer side of a sheet picture at most: over it the dpi is lowered, the paper is not cut
+MAX_OBJECTS = 30000  # objects in one picture before drawing; over it the picture is not drawn
+MAX_DRAWN = 150000  # entities drawn for one picture, blocks and viewports opened; over it it is stopped
 MAX_SECONDS = 60  # drawing time of one picture
+TOTAL_SECONDS = 120  # time for all pictures of one drawing; after it the rest is not drawn
 GRID_AFTER = 4000  # objects in the main part of the model over which fragments are drawn as well
 CELL_OBJECTS = 2000  # objects per fragment, about
 GRID_MAX = 4  # fragments per side at most
 PAD = 0.02  # margin of the overview, share of the main part's size
-STAMP_MM = 185  # width of a form 3 title block, mm of paper: the scale of a block stamp
-CORNER = (49, -35)  # right bottom corner of the frame from the caption «Стадия», mm of paper
-PAPER = {"0": (1189, 841), "1": (841, 594), "2": (594, 420), "3": (420, 297),
-         "4": (297, 210)}  # sizes of А0..А4, mm: width, height (landscape)
-FORMAT = re.compile(r"^\s*[АAаa]([0-4])(?:\s*[хxХX×]\s*(\d))?\s*"
-                    r"(?:\(\s*(\d+(?:[.,]\d+)?)\s*[хxХX×]\s*(\d+(?:[.,]\d+)?)\s*\))?\s*$")  # А1 (841х594), А3х3, А4
+STAMP_MM = 186  # width of a form 3 title block, mm of paper: the scale of a block stamp with no captions
+PAPER = {"1": (841, 594), "2": (594, 420), "3": (420, 297), "4": (297, 210),
+         "0": (1189, 841)}  # sizes of А0..А4, mm: width, height (landscape)
+FORMAT = re.compile(r"[аa]([0-4])(?!\d)(?:\s*[хx×]\s*(\d))?")  # А1, А3х3 (lower case)
+SIZE = re.compile(r"\(\s*(\d+(?:[.,]\d+)?)\s*[хx×]\s*(\d+(?:[.,]\d+)?)\s*\)")  # (841х594)
 
 
 class PictureTimeout(Exception):
     pass
 
 
+class PictureTooBig(Exception):
+    pass
+
+
+def turned(size, landscape):
+    """size with the longer side across (landscape) or up."""
+    low, high = sorted(size)
+    return (high, low) if landscape else (low, high)
+
+
 def paper_of(text):
-    """(width, height) in mm of a format such as «А1 (841х594)», «А3х3», «А4»; None when not read.
-    The size in brackets wins; А0..А3 lie flat, А4 stands; «АnхK» is the long side K times."""
-    m = FORMAT.match(text or "")
-    if not m:
+    """(width, height) in mm of a format such as «А1 (841х594)», «А3х3», «Формат А4 / Книжная»,
+    «Формат А4 / А4х3 (297х630)»; None when not read. The size in brackets wins over the letter;
+    А0..А3 lie flat, А4 stands; «АnхK» is the short side K times and lies flat (ГОСТ 2.301);
+    «Книжная» and «Альбомная» say how it lies."""
+    t = (text or "").lower()
+    found, size = list(FORMAT.finditer(t)), SIZE.search(t)
+    if not found and not size:
         return None
-    if m[3]:
-        return float(m[3].replace(",", ".")), float(m[4].replace(",", "."))
-    w, h = PAPER[m[1]]
-    if m[2]:
-        return w * int(m[2]), h
-    return (h, w) if m[1] == "4" else (w, h)
+    fmt = next((m for m in found if m[2]), found[0] if found else None)
+    k = int(fmt[2]) if fmt and fmt[2] else 0
+    if size:
+        dims = tuple(float(v.replace(",", ".")) for v in size.groups())
+    elif k:
+        dims = (PAPER[fmt[1]][1] * k, PAPER[fmt[1]][0])
+    else:
+        dims = PAPER[fmt[1]]
+    word = True if "альбомн" in t else False if "книжн" in t else None
+    if word is None:
+        word = True if k else None if size else fmt[1] != "4"
+    return dims if word is None else turned(dims, word)
 
 
 def frame_of(stamp):
     """Area of the model inside the frame of a model title block, [x0, y0, x1, y1]; None when the
-    format is not read. The corner: the caption «Стадия» + CORNER mm of paper (form 3), else the
-    right bottom corner of the block; the size: the format in mm of paper times the units per mm."""
+    format is not read. The frame ends at the right bottom corner of the block's box (for form 3
+    the one source, FORM3_BOX); the size: the format in mm of paper times the units per mm."""
     size = paper_of(stamp["fields"].get("формат"))
     box = stamp.get("box")
     if not size or not box:
         return None
-    u = stamp.get("unit")
-    corner = ((stamp["at"][0] + CORNER[0] * u, stamp["at"][1] + CORNER[1] * u) if u
-              else (box[2], box[1]))
-    u = u or (box[2] - box[0]) / STAMP_MM
-    return [corner[0] - size[0] * u, corner[1], corner[0], corner[1] + size[1] * u]
+    u = stamp.get("units_per_mm") or (box[2] - box[0]) / STAMP_MM
+    return [box[2] - size[0] * u, box[1], box[2], box[1] + size[1] * u]
 
 
 def meets(box, region):
@@ -69,34 +88,99 @@ def figsize(width, height):
     return max(width * k, 1), max(height * k, 1)
 
 
-def render(doc, layout, path, region, keep):
-    """Draws layout to path. region: [x0, y0, x1, y1] to show, None - as the layout is (a sheet).
-    keep: handles to draw, None - all. IMAGE (raster links to other disks) is never drawn."""
+def sheet_view(layout):
+    """Paper of a sheet: (limits [x0, y0, x1, y1] in paper units, inches [w, h]); None when it has none."""
+    (x0, y0), (x1, y1) = layout.get_paper_limits()
+    k = 1 if layout.dxf_layout.dxf.get("plot_paper_units", 1) == 0 else 1 / 25.4  # inches per paper unit
+    if x1 - x0 <= 0 or y1 - y0 <= 0:
+        return None
+    return [x0, y0, x1, y1], [(x1 - x0) * k, (y1 - y0) * k]
+
+
+class Canvas:
+    """A drawn figure; boxes: [(artist, box)] in data units, made when pictures are cut from it."""
+
+    def __init__(self, fig, ax):
+        self.fig, self.ax, self.boxes = fig, ax, None
+
+
+def artist_box(a):
+    """Bounding box [x0, y0, x1, y1] of an artist in data units; None when unknown (it is then always drawn)."""
+    from matplotlib.collections import Collection
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+    try:
+        if isinstance(a, Line2D):
+            box = a.get_path().get_extents()
+        elif isinstance(a, Patch):
+            box = a.get_path().get_extents(a.get_patch_transform())
+        elif isinstance(a, Collection):
+            box = a.get_datalim(a.axes.transData)
+        else:
+            return None
+    except Exception:  # an artist with no box is just always drawn
+        return None
+    values = [box.x0, box.y0, box.x1, box.y1]
+    return values if all(math.isfinite(v) for v in values) else None
+
+
+def show_only(canvas, region):
+    """Hides what lies off the region (with a margin for the line width): drawing the picture skips it."""
+    if canvas.boxes is None:
+        canvas.boxes = [(a, b) for a, b in ((a, artist_box(a)) for a in (*canvas.ax.lines, *canvas.ax.patches, *canvas.ax.collections)) if b]  # no spines, no axes frame
+    mx, my = (region[2] - region[0]) * 0.02, (region[3] - region[1]) * 0.02
+    wide = [region[0] - mx, region[1] - my, region[2] + mx, region[3] + my]
+    for artist, box in canvas.boxes:
+        artist.set_visible(meets(box, wide))
+
+
+def drawn(doc, layout, keep, until):
+    """Draws layout on a new figure and returns its Canvas. keep: handles of the top level
+    objects to draw, None - all. IMAGE (raster links to other disks) is never drawn, on any level."""
     from ezdxf.addons.drawing import Frontend, RenderContext
-    from ezdxf.addons.drawing.config import BackgroundPolicy, ColorPolicy, Configuration
+    from ezdxf.addons.drawing.config import BackgroundPolicy, ColorPolicy, Configuration, ImagePolicy
     from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
-    start = time.monotonic()
 
-    def want(e):
-        if time.monotonic() - start > MAX_SECONDS:
-            raise PictureTimeout
-        return e.dxftype() != "IMAGE" and (keep is None or e.dxf.handle in keep)
+    class Limited(Frontend):
+        """Every entity drawn, nested ones in blocks and viewports too, passes here: the limits hold."""
+        count = 0
 
-    size = (region[2] - region[0], region[3] - region[1]) if region else (
-        layout.dxf_layout.dxf.paper_width, layout.dxf_layout.dxf.paper_height)
-    fig = Figure(figsize=figsize(*size), dpi=DPI)
+        def draw_entity(self, entity, properties):
+            self.count += 1
+            if self.count > MAX_DRAWN:
+                raise PictureTooBig
+            if time.monotonic() > until:
+                raise PictureTimeout
+            super().draw_entity(entity, properties)
+
+    fig = Figure(figsize=(SIDE, SIDE), dpi=DPI)
     FigureCanvasAgg(fig)
     ax = fig.add_axes((0, 0, 1, 1))
-    config = Configuration(background_policy=BackgroundPolicy.WHITE, color_policy=ColorPolicy.COLOR)
-    Frontend(RenderContext(doc), MatplotlibBackend(ax), config).draw_layout(
-        layout, finalize=region is None, filter_func=want)
+    config = Configuration(background_policy=BackgroundPolicy.WHITE, color_policy=ColorPolicy.COLOR,
+                           image_policy=ImagePolicy.IGNORE)
+    Limited(RenderContext(doc), MatplotlibBackend(ax, adjust_figure=False), config).draw_layout(
+        layout, filter_func=None if keep is None else (lambda e: e.dxf.handle in keep))
+    return Canvas(fig, ax)
+
+
+def saved(canvas, path, region, inches, dpi=DPI, cull=False):
+    """Writes the drawn figure as it looks at region; cull: skip what lies off it (many pictures from one figure)."""
+    canvas.fig.set_size_inches(*inches)
     if region:
-        ax.set_aspect("equal", adjustable="box")  # the figure has the region's proportions
-        ax.set_xlim(region[0], region[2])
-        ax.set_ylim(region[1], region[3])
-    fig.savefig(path, dpi=DPI, facecolor="white")
+        canvas.ax.set_aspect("equal", adjustable="box")  # the figure has the region's proportions
+        canvas.ax.set_xlim(region[0], region[2])
+        canvas.ax.set_ylim(region[1], region[3])
+        if cull:
+            show_only(canvas, region)
+    canvas.fig.savefig(path, dpi=dpi, facecolor="white")
+
+
+def sheet_objects(sheet, records):
+    """Objects a sheet draws: its own and the model's ones inside its viewports."""
+    boxes = [v["model_box"] for v in sheet["viewports"] if v.get("model_box")]
+    return len(sheet["records"]) + sum(any(meets(r["box"], b) for b in boxes) for r in records)
 
 
 class Pictures:
@@ -106,27 +190,85 @@ class Pictures:
     def __init__(self, doc, out):
         self.doc, self.out = doc, Path(out)
         self.sheets, self.frames, self.model, self.problems = {}, {}, [], []
+        self.deadline, self.until, self.cut = time.monotonic() + TOTAL_SECONDS, 0, False
 
-    def draw(self, layout, name, page, where, region=None, records=()):
-        """One picture; its relative path, or None when over a limit or broken (a problem row, WARNING)."""
-        keep = None if region is None else {r["handle"] for r in records if meets(r["box"], region)}
-        n = len(records) if region is None else len(keep)
-        if n > MAX_OBJECTS:
-            return self.fail(page, where, f"объектов в картинке: {n}, предел {MAX_OBJECTS}")
+    def expired(self):
+        """True when the time for all pictures is over; the first time it is a row in review.md."""
+        if time.monotonic() < self.deadline:
+            return False
+        if not self.cut:
+            self.cut = True
+            self.fail("чертёж", "все картинки", f"общий предел {TOTAL_SECONDS} с на картинки чертежа: "
+                      "остальные не нарисованы", "time limit of all pictures")
+        return True
+
+    def guarded(self, page, where, fn):
+        """Result of fn(), or None when over a limit or broken (a problem row, WARNING)."""
+        if self.expired():
+            return None
+        self.until = min(time.monotonic() + MAX_SECONDS, self.deadline)
+        try:
+            return fn()
+        except PictureTimeout:
+            return None if self.expired() else self.fail(
+                page, where, f"картинка рисуется дольше {MAX_SECONDS} с", "time limit")
+        except PictureTooBig:
+            return self.fail(page, where, f"в картинке больше {MAX_DRAWN} нарисованных объектов "
+                             "(с блоками)", "drawn objects limit")
+        except Exception as exc:  # one broken picture must not cost the drawing: a row in review.md
+            return self.fail(page, where, f"картинка не нарисована: {type(exc).__name__}: {exc}", "error")
+
+    def fail(self, page, where, reason, kind):
+        """A picture not made: a row in review.md; stderr has the kind only, no text of the drawing."""
+        self.problems.append((page, where, reason))
+        print(f"WARNING: drawing picture not made: {kind}", file=sys.stderr, flush=True)
+        return None
+
+    def path(self, name):
         path = self.out / "images" / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            render(self.doc, layout, path, region, keep)
-        except PictureTimeout:
-            return self.fail(page, where, f"картинка рисуется дольше {MAX_SECONDS} с")
-        except Exception as exc:  # one broken picture must not cost the drawing: a row in review.md
-            return self.fail(page, where, f"картинка не нарисована: {type(exc).__name__}: {exc}")
-        return f"images/{name}"
+        return path
 
-    def fail(self, page, where, reason):
-        self.problems.append((page, where, reason))
-        print(f"WARNING: {page} {where}: {reason}", file=sys.stderr, flush=True)
-        return None
+    def sheet(self, layout, number, sheet, records):
+        """The picture of a whole sheet by its paper size; its relative path or None."""
+        page, where, name = f"лист «{sheet['name']}»", "весь лист", f"sheet-{number}.png"
+        n = sheet_objects(sheet, records)
+        if n > MAX_OBJECTS:
+            return self.fail(page, where, f"объектов в картинке: {n}, предел {MAX_OBJECTS}", "object limit")
+
+        def make():
+            view = sheet_view(layout)
+            canvas = drawn(self.doc, layout, None, self.until)
+            long_side = max(view[1]) if view else SIDE
+            saved(canvas, self.path(name), view and view[0], view[1] if view else (SIDE, SIDE),
+                  min(DPI, MAX_PIXELS / long_side))
+            return f"images/{name}"
+        return self.guarded(page, where, make)
+
+    def model_parts(self, records, parts):
+        """parts: [(file, where, region, put)] of the model. One drawing of the model serves all of them;
+        over the limit of objects each part is drawn by itself. put(path) gets each picture made."""
+        layout = self.doc.modelspace()
+        handles = [{r["handle"] for r in records if meets(r["box"], p[2])} for p in parts]
+        every = set().union(*handles) if parts else set()
+        groups = [(every, parts)] if len(every) <= MAX_OBJECTS else [(h, [p]) for h, p in zip(handles, parts)]
+        for keep, group in groups:
+            self.model_group(layout, keep, group)
+
+    def model_group(self, layout, keep, group):
+        where = group[0][1] if len(group) == 1 else "модель"
+        if len(keep) > MAX_OBJECTS:
+            return self.fail("модель", where, f"объектов в картинке: {len(keep)}, предел {MAX_OBJECTS}", "object limit")
+        canvas = self.guarded("модель", where, lambda: drawn(self.doc, layout, keep, self.until))
+        for name, where, region, put in (group if canvas else ()):
+            path = self.guarded("модель", where, lambda: self.cut_out(canvas, name, region, len(group) > 1))
+            if path:
+                put(path)
+
+    def cut_out(self, canvas, name, region, cull):
+        """One picture from the drawn model: the part at region."""
+        saved(canvas, self.path(name), region, figsize(region[2] - region[0], region[3] - region[1]), cull=cull)
+        return f"images/{name}"
 
 
 def padded(main):
@@ -146,56 +288,45 @@ def grid(main, count):
             for r in range(n) for c in range(n)]
 
 
-def draw_model(pics, doc, records, main):
-    """Overview and fragments of the main part of the model (objects far off it are not drawn)."""
+def model_pictures(pics, records, main):
+    """Parts of the overview and the fragments of the main part of the model (objects far off it are not drawn)."""
+    if not main:
+        return []
     inside = [r for r in records if meets(r["box"], main)]
-    layout = doc.modelspace()
-    overview = pics.draw(layout, "model.png", "модель", "обзор модели", padded(main), inside)
-    if overview:
-        pics.model.append(("Обзор модели", overview))
+    parts = [("model.png", "обзор модели", padded(main), lambda p: pics.model.append(("Обзор модели", p)))]
     for row, col, cell_box in grid(main, len(inside)):
-        if not any(meets(r["box"], cell_box) for r in inside):
-            continue
-        name = f"model-{row}-{col}.png"
-        path = pics.draw(layout, name, "модель", f"фрагмент {row}-{col}", cell_box, inside)
-        if path:
-            pics.model.append((f"Фрагмент: строка {row}, столбец {col}", path))
+        if any(meets(r["box"], cell_box) for r in inside):
+            parts.append((f"model-{row}-{col}.png", f"фрагмент {row}-{col}", cell_box,
+                          lambda p, row=row, col=col: pics.model.append((f"Фрагмент: строка {row}, столбец {col}", p))))
+    return parts
 
 
-def draw_sheets(pics, doc, sheets):
-    """A picture of each sheet with something on it; a sheet that shows many model title blocks
-    is a blank (its frames are the pictures) and is not drawn."""
-    for i, s in enumerate(sheets, 1):
-        if s["many"] or all(r["type"] == "VIEWPORT" and r.get("id") == 1 for r in s["records"]):
-            continue
-        path = pics.draw(doc.layouts.get(s["name"]), f"sheet-{i}.png", f"лист «{s['name']}»", "весь лист")
-        if path:
-            pics.sheets[s["name"]] = path
-
-
-def draw_frames(pics, doc, records, stamps):
-    """A picture of the frame of each model title block, by its format."""
+def frame_pictures(pics, stamps):
+    """Parts for the frame of each model title block, by its format; no format - a row, no picture."""
+    parts = []
     for i, m in enumerate(stamps, 1):
         region = frame_of(m)
         where = f"штамп {i}" + (f", лист {m['fields']['лист']}" if m["fields"].get("лист") else "")
-        if not region:
-            pics.fail("модель", where, f"формат не прочитан («{m['fields'].get('формат', '')}»): рамка без картинки")
-            continue
-        path = pics.draw(doc.modelspace(), f"frame-{i}.png", "модель", where, region, records)
-        if path:
-            pics.frames[i] = path
+        if region:
+            parts.append((f"frame-{i}.png", where, region, lambda p, i=i: pics.frames.__setitem__(i, p)))
+        else:
+            pics.fail("модель", where, f"формат не прочитан («{m['fields'].get('формат', '')}»): рамка без картинки",
+                      "format not read")
+    return parts
 
 
 def make(doc, out, records, sheets, stamps, main):
-    """All pictures of a drawing. main: box of the main part of the model, None when it has no boxes."""
+    """All pictures of a drawing. sheets: [(tab number, sheet)] to draw; main: box of the main part
+    of the model, None when it has no boxes."""
     pics = Pictures(doc, out)
     try:
         import matplotlib  # noqa: F401
     except ImportError:
         print("WARNING: matplotlib is not installed, no pictures of the drawing", file=sys.stderr, flush=True)
         return pics
-    draw_sheets(pics, doc, sheets)
-    draw_frames(pics, doc, records, stamps)
-    if main:
-        draw_model(pics, doc, records, main)
+    for number, s in sheets:
+        path = pics.sheet(doc.layouts.get(s["name"]), number, s, records)
+        if path:
+            pics.sheets[s["name"]] = path
+    pics.model_parts(records, frame_pictures(pics, stamps) + model_pictures(pics, records, main))
     return pics

@@ -479,7 +479,7 @@ def stamp_at(head, found):
     if not any(fields.values()):
         return None
     return {"source": "подписи граф (ГОСТ Р 21.101, форма 3)", "box": [round(v, 3) for v in box],
-            "at": [sx, sy], "unit": u, "fields": {k: v for k, v in fields.items() if v}}
+            "at": [sx, sy], "units_per_mm": round(u, 6), "fields": {k: v for k, v in fields.items() if v}}
 
 
 def merged(block, by_labels):
@@ -488,7 +488,7 @@ def merged(block, by_labels):
     fields = {**by_labels["fields"], **block["fields"]}
     block["fields"] = {k: fields[k] for k in FIELDS_RU if k in fields}
     block["at"] = by_labels["at"]
-    block["unit"] = by_labels["unit"]
+    block["units_per_mm"] = by_labels["units_per_mm"]
 
 
 def find_stamps(records, found):
@@ -542,6 +542,22 @@ def sheet_of(layout):
 def empty(sheet):
     """True when nothing but the sheet's own viewport lies on it."""
     return all(r["type"] == "VIEWPORT" and r.get("id") == MAIN_VIEWPORT for r in sheet["records"])
+
+
+def drawn(sheet):
+    """True when a picture of the sheet is made: it has something on it and does not show many title
+    blocks of the model (those are pictures of their frames)."""
+    return not sheet["many"] and not empty(sheet)
+
+
+def attach_images(sheets, stamps, pictures):
+    """The path of each picture next to what it shows: a sheet, a title block of the model."""
+    for s in sheets:
+        if s["name"] in pictures.sheets:
+            s["image"] = pictures.sheets[s["name"]]
+    for i, m in enumerate(stamps, 1):
+        if i in pictures.frames:
+            m["image"] = pictures.frames[i]
 
 
 def sheets_of(doc, model_stamps):
@@ -880,7 +896,8 @@ def image_doubts(pictures):
 def sheet_report(s):
     return {"name": s["name"], "paper": s["paper"], "objects": len(s["records"]),
             "counts": dict(collections.Counter(r["type"] for r in s["records"])),
-            "viewports": s["viewports"], "stamp": s["stamp"], "many_stamps": s["many"]}
+            "viewports": s["viewports"], "stamp": s["stamp"], "many_stamps": s["many"],
+            **({"image": s["image"]} if s.get("image") else {})}
 
 
 def write_out(out, name, md, doubts, records, report):
@@ -915,7 +932,9 @@ def convert(path, out, name=None, source=None):
     found = texts(records)
     model_stamps = by_number(find_stamps(records, found))
     sheets = sheets_of(doc, model_stamps)
-    pictures = drawing_images.make(doc, out, records, sheets, model_stamps, main_box(records))
+    pictures = drawing_images.make(doc, out, records, [(i, s) for i, s in enumerate(sheets, 1) if drawn(s)],
+                                   model_stamps, main_box(records))
+    attach_images(sheets, model_stamps, pictures)
     doubts = (doubts_of(doc, auditor, records, found) + note_doubts(notes)
               + sheet_doubts(sheets, model_stamps) + image_doubts(pictures))
     h, layer_rows = header(doc, notes, records), layers(doc, records)
@@ -928,7 +947,6 @@ def convert(path, out, name=None, source=None):
               "counts": dict(collections.Counter(r["type"] for r in records)),
               "texts": len(found), "levels": sum(is_level(t["text"]) for t in found),
               "sheets": [sheet_report(s) for s in sheets], "model_stamps": model_stamps,
-              "images": [p for _, p in pictures.model] + list(pictures.sheets.values())
-              + list(pictures.frames.values()), "review": doubts}
+              "model_images": [p for _, p in pictures.model], "review": doubts}
     write_out(Path(out), name, md, doubts, records + [r for s in sheets for r in s["records"]], report)
     return report
