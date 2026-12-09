@@ -332,7 +332,7 @@ class DrawingTests(unittest.TestCase):
 
     # --- sheets, viewports, the title block (docs-rentgen-gis.5) ---
 
-    def form3(self, space, sx, sy, u=1.0, code="12-34-ГП", sheet="2", sheets="5"):
+    def form3(self, space, sx, sy, u=1.0, code="12-34-ГП", sheet="2", sheets="5", captions=3):
         """A title block of ГОСТ Р 21.101 form 3 as plain TEXT, u units per mm, by the caption «Стадия»
         at sx, sy: captions and values where the real drawings have them (dx, dy in mm)."""
         def put(text, dx, dy, h=2.5):
@@ -341,7 +341,7 @@ class DrawingTests(unittest.TestCase):
             put(text, dx, 5)
         put("Разраб.", -135, -4.4)
         put("Петров", -113, -4.4)
-        for dx, text in ((0, "Стадия"), (16.6, "Лист"), (32.5, "Листов")):
+        for dx, text in ((0, "Стадия"), (16.6, "Лист"), (32.5, "Листов"))[:captions]:
             put(text, dx, 0)
         for dx, text in ((4.7, "П"), (19, sheet), (33.5, sheets)):
             if text:
@@ -453,9 +453,54 @@ class DrawingTests(unittest.TestCase):
         self.assertIsNone(stamps["3"])  # nothing inside its view: not found, not the nearest one
         rows = [(d["page"], d["reason"]) for d in report["review"] if d["kind"] == "stamp"]
         self.assertIn(("лист «3»", rows[0][1]), rows)
-        self.assertEqual(sum("не сопоставлен" in r for _, r in rows), 1)  # only the frame «ДР»
+        self.assertIn(("модель", "штампов в модели: 1, к листам не привязаны"), rows)  # only the frame «ДР»
         self.assertIn("12-34-ДР", review)
         self.assertEqual(len(report["model_stamps"]), 3)
+
+    def test_blank_sheets_showing_the_whole_model_get_no_stamp(self):
+        u = 100
+        frames = ((E + 2_000 * u, "КОД-3", "3"), (E, "КОД-1", "1"), (E + 1_000 * u, "КОД-2", "2"))
+        def fill(doc, msp):
+            for x, code, number in frames:
+                self.form3(msp, x, N, u, code=code, sheet=number, sheets="3")
+            for name in ("Лист1", "Лист2"):  # blank tabs: both look at the whole model
+                self.sheet(doc, name).add_viewport(center=(420, 297), size=(191534, 143650.5),
+                                                  view_center_point=(E + 1_000 * u, N), view_height=3_000 * u)
+        report, md, review, _ = self.run_convert(self.build(fill))
+        self.assertEqual([s["stamp"] for s in report["sheets"] if s["name"].startswith("Лист")], [None, None])
+        self.assertEqual([m["fields"]["шифр"] for m in report["model_stamps"]], ["КОД-1", "КОД-2", "КОД-3"])
+        for m in report["model_stamps"]:  # every frame is a sheet of this drawing: all its fields
+            self.assertEqual((m["fields"]["стадия"], m["fields"]["листов"]), ("П", "3"))
+            self.assertNotIn("sheet", m)
+        rows = [d["reason"] for d in report["review"] if d["kind"] == "stamp"]
+        self.assertEqual(rows, ["листы Лист1, Лист2: видовой экран показывает несколько штампов модели — "
+                                "штамп не сопоставлен", "штампов в модели: 3, к листам не привязаны"])
+        self.assertIn("несколько штампов модели", self.stamp_rows(md, "Лист1"))
+
+    def test_block_attributes_by_form3_graph_numbers(self):
+        tags = {"ГРАФА_1Ф3": "12-34-ОВ", "ГРАФА_2Ф3": "Котельная", "ГРАФА_3Ф3": "Отопление",
+                "ГРАФА_4Ф3": "План", "ГРАФА_5Ф3": "Схема", "ГРАФА_6Ф3": "Р", "ГРАФА_7Ф3": "2",
+                "ГРАФА_8Ф3": "4", "графа_1ф5": "ЧУЖОЙ", "ФОРМАТ": "А2"}
+        def fill(doc, msp):
+            block = doc.blocks.new("ШТАМП_Ф3")
+            for i, tag in enumerate(tags):
+                block.add_attdef(tag, (0, i * 5))
+            self.sheet(doc, "1", (420, 297)).add_blockref("ШТАМП_Ф3", (230, 5)).add_auto_attribs(tags)
+        report, _, _, _ = self.run_convert(self.build(fill))
+        self.assertEqual(report["sheets"][-1]["stamp"]["fields"],
+                         {"шифр": "12-34-ОВ", "объект": "Котельная", "раздел": "Отопление", "название": "План",
+                          "стадия": "Р", "лист": "2", "листов": "4", "формат": "А2"})  # form 5 and graph 5: none
+
+    def test_scale_never_from_listov_of_a_neighbour_frame(self):
+        u = 100
+        def fill(doc, msp):
+            self.form3(msp, E, N, u, code="12-34-ВК", sheet="1", captions=2)  # no caption «Листов»
+            self.form3(msp, E + 841 * u, N, u, code="КОД-Б", sheet="2")  # the next frame on the same row
+            self.look_at(self.sheet(doc, "1"), E - 100 * u, N + 100 * u, u)
+        report, _, _, _ = self.run_convert(self.build(fill))
+        stamp = report["sheets"][-1]["stamp"]
+        self.assertEqual((stamp["fields"]["шифр"], stamp["fields"]["лист"]), ("12-34-ВК", "1"))
+        self.assertEqual(len(report["model_stamps"]), 2)
 
     def test_stamp_of_plain_texts_inside_a_block_keeps_every_field(self):
         def fill(doc, msp):

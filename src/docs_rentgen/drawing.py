@@ -42,7 +42,11 @@ FORM3 = {"шифр": (-15, 24, 20), "объект": (-12, 11, 3), "раздел"
          "стадия": (4.7, -4.4, 3), "лист": (19, -4.4, 3), "листов": (33.5, -4.4, 3),
          "формат": (18, -30, 3)}  # form 3: value's insertion point from the caption «Стадия», mm (dx, dy, ±x)
 FORM3_DY = 2  # ± mm of paper around a value's row
-FORM3_ROW = (("листов", 32.5), ("лист", 16.6))  # captions on the row of «Стадия»: mm to the right of it
+FORM3_ROW = {"листов": 32.5, "лист": 16.6}  # captions on the row of «Стадия»: mm to the right of it
+FORM3_REACH = 40  # mm of paper right of «Стадия» where the captions of its own row end
+GRAPH = re.compile(r"графа_(\d+)ф(\d+)", re.I)  # СПДС attribute tag ГРАФА_<graph>Ф<form>
+FORM3_GRAPHS = {1: "шифр", 2: "объект", 3: "раздел", 4: "название", 6: "стадия", 7: "лист",
+                8: "листов"}  # graphs of form 3 (ГОСТ Р 21.101) -> field; 9 (organisation) is no field
 FORM3_BOX = (-137, -36, 49, 28)  # the title block around «Стадия», mm: left, bottom, right, top
 FORMAT_WORD = re.compile(r"^\s*формат\s*:?\s*", re.I)  # «Формат А1» -> «А1»
 LABELS = {"изм", "колуч", "лист", "№док", "подп", "дата", "стадия", "листов", "разраб", "пров",
@@ -387,6 +391,11 @@ def label(text):
 
 
 def field_of(tag):
+    """The field of an attribute tag: ГРАФА_<n>Ф3 by its graph number (other forms: none), else by
+    a part of the tag."""
+    graph = GRAPH.fullmatch(tag.strip())
+    if graph:
+        return FORM3_GRAPHS.get(int(graph[1])) if graph[2] == "3" else None
     low = tag.lower()
     return next((field for part, field in STAMP_TAGS if part in low), None)
 
@@ -407,15 +416,17 @@ def block_stamps(records):
 
 
 def unit_of(head, found):
-    """Drawing units per paper millimetre: the distance from «Стадия» to «Листов» (else «Лист»)
-    to the right of it on its very row (|dy| under 1 mm); None when there is neither."""
+    """Drawing units per paper millimetre by the captions «Лист» and «Листов» right of «Стадия» on
+    its very row (|dy| under 1 mm): the nearest gives a first scale, the farthest within FORM3_REACH
+    mm of it the scale; «Листов» of a neighbour frame is never taken. None when there is neither."""
     sx, sy = head["xy"]
-    for name, mm in FORM3_ROW:
-        dx = [t["xy"][0] - sx for t in found if label(t["text"]) == name and t["xy"][0] > sx
-              and abs(t["xy"][1] - sy) < (t["xy"][0] - sx) / mm]
-        if dx:
-            return min(dx) / mm
-    return None
+    row = sorted((t["xy"][0] - sx, FORM3_ROW[label(t["text"])]) for t in found
+                 if label(t["text"]) in FORM3_ROW and t["xy"][0] > sx
+                 and abs(t["xy"][1] - sy) * FORM3_ROW[label(t["text"])] < t["xy"][0] - sx)
+    if not row:
+        return None
+    first = row[0][0] / row[0][1]
+    return [dx / mm for dx, mm in row if dx <= FORM3_REACH * first][-1]
 
 
 def value_at(inside, name, sx, sy, u):
@@ -469,19 +480,28 @@ def find_stamps(records, found):
     return stamps
 
 
-def seen(viewports, model_stamps, name):
-    """The model title block a sheet shows: its point («Стадия») inside the model box of one of the
-    sheet's viewports, the one nearest to the box's lower right corner; None when none is inside.
-    Marks it with the sheet's name."""
-    for vp in viewports:
-        box = vp["model_box"]
-        hits = [m for m in model_stamps if box and within(m["at"], box)]
-        if hits:
-            best = min(hits, key=lambda m: math.dist(m["at"], (box[2], box[1])))
-            best["sheet"] = ", ".join(filter(None, (best.get("sheet"), name)))
-            return {"source": f"в модели, через видовой экран ({best['source']})",
-                    "box": best["box"], "fields": best["fields"]}
-    return None
+def seen(sheet, model_stamps):
+    """The model title block a sheet shows: the only one whose point («Стадия») is inside the model
+    box of one of the sheet's viewports; marks it with the sheet's name. A viewport that shows more
+    than one is a blank sheet looking at the whole model (its sheets were printed from the model):
+    it gives none and sets the sheet's "many". None when no viewport shows exactly one."""
+    views = [[m for m in model_stamps if vp["model_box"] and within(m["at"], vp["model_box"])]
+             for vp in sheet["viewports"]]
+    one = next((hits[0] for hits in views if len(hits) == 1), None)
+    sheet["many"] = not one and any(len(hits) > 1 for hits in views)
+    if not one:
+        return None
+    one["sheet"] = ", ".join(filter(None, (one.get("sheet"), sheet["name"])))
+    return {"source": f"в модели, через видовой экран ({one['source']})", "box": one["box"],
+            "fields": one["fields"]}
+
+
+def by_number(stamps):
+    """Model title blocks by their sheet number; ones with no number after them, in drawing order."""
+    def key(m):
+        number = re.match(r"\d+", m["fields"].get("лист", ""))
+        return (0, int(number[0])) if number else (1, 0)
+    return sorted(stamps, key=key)
 
 
 def sheet_of(layout):
@@ -504,7 +524,8 @@ def sheets_of(doc, model_stamps):
               if not l.is_modelspace]
     for s in sheets:
         own = find_stamps(s["records"], s["texts"])
-        s["stamp"] = own[0] if own else seen(s["viewports"], model_stamps, s["name"])
+        s["many"] = False
+        s["stamp"] = own[0] if own else seen(s, model_stamps)
     return sheets
 
 
@@ -580,15 +601,22 @@ def doubts_of(doc, auditor, records, found):
 
 
 def sheet_doubts(sheets, model_stamps):
-    """Doubts of the sheets: their objects, a sheet with no title block, model title blocks no
-    sheet shows (only when the file has sheets)."""
+    """Doubts of the sheets: their objects, a sheet with no title block; one row for all sheets
+    whose viewport shows several model title blocks and one for the model title blocks no sheet
+    shows (only when the file has sheets)."""
     rows = [d for s in sheets for d in object_doubts(s["records"], s["texts"], SHEET_MARK.format(s["name"]))]
     rows += [doubt("stamp", "весь лист", "штамп не найден: ни блока с атрибутами, ни подписей граф "
                    "на листе или в модели через его видовой экран", page=SHEET_MARK.format(s["name"]))
-             for s in sheets if not s["stamp"] and not empty(s)]
-    if sheets:
-        rows += [doubt("stamp", box_md(m["box"]), "штамп в модели не сопоставлен с листом",
-                       {"шифр": m["fields"].get("шифр", "")}) for m in model_stamps if "sheet" not in m]
+             for s in sheets if not s["stamp"] and not s["many"] and not empty(s)]
+    many = [s["name"] for s in sheets if s["many"]]
+    if many:
+        rows.append(doubt("stamp", "весь файл", f"листы {', '.join(many)}: видовой экран показывает "
+                          "несколько штампов модели — штамп не сопоставлен"))
+    loose = [m for m in model_stamps if "sheet" not in m]
+    if sheets and loose:
+        codes = ", ".join(dict.fromkeys(m["fields"].get("шифр", "") for m in loose if m["fields"].get("шифр")))
+        rows.append(doubt("stamp", "весь файл", f"штампов в модели: {len(loose)}, к листам не привязаны",
+                          {"шифр": codes} if codes else None))
     return rows
 
 
@@ -739,8 +767,11 @@ def num(v):
     return str(int(v)) if float(v).is_integer() else str(round(v, 3))
 
 
-def stamp_md(stamp):
+def stamp_md(stamp, many=False):
     out = ["### Штамп", ""]
+    if many:
+        return out + ["Видовой экран показывает несколько штампов модели — штамп не сопоставлен, "
+                      "все они в разделе «Штампы в модели».", ""]
     if not stamp:
         return out + ["Штамп не найден.", ""]
     return out + [f"Откуда: {stamp['source']}.", "", "| Поле | Значение |", "|---|---|"] + [
@@ -768,7 +799,7 @@ def sheet_md(s):
            f"{len(s['records'])}" + (f" ({kinds})" if kinds else "") + ".", ""]
     if empty(s):
         return out + ["Лист пуст.", ""]
-    return (out + stamp_md(s["stamp"]) + viewports_md(s["viewports"])
+    return (out + stamp_md(s["stamp"], s["many"]) + viewports_md(s["viewports"])
             + texts_md("Тексты", s["texts"], "###") + inserts_md(s["records"], "###"))
 
 
@@ -785,7 +816,7 @@ def model_stamps_md(stamps):
 def sheet_report(s):
     return {"name": s["name"], "paper": s["paper"], "objects": len(s["records"]),
             "counts": dict(collections.Counter(r["type"] for r in s["records"])),
-            "viewports": s["viewports"], "stamp": s["stamp"]}
+            "viewports": s["viewports"], "stamp": s["stamp"], "many_stamps": s["many"]}
 
 
 def write_out(out, name, md, doubts, records, report):
@@ -818,7 +849,7 @@ def convert(path, out, name=None, source=None):
     doc, auditor, notes = load(path)
     records = place(doc.modelspace(), SPACE)
     found = texts(records)
-    model_stamps = find_stamps(records, found)
+    model_stamps = by_number(find_stamps(records, found))
     sheets = sheets_of(doc, model_stamps)
     doubts = (doubts_of(doc, auditor, records, found) + note_doubts(notes)
               + sheet_doubts(sheets, model_stamps))
