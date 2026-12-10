@@ -55,6 +55,13 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       transformers==5.25.0 \
       "vllm @ ${VLLM_WHEEL}"
 
+# Fonts for the texts of drawing pictures (ezdxf): with none every text in a font of its own
+# (MTEXT with inline codes, say) fails the whole picture. Both have Cyrillic; DejaVuSans and
+# LiberationSans are on ezdxf's list of fallback fonts.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends fonts-dejavu-core fonts-liberation \
+ && rm -rf /var/lib/apt/lists/*
+
 # docs_rentgen in a second venv, with the optional group "service" (the HTTP API).
 COPY pyproject.toml README.md LICENSE /src/docs-rentgen/
 COPY src /src/docs-rentgen/src
@@ -62,6 +69,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv venv --python 3.12 /opt/rentgen \
  && uv pip install --python /opt/rentgen/bin/python "/src/docs-rentgen[service]" \
  && rm -rf /src
+
+# Build check: ezdxf finds a fallback font with Cyrillic. Its font cache is written at run time to
+# XDG_CACHE_HOME (the models volume); a cache there that lists no font is rebuilt by fonts_ready().
+RUN /opt/rentgen/bin/python -c "import sys; from docs_rentgen.drawing_images import fonts_ready; sys.exit(0 if fonts_ready() else 'no font with Cyrillic for ezdxf')" \
+ && rm -rf /root/.cache/ezdxf
 
 # Non-root user; /data and /models are created here so that fresh named
 # volumes take this owner.
