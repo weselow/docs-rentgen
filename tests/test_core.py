@@ -1841,6 +1841,45 @@ class MainTests(unittest.TestCase):
         self.assertIn("--mineru-zip", err)
 
 
+class WaitJobTests(unittest.TestCase):
+    """wait_job prints a line for each new state and, while running, for each new progress."""
+
+    def wait(self, *states):
+        first, rest = states[0], list(states[1:])
+        client = mock.Mock()
+        client.state.side_effect = rest
+        out = io.StringIO()
+        with mock.patch.object(core, "POLL_S", 0), contextlib.redirect_stdout(out):
+            job = core.wait_job(client, first)
+        self.assertEqual(job, states[-1])
+        return out.getvalue().splitlines()
+
+    def test_progress_is_printed_when_it_changes(self):
+        run = {"id": JOB, "state": "running"}
+        lines = self.wait(
+            {"id": JOB, "state": "queued", "position": 1}, run,
+            {**run, "progress": {"stage": "mineru", "files": 2, "pages": 9, "name": "скан.pdf",
+                                 "at": "2026-12-10T09:00:00Z"}},
+            {**run, "progress": {"stage": "mineru", "files": 2, "pages": 9, "name": "скан.pdf",
+                                 "at": "2026-12-10T09:00:05Z"}},   # only the time moved: no line
+            {**run, "progress": {"stage": "blocks", "file": 1, "files": 2, "page": 3, "pages": 9,
+                                 "blocks_done": 4, "blocks": 10, "name": "скан.pdf"}},
+            {**run, "progress": "not a dict"},
+            {"id": JOB, "state": "done"})
+        self.assertEqual(lines, [
+            f"Задание {JOB}: в очереди, место 1",
+            f"Задание {JOB}: в работе",
+            f"Задание {JOB}: в работе · MinerU · 2 файла, 9 стр.",
+            f"Задание {JOB}: в работе · чтение блоков 4 из 10 · файл 1 из 2 · стр. 3 из 9",
+            f"Задание {JOB}: в работе",
+            f"Задание {JOB}: готово"])
+        self.assertNotIn("скан", "\n".join(lines))   # the name of a file is never printed
+
+    def test_where_skips_unsound_keys(self):
+        self.assertEqual(core.where({"stage": "merge", "file": 0, "page": "3", "blocks": 5,
+                                     "blocks_done": -1}), ["сборка"])
+        self.assertEqual(core.where({"stage": "нечто", "blocks_done": 2, "blocks": 5}), ["блоки 2 из 5"])
+
 class SetupTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())

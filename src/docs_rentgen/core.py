@@ -53,6 +53,7 @@ POLL_FAILS = 3  # state requests without an answer in a row: the service is gone
 TIMEOUT_S = 60  # s per request: to connect, and for every piece of the answer
 STATE_RU = {"queued": "в очереди", "running": "в работе", "done": "готово",
             "failed": "ошибка", "deleted": "удалено"}  # the states of docs/SERVICE.md
+STAGES = {"mineru": "MinerU", "blocks": "чтение блоков", "merge": "сборка"}  # Progress stage -> words
 VL_MAX_SIDE = 2000  # office pictures are halved to this long side (an A4 block at 240 dpi is ~1950 px)
 VL_BELOW = 0.85  # PaddleOCR-VL re-reads a scan block whose weakest RapidOCR line is below this
 VERSION = 1
@@ -242,13 +243,13 @@ def serve(args, key):
 
 def wait_job(client, job):
     """Waits for the job to end and returns it, printing each new state, the place in the
-    queue included. A look that gets no answer is tried again after POLL_S with a WARNING;
+    queue and the progress of a running job included. A look that gets no answer is tried again after POLL_S with a WARNING;
     POLL_FAILS of them in a row end the wait."""
     shown, failures = None, 0
     while True:
-        if (mark := (job["state"], job.get("position"))) != shown:
-            print(f"Задание {job['id']}: {state_ru(job)}", flush=True)
-            shown = mark
+        if (line := f"Задание {job['id']}: {state_ru(job)}") != shown:
+            print(line, flush=True)
+            shown = line
         if job["state"] not in ("queued", "running"):
             return job
         time.sleep(POLL_S)
@@ -265,9 +266,61 @@ def wait_job(client, job):
 
 
 def state_ru(job):
-    """«в очереди, место 2», «в работе», «готово»: the state of a job in words."""
+    """«в очереди, место 2», «в работе · MinerU · 2 файла, 9 стр.», «готово»: the state of a job
+    in words, with the progress of a running one (docs/SERVICE.md) but never its file's name."""
     text = STATE_RU.get(job["state"], job["state"])
-    return f"{text}, место {job['position']}" if job.get("position") is not None else text
+    if job.get("position") is not None:
+        return f"{text}, место {job['position']}"
+    progress = job.get("progress")
+    if job["state"] == "running" and isinstance(progress, dict):
+        return " · ".join([text, *where(progress)])
+    return text
+
+
+def plural(n, one, few, many):
+    """1 страница, 2 страницы, 5 страниц."""
+    if n % 10 == 1 and n % 100 != 11:
+        return f"{n} {one}"
+    return f"{n} {few}" if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else f"{n} {many}"
+
+
+def count(progress, key, least=1):
+    """An int of progress not below least, or None: an old or foreign row may hold anything."""
+    value = progress.get(key)
+    return value if type(value) is int and value >= least else None
+
+
+def of(k, n):
+    """2 из 3, or 2 alone when the total is unknown."""
+    return f"{k} из {n}" if n else str(k)
+
+
+def file_part(progress, stage):
+    """[файл 2 из 3]; on the stage of MinerU, one call for all the files: [их число, страницы]."""
+    file, files, pages = count(progress, "file"), count(progress, "files"), count(progress, "pages")
+    if file:
+        return ["файл " + of(file, files)]
+    if stage == "mineru" and files:
+        return [plural(files, "файл", "файла", "файлов") + (f", {pages} стр." if pages else "")]
+    return []
+
+
+def where(progress):
+    """The parts of a progress line before its age: the stage, the file, the page, the blocks.
+    Each is said only when its keys are sound; the name of the file never."""
+    stage = progress.get("stage")
+    word = STAGES.get(stage) if isinstance(stage, str) else None
+    page, pages = count(progress, "page"), count(progress, "pages")
+    done, blocks = count(progress, "blocks_done", 0), count(progress, "blocks")
+    parts = file_part(progress, stage)
+    if page:
+        parts.append("стр. " + of(page, pages))
+    if done is not None and blocks:
+        if stage == "blocks" and word:
+            word += " " + of(done, blocks)  # чтение блоков 120 из 300
+        else:
+            parts.append("блоки " + of(done, blocks))
+    return [word] + parts if word else parts
 
 
 def job_error(job):
