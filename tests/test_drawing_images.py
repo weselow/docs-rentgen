@@ -524,8 +524,12 @@ class ImageTests(unittest.TestCase):
                 "height": 5, "halign": 5, "valign": 0, "align_point": (-59.5, 50)})
         def block_text(msp):  # the same MTEXT inside a block: the box of the reference is the line at the block origin
             msp.add_blockref("ТЕКСТ", (-70, 50))
+        def indent(msp):  # a left indent of the paragraph moves the letters right of the box (width 20) into the view
+            msp.add_mtext("\\pxl30;ABCDEFGH", dxfattribs={"insert": (-80, 50), "char_height": 2.5, "width": 20})
+        def long_word(msp):  # a word longer than the width is drawn on one line past it, into the view
+            msp.add_mtext("A" * 34, dxfattribs={"insert": (-80, 50), "char_height": 2.5, "width": 20})
         for name, add in (("inline height", inline_height), ("fit", fit), ("attribute", attribute),
-                          ("block text", block_text)):
+                          ("block text", block_text), ("paragraph indent", indent), ("long word", long_word)):
             with self.subTest(name):
                 doc, layout = self.viewport_sheet(0)
                 doc.blocks.new("ПУСТОЙ")
@@ -542,6 +546,8 @@ class ImageTests(unittest.TestCase):
         doc.modelspace().add_mtext("Труба", dxfattribs={"insert": (10000, 50), "char_height": 2.5})
         doc.modelspace().add_text("Колодец", height=5, dxfattribs={"insert": (10000, 70)})
         doc.modelspace().add_mtext("\\A1;\\C1;\\pxqc;Труба", dxfattribs={"insert": (10000, 90), "char_height": 2.5})  # codes that keep the size
+        doc.modelspace().add_mtext("\\pxql,sm3;Труба Колодец", dxfattribs={"insert": (10000, 110), "char_height": 2.5,
+                                                                        "width": 30})  # alignment, spacing, words within the width
         with mock.patch.object(drawing_images, "tamed", wraps=drawing_images.tamed) as through:
             drawing_images.drawn(doc, layout, None, time.monotonic() + 60)
         self.assertNotIn("MTEXT", [c.args[0].dxftype() for c in through.call_args_list])  # its box is sound
@@ -568,9 +574,9 @@ class ImageTests(unittest.TestCase):
             plan.add_blockref("ДАЛЕКО", (i, 0))
         doc.modelspace().add_blockref("ПЛАН", (10000, 0))
         ticks = itertools.count(0, 0.001)  # a fake clock: every look at it is 1 ms later
-        parts = mock.Mock(wraps=drawing_images.disassemble.make_primitive)
+        parts = mock.Mock(wraps=ezdxf.disassemble.make_primitive)  # ezdxf's own count of boxes goes through it too
         with mock.patch.object(drawing_images, "time", types.SimpleNamespace(monotonic=lambda: next(ticks))), \
-                mock.patch.object(drawing_images.disassemble, "make_primitive", parts):
+                mock.patch("ezdxf.disassemble.make_primitive", parts):
             with self.assertRaises(drawing_images.PictureTimeout):
                 drawing_images.drawn(doc, layout, None, 0.1)
         self.assertLess(parts.call_count, 500)  # stopped at about 100 parts of the reference, not after all 2000

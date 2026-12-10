@@ -199,6 +199,9 @@ MIN_LINE_PIXELS = 1.5  # a line is not thinner than this many pixels of the pict
 VIEWPORT_OFF = 0x20000  # flag of a VIEWPORT switched off in CAD (VSF_VIEWPORT_OFF of the DXF reference)
 MAIN_VIEWPORT = 1  # id of the viewport that shows the sheet itself, not the model
 INLINE_CODE = re.compile(r"\\[HWTQSXNfF]")  # MTEXT codes that change the size of letters or lines: height, width, tracking, slant, stack, break, column, font
+PARAGRAPH = re.compile(r"\\p([^;]*);")  # MTEXT paragraph code: \pxi-3,l3,t4; - its items after an optional x
+SHIFTING = "ilt"  # items of a paragraph code that move the text off its box: first line indent, left indent, tabs
+LETTER_WIDTH = 1.0  # width of a letter at most, share of the character height: a word wider than the MTEXT is drawn past it
 
 
 def mtext_fixed(entity):
@@ -309,12 +312,26 @@ def unboxed(entity):
     a text tamed() replaces or with an embedded MTEXT."""
     kind = entity.dxftype()
     if kind == "MTEXT":
-        return bool(INLINE_CODE.search(entity.text))
+        return bool(INLINE_CODE.search(entity.text)) or shifted(entity.text) or overlong(entity)
     if kind in ("TEXT", "ATTRIB", "ATTDEF"):
         if kind != "TEXT" and entity.has_embedded_mtext_entity:
             return True
         return entity.dxf.get("halign", 0) in (3, 5) and fit_fixed(entity) is not entity  # what tamed() replaces
     return False
+
+
+def shifted(text):
+    """True when an MTEXT text has a paragraph code with an indent or tabs (alignment and spacing keep the box)."""
+    return any(item[:1] in SHIFTING for code in PARAGRAPH.findall(text)
+               for item in code.removeprefix("x").split(","))
+
+
+def overlong(mtext):
+    """True when a word of an MTEXT with a width may be wider than it: ezdxf draws it on one line past the width,
+    its fast box ends at the width."""
+    width = mtext.dxf.get("width", 0)
+    words = mtext.plain_text(split=False).split()
+    return width > 0 and bool(words) and max(map(len, words)) * mtext.dxf.char_height * LETTER_WIDTH > width
 
 
 def box_of(entity, until):
