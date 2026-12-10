@@ -197,16 +197,27 @@ class OllamaVL:
                     print(f"WARNING: Ollama block {key} failed: {reason}", file=sys.stderr)
         return key, None, False, False
 
-    def read(self, crops: dict[str, bytes]) -> dict[str, str | None]:
+    def read(self, crops: dict[str, bytes], done=None) -> dict[str, str | None]:
         """Retry each failed crop once; missing keys retain RapidOCR in Merger; a cut answer
-        comes back as None (Merger keeps RapidOCR and raises a doubt)."""
+        comes back as None (Merger keeps RapidOCR and raises a doubt). done(ready, all) after
+        each crop, from the pool's threads: every crop counts once, failed, late or cut too."""
         if not crops:
             return {}
         start = time.monotonic()
         deadline = start + self.budget
+        ready, lock = [0], threading.Lock()
+
+        def one(item):
+            result = self._read_one(item, deadline)
+            if done:
+                with lock:  # the counter and the calls in order: (1, n) … (n, n)
+                    ready[0] += 1
+                    done(ready[0], len(crops))
+            return result
+
         try:
             with ThreadPoolExecutor(max_workers=self.threads) as pool:
-                results = list(pool.map(lambda item: self._read_one(item, deadline), crops.items()))
+                results = list(pool.map(one, crops.items()))
             skipped = sum(r[2] for r in results)
             if skipped:
                 print(f"WARNING: Ollama read budget expired: {skipped} block(s) skipped",

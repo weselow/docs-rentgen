@@ -408,6 +408,46 @@ class OllamaTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.vl.read({"0_bad": b"bad"})
 
+    def read_counted(self, crops):
+        """read with done: every (ready, all) it got."""
+        got = []
+        texts = self.vl.read(crops, done=lambda ready, total: got.append((ready, total)))
+        return texts, got
+
+    def test_read_done_counts_failed_and_retried_crops_once(self):
+        def reply(method, path, body):
+            bad = body["messages"][0]["images"][0] == base64.b64encode(b"bad").decode()
+            return (500, {"error": "x"}) if bad else (200, {"message": {"content": "good"}})
+
+        self.reply = reply
+        with mock.patch("sys.stderr"):
+            texts, got = self.read_counted({"0_bad": b"bad", "0_good": b"good", "0_more": b"more"})
+        self.assertEqual(texts, {"0_good": "good", "0_more": "good"})
+        self.assertEqual(got, [(1, 3), (2, 3), (3, 3)])     # the bad one once, after its retry
+
+    def test_read_done_counts_crops_past_the_budget(self):
+        clock = [0.0]
+
+        def chat(png):
+            clock[0] = 1.0
+            return "good"
+
+        self.vl = engines.OllamaVL(self.vl.url, "vision:latest", threads=1, timeout=1, budget=0.5)
+        with (mock.patch.object(engines.time, "monotonic", side_effect=lambda: clock[0]),
+              mock.patch.object(self.vl, "_chat", side_effect=chat), mock.patch("sys.stderr")):
+            _, got = self.read_counted({"0_first": b"1", "0_second": b"2", "0_third": b"3"})
+        self.assertEqual(got, [(1, 3), (2, 3), (3, 3)])     # skipped ones are done too
+
+    def test_read_done_counts_cut_answers(self):
+        def reply(method, path, body):
+            cut = base64.b64encode(b"cut").decode() in body["messages"][0]["images"]
+            return 200, {"message": {"content": "text"}, "done_reason": "length" if cut else "stop"}
+
+        self.reply = reply
+        texts, got = self.read_counted({"0_cut": b"cut", "0_whole": b"whole"})
+        self.assertEqual(texts, {"0_cut": None, "0_whole": "text"})
+        self.assertEqual(got, [(1, 2), (2, 2)])
+
     def test_read_budget_skips_late_blocks_with_one_warning(self):
         clock = [0.0]
 

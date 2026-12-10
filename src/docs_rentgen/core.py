@@ -643,6 +643,7 @@ class Merger:
     the scan blocks where RapidOCR is unsure (self.wanted), no tables, no leftovers.
     lines_cache carries RapidOCR lines from that pass to the real one."""
     PLACE, unit = "bbox", None  # unit None: pages with frames in review.md
+    on_page = None  # on_page(page, pages) as merge() starts a MinerU page: the job's progress
 
     def __init__(self, pdf, mineru_dir, out, ocr, dpi=240, block_text=None, collect=False,
                  lines_cache=None):
@@ -663,6 +664,11 @@ class Merger:
     @property
     def page_count(self):
         return len(self.doc)
+
+    def tick(self, mp):
+        """Tell on_page that merge() starts MinerU page mp."""
+        if self.on_page:
+            self.on_page(mp["page_idx"] + 1, len(self.mj["pages"]))
 
     def doubt(self, page_no, place, kind, reason, readings):
         """One row per place (PLACE: a frame here, a picture or a sheet in an office file):
@@ -846,6 +852,7 @@ class Merger:
         if len(pages) != len(self.doc):
             raise RuntimeError(f"MinerU pages {len(pages)} != PDF pages {len(self.doc)}")
         for mp in pages:
+            self.tick(mp)
             page_no = mp["page_idx"] + 1
             pg = Page(self.doc[page_no - 1], self.ocr, self.dpi, self.lines_cache)
             self.md.append(f"<!-- стр. {page_no} -->")
@@ -909,15 +916,17 @@ def shrunk_png(pix, side=VL_MAX_SIDE):
     return pix.tobytes("png")
 
 
-def block_crops(pdf, mineru_zip, ocr, dpi=240, lines_cache=None):
+def block_crops(pdf, mineru_zip, ocr, dpi=240, lines_cache=None, on_page=None):
     """{block_key: png} of the scan text blocks, or of the pictures inside an office file,
-    where RapidOCR is unsure (MinerU read the text of an office file itself)."""
+    where RapidOCR is unsure (MinerU read the text of an office file itself).
+    on_page: Merger.on_page of this first pass."""
     office = Path(pdf).suffix.lower() in OFFICE
     with tempfile.TemporaryDirectory() as tmp:
         with zipfile.ZipFile(mineru_zip) as z:
             z.extractall(tmp)
         probe = (OfficeMerger if office else Merger)(pdf, Path(tmp), None, ocr, dpi, collect=True,
                                                      lines_cache=lines_cache)
+        probe.on_page = on_page
         probe.merge()
         crops = {}
         for k, want in probe.wanted.items():
@@ -935,18 +944,25 @@ def block_crops(pdf, mineru_zip, ocr, dpi=240, lines_cache=None):
     return crops
 
 
-def read_blocks(jobs, reader, ocr, dpi=240):
+def read_blocks(jobs, reader, ocr, dpi=240, progress=None):
     """One reader call for all PDFs (the server warms the model up once).
     jobs: [(pdf, mineru_zip, lines_cache)]; returns one {block_key: text} per PDF,
-    or None per PDF when reading failed (RapidOCR text stays)."""
+    or None per PDF when reading failed (RapidOCR text stays). progress: the job's Progress;
+    with it the reader is called as reader(crops, done=done(ready, all))."""
     crops = {}
     for i, (pdf, z, cache) in enumerate(jobs):
-        crops.update({f"{i}_{k}": png for k, png in block_crops(pdf, z, ocr, dpi, cache).items()})
+        on_page = progress.on_page("blocks", progress.docs[i]) if progress else None
+        crops.update({f"{i}_{k}": png for k, png in
+                      block_crops(pdf, z, ocr, dpi, cache, on_page).items()})
     texts = [{} for _ in jobs]
     if not crops:
         return texts
     try:
-        got = reader(crops)
+        if progress:
+            progress.blocks(0, len(crops))
+            got = reader(crops, done=progress.blocks)
+        else:
+            got = reader(crops)
     except RuntimeError as exc:
         print(f"WARNING: block OCR failed, RapidOCR text stays: {exc}", file=sys.stderr)
         return [None for _ in jobs]
@@ -1317,6 +1333,7 @@ class OfficeMerger(Merger):
         self.word = self.word_pages() if self.suffix == ".docx" and not self.collect else None
         self.sheet_words, page_no = [], 0
         for mp in self.mj["pages"]:
+            self.tick(mp)  # a section or a sheet of MinerU, not a Word page
             if not self.word:
                 page_no = mp["page_idx"] + 1
                 self.md.append(f"<!-- {self.unit} {page_no} -->")
@@ -1550,11 +1567,12 @@ def document_head(pdf, m, engine, doubts, name):
             f"Сомнения разбора — [review.md](review.md): {rows_ru(len(doubts))}.", ""]
 
 
-def convert(pdf, mineru_zip, out, ocr=None, dpi=240, block_text=None, lines_cache=None, name=None):
+def convert(pdf, mineru_zip, out, ocr=None, dpi=240, block_text=None, lines_cache=None, name=None,
+            on_page=None):
     """block_text: {block_key: text} from read_blocks (PaddleOCR-VL); None = RapidOCR only.
     name: the file's real name in document.md, review.md and report.json when it is not
     the name of its path (the service keeps files as f0.pdf); default Path(pdf).name.
-    Warnings keep the name of the path."""
+    Warnings keep the name of the path. on_page: Merger.on_page."""
     name = Path(pdf).name if name is None else name
     out.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(mineru_zip, out / "mineru.zip")
@@ -1564,6 +1582,7 @@ def convert(pdf, mineru_zip, out, ocr=None, dpi=240, block_text=None, lines_cach
             z.extractall(tmp)
         m = (OfficeMerger if office else Merger)(pdf, Path(tmp), out, ocr or OCR(), dpi,
                                                  block_text=block_text, lines_cache=lines_cache)
+        m.on_page = on_page
         body = m.merge()
     # an office head names the second model only when it read at least one picture
     read_by_vl = block_text is not None and (not office or any(
@@ -1589,7 +1608,49 @@ def convert(pdf, mineru_zip, out, ocr=None, dpi=240, block_text=None, lines_cach
     return report
 
 
-def rentgen(files, out, parse, read, ocr, dpi=240, dwg_to_dxf=None, box=None):
+class Progress:
+    """progress(dict) of a job (the service shows it): called in step, no rate limit; empty
+    keys are left out. stage "mineru" | "blocks" | "merge"; file, files: the file's number
+    among all files of the job (drawings too) and their count; name: its real name;
+    page, pages: the MinerU page of the current Merger pass; blocks_done, blocks: crops read
+    by PaddleOCR-VL of all."""
+
+    def __init__(self, report, names, drawings):
+        self.report, self.names = report, names
+        self.docs = [i for i, d in enumerate(drawings) if not d]  # read_blocks job -> file
+
+    def __call__(self, **fields):
+        self.report({k: v for k, v in fields.items() if v is not None})
+
+    def file(self, stage, i, page=None, pages=None):
+        """File i of the job (0-based); a drawing has no pages."""
+        self(stage=stage, file=i + 1, files=len(self.names), name=self.names[i], page=page,
+             pages=pages)
+
+    def on_page(self, stage, i):
+        """Merger.on_page of file i."""
+        return lambda page, pages: self.file(stage, i, page, pages)
+
+    def blocks(self, ready, total):
+        self(stage="blocks", blocks_done=ready, blocks=total)
+
+
+def pdf_pages(paths):
+    """Pages of the PDFs among paths, None when there is none to count. A broken PDF is not
+    counted: MinerU tells about it."""
+    counts = []
+    for path in paths:
+        if Path(path).suffix.lower() != ".pdf":
+            continue  # an office file: only MinerU knows its pages
+        try:
+            with fitz.open(path) as doc:
+                counts.append(len(doc))
+        except (RuntimeError, ValueError, OSError) as exc:
+            print(f"WARNING: PDF pages not counted: {type(exc).__name__}", file=sys.stderr)
+    return sum(counts) if counts else None
+
+
+def rentgen(files, out, parse, read, ocr, dpi=240, dwg_to_dxf=None, box=None, progress=None):
     """files: [(path, name)], the file on disk and its real name (the service keeps f0.pdf).
     parse(paths) -> [mineru_zip], one per file, same order (another count: RuntimeError);
     read(crops) -> {block_key: text} from PaddleOCR-VL, or None: RapidOCR only. Writes
@@ -1600,10 +1661,14 @@ def rentgen(files, out, parse, read, ocr, dpi=240, dwg_to_dxf=None, box=None):
     convert, so the caller prints a file's line before the next one starts. The report is
     convert's one plus the step times: mineru_s (one parse call for all files), blocks_s
     (read_blocks), merge_s (this file's convert). box: [x0, y0, x1, y1] in model coordinates, for
-    drawings only (drawing.convert); other files ignore it."""
+    drawings only (drawing.convert); other files ignore it. progress(dict): the job's progress
+    (Progress); None: no page count, read gets the crops alone."""
     drawings = [Path(name).suffix.lower() in DRAWINGS for _, name in files]
     docs = [f for f, d in zip(files, drawings) if not d]
     paths = [path for path, _ in docs]
+    if progress:
+        progress = Progress(progress, [name for _, name in files], drawings)
+        progress(stage="mineru", files=len(docs), pages=pdf_pages(paths))
     start = time.time()
     zips = parse(paths) if paths else []  # drawings alone: MinerU is not started
     if len(zips) != len(docs):  # zip() would drop the files past the zips silently
@@ -1612,16 +1677,19 @@ def rentgen(files, out, parse, read, ocr, dpi=240, dwg_to_dxf=None, box=None):
     start = time.time()
     caches = [{} for _ in zips]
     jobs = list(zip(paths, zips, caches))
-    texts = read_blocks(jobs, read, ocr, dpi) if read and jobs else [None] * len(jobs)
+    texts = read_blocks(jobs, read, ocr, dpi, progress) if read and jobs else [None] * len(jobs)
     steps["blocks_s"] = round(time.time() - start)
     done = iter(zip(zips, texts, caches))
-    for (path, name), drawing in zip(files, drawings):
+    for i, ((path, name), drawing) in enumerate(zip(files, drawings)):
         start = time.time()
         if drawing:
+            if progress:
+                progress.file("merge", i)
             r = convert_drawing(path, out / Path(name).stem, name, dwg_to_dxf, box)
         else:
             z, block_text, cache = next(done)
-            r = convert(path, z, out / Path(name).stem, ocr, dpi, block_text, cache, name=name)
+            r = convert(path, z, out / Path(name).stem, ocr, dpi, block_text, cache, name=name,
+                        on_page=progress.on_page("merge", i) if progress else None)
         yield {**r, **steps, "merge_s": round(time.time() - start)}
 
 

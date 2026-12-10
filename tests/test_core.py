@@ -677,6 +677,93 @@ class RentgenTests(unittest.TestCase):
             files.append((path, name))
         return files
 
+    def progress_read(self, crops, done=None):
+        """A block reader as OllamaVL.read: done(ready, all) after each crop."""
+        for i, _ in enumerate(sorted(crops)):
+            if done:
+                done(i + 1, len(crops))
+        return {k: "Прочтено" for k in crops}
+
+    def test_rentgen_progress_goes_through_the_stages(self):
+        (path, name), = self.rentgen_files("отчёт.pdf")
+        seen = []
+        doc = fitz.open()  # a second page: page and pages differ
+        doc.insert_pdf(fitz.open(self.pdf))
+        doc.insert_pdf(fitz.open(self.pdf))
+        doc.save(path)
+        doc.close()
+        list(core.rentgen([(path, name)], self.tmp / "out",
+                          lambda paths: [self.make_zip(self.vl_blocks(), self.vl_blocks())],
+                          self.progress_read, self.vl_ocr(), progress=seen.append))
+        one = {"file": 1, "files": 1, "name": "отчёт.pdf"}
+        self.assertEqual(seen, [
+            {"stage": "mineru", "files": 1, "pages": 2},                  # before MinerU: PDF pages
+            {"stage": "blocks", **one, "page": 1, "pages": 2},            # the first pass, page by page
+            {"stage": "blocks", **one, "page": 2, "pages": 2},
+            {"stage": "blocks", "blocks_done": 0, "blocks": 4},           # then the reader, crop by crop
+            {"stage": "blocks", "blocks_done": 1, "blocks": 4},
+            {"stage": "blocks", "blocks_done": 2, "blocks": 4},
+            {"stage": "blocks", "blocks_done": 3, "blocks": 4},
+            {"stage": "blocks", "blocks_done": 4, "blocks": 4},
+            {"stage": "merge", **one, "page": 1, "pages": 2},             # the real pass
+            {"stage": "merge", **one, "page": 2, "pages": 2},
+        ])
+
+    def test_rentgen_progress_numbers_files_through_the_whole_job(self):
+        """PDF, drawing, office file: numbers among all files; the drawing has no pages and
+        skips MinerU; the office file's pages are MinerU's sections, unknown before MinerU."""
+        files = self.rentgen_files("отчёт.pdf", "схема.dxf", "договор.doc")
+        office = self.make_zip([{"type": "text", "content": [{"type": "text", "content": "Пункт 1"}]}],
+                               name="o.zip")
+        zips = [self.make_zip(self.vl_blocks()), office]
+        seen = []
+        with mock.patch.object(core, "convert_drawing", return_value={}) as drawing:
+            list(core.rentgen(files, self.tmp / "out", lambda paths: zips, self.progress_read,
+                              self.vl_ocr(), progress=seen.append))
+        drawing.assert_called_once()
+        pdf = {"file": 1, "files": 3, "name": "отчёт.pdf"}
+        doc = {"file": 3, "files": 3, "name": "договор.doc"}
+        self.assertEqual(seen, [
+            {"stage": "mineru", "files": 2, "pages": 1},                  # the drawing is not MinerU's
+            {"stage": "blocks", **pdf, "page": 1, "pages": 1},
+            {"stage": "blocks", **doc, "page": 1, "pages": 1},
+            {"stage": "blocks", "blocks_done": 0, "blocks": 2},
+            {"stage": "blocks", "blocks_done": 1, "blocks": 2},
+            {"stage": "blocks", "blocks_done": 2, "blocks": 2},
+            {"stage": "merge", **pdf, "page": 1, "pages": 1},
+            {"stage": "merge", "file": 2, "files": 3, "name": "схема.dxf"},
+            {"stage": "merge", **doc, "page": 1, "pages": 1},
+        ])
+
+    def test_rentgen_progress_without_pdf_pages(self):
+        """A broken PDF and an office file give no page count: pages is left out, the job goes on
+        to MinerU, which tells about the broken file itself."""
+        files = self.rentgen_files("битый.pdf", "договор.doc")
+        files[0][0].write_bytes(b"%PDF-1.4 broken")
+        seen = []
+
+        def parse(paths):
+            raise RuntimeError("MinerU failed")
+
+        with self.assertRaises(RuntimeError):
+            list(core.rentgen(files, self.tmp / "out", parse, None, FakeOCR([]),
+                              progress=seen.append))
+        self.assertEqual(seen, [{"stage": "mineru", "files": 2}])
+
+    def test_rentgen_without_progress_counts_no_pages_and_reader_gets_crops_only(self):
+        (path, name), = self.rentgen_files("отчёт.pdf")
+        calls = []
+
+        def read(crops):                         # the command's reader: no done
+            calls.append(len(crops))
+            return {}
+
+        with mock.patch.object(core, "pdf_pages", wraps=core.pdf_pages) as pages:
+            list(core.rentgen([(path, name)], self.tmp / "out",
+                              lambda paths: [self.make_zip(self.vl_blocks())], read, self.vl_ocr()))
+        pages.assert_not_called()                # no extra PDF opening for the command
+        self.assertEqual(calls, [2])
+
     def test_rentgen_outputs_carry_real_name_not_path_name(self):
         """The service keeps a file as f0.pdf; its outputs get the customer's name."""
         (path, name), = self.rentgen_files("отчёт.pdf")
