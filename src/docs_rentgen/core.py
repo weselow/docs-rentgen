@@ -26,6 +26,7 @@ import contextlib
 import html
 import io
 import http.client
+import importlib.resources
 import json
 import math
 import os
@@ -1767,7 +1768,8 @@ def convert_drawing(path, out, name, dwg_to_dxf, box=None):
 
 def parser():
     """The command line of docs-rentgen."""
-    ap = argparse.ArgumentParser(prog="docs-rentgen", description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(prog="docs-rentgen", description=__doc__.splitlines()[0],
+                                 epilog="docs-rentgen setup --help: положить навык агенту")
     ap.add_argument("pdfs", nargs="+", type=Path, metavar="file",
                     help="PDF, picture (" + " ".join(sorted(PICTURES)) + ") or office file ("
                          + " ".join(sorted(OFFICE)) + ") or drawing ("
@@ -1860,7 +1862,83 @@ def local(args):
     print_lines(reports)
 
 
+SKILL = "docs-rentgen"  # the skill's folder: in the package (skills/) and at the agent
+SKILL_HOMES = {  # --agent: (where from: the project or the home folder, the skills folder there)
+    "claude": ("project", ".claude/skills"),
+    "claude-global": ("home", ".claude/skills"),
+    "codex": ("project", ".agents/skills"),
+}
+
+
+def setup_parser():
+    """The command line of docs-rentgen setup."""
+    ap = argparse.ArgumentParser(prog="docs-rentgen setup",
+                                 description="Положить навык docs-rentgen туда, где его ищет агент")
+    ap.add_argument("--agent", default="claude", choices=sorted(SKILL_HOMES),
+                    help="claude — Claude Code в этом проекте (.claude/skills/), claude-global — "
+                         "Claude Code во всех проектах (~/.claude/skills/), codex — Codex в этом "
+                         "проекте (.agents/skills/); по умолчанию claude")
+    ap.add_argument("--project", type=Path, default=None,
+                    help="папка проекта; по умолчанию текущая")
+    return ap
+
+
+def copy_tree(src, dest):
+    """A package folder (importlib.resources: a real folder or inside a zip) into dest."""
+    dest.mkdir(parents=True)
+    for item in src.iterdir():
+        if item.is_dir():
+            copy_tree(item, dest / item.name)
+        else:
+            (dest / item.name).write_bytes(item.read_bytes())
+
+
+def install_skill(dest):
+    """The package's skill into dest, replacing that folder and nothing else. The new copy is
+    made next to it first: a copy that fails leaves the old skill as it was."""
+    src = importlib.resources.files("docs_rentgen") / "skills" / SKILL
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=f".{SKILL}-", dir=dest.parent))
+    try:
+        copy_tree(src, work / SKILL)
+        if dest.is_dir() and not dest.is_symlink():
+            shutil.rmtree(dest)
+        elif dest.exists() or dest.is_symlink():
+            dest.unlink()
+        (work / SKILL).rename(dest)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def key_hint():
+    """Whether RENTGEN_KEY is set — never its value — and how to set it if not."""
+    if os.environ.get(KEY_ENV):
+        return f"Ключ: переменная {KEY_ENV} задана."
+    return (f"Ключ: переменная {KEY_ENV} не задана. Задайте её до запуска агента:\n"
+            f'  Windows (PowerShell, для новых окон): setx {KEY_ENV} "<ключ>"\n'
+            f"  Linux, macOS (строкой в ~/.bashrc или ~/.zshrc): export {KEY_ENV}='<ключ>'")
+
+
+def setup(argv):
+    """docs-rentgen setup: the skill to the agent, a word about the key."""
+    ap = setup_parser()
+    args = ap.parse_args(argv)
+    base, folder = SKILL_HOMES[args.agent]
+    root = Path.home() if base == "home" else (args.project or Path.cwd())
+    dest = root / folder / SKILL
+    try:
+        install_skill(dest)
+    except OSError as exc:
+        print(f"WARNING: setup: {type(exc).__name__}", file=sys.stderr)
+        ap.exit(1, f"{ap.prog}: навык не скопирован в {dest}: {exc.strerror or exc}\n")
+    print(f"Навык {SKILL} — в {dest}")
+    print(key_hint())
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["setup"]:  # a file to parse has a suffix, so "setup" is never one
+        return setup(argv[1:])
     ap = parser()
     args = ap.parse_args(argv)
     check_files(ap, args.pdfs)

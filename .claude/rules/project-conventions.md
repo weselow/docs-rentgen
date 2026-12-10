@@ -28,6 +28,7 @@ src/docs_rentgen/
   ocr.py       # хэш файла, вид страницы, рендер, RapidOCR (кириллица)
   drawing.py   # опись пространства модели DXF через ezdxf (группа service)
   service/     # сервис: api, jobs, engines, dashboard, mcp, retention, __main__
+  skills/docs-rentgen/  # навык для агентов (данные пакета); docs-rentgen setup раскладывает его
   __main__.py
 tests/         # по файлу на модуль: test_core.py (команда и сборка), test_api.py, test_jobs.py,
                # test_engines.py, test_dashboard.py, test_mcp.py, test_retention.py (сервис), test_drawing.py (чертежи DXF)
