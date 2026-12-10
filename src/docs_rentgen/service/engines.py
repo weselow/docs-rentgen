@@ -82,7 +82,8 @@ def mineru_parse(paths, out_dir, tier, gpu, timeout) -> list[Path]:
     tier = core.mineru_tier(paths, tier)  # office-only batch: MinerU accepts flash only
     cmd = ["mineru-kit", "parse", *(str(path) for path in paths), "-o", str(out_dir),
            "--tier", tier, "-f", "zip", "--disable-image-analysis"]
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu), MINERU_TELEMETRY_DISABLED="1")
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="" if gpu is None else str(gpu),  # None: no card
+               MINERU_TELEMETRY_DISABLED="1")
     home = os.environ.get("MINERU_HOME")
     marker = Path(home) / f"{MINERU_READY_PREFIX}{tier}" if home else None
     if marker and marker.is_file() and "HF_HUB_OFFLINE" not in env:

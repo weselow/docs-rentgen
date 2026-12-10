@@ -104,7 +104,7 @@ class DashboardTests(unittest.TestCase):
         self.app = api.make_app(dashboard.routes(self.settings, self.jobs))
         self.client = TestClient(self.app, raise_server_exceptions=False)
         engines = Engines(ocr=FakeOCR(), free_gpu=lambda gpus, min_free: 0, parse=fake_parse)
-        self.worker = Worker(self.jobs, engines, WorkerSettings(poll_s=0.01))
+        self.worker = Worker(self.jobs, engines, WorkerSettings(poll_s=0.01), light=True)  # office jobs
 
     def submit(self, *names, client="proj"):
         """A queued job straight in the list, as POST /jobs leaves it; returns its id."""

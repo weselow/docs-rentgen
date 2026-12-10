@@ -92,7 +92,7 @@ class Service:
     """The parts of a running service."""
     settings: api.Settings
     jobs: Jobs
-    workers: list[Worker]  # heavy (GPU, MinerU) and light (drawings alone)
+    workers: list[Worker]  # heavy (GPU, MinerU) and light (drawings and office files)
     vl: OllamaVL
     app: object
     stop_event: threading.Event
@@ -123,12 +123,14 @@ def build(settings):
     shutil.rmtree(incoming, ignore_errors=True)
     incoming.mkdir(parents=True, exist_ok=True)
     vl, gpu = OllamaVL(settings.ollama_url, settings.vl_model, settings.vl_keep_alive, log=log), api.GpuWatch()
-    engines = Engines(ocr=core.OCR(), vl=vl, free_gpu=gpu.wrap(engine_module.free_gpu))
+    free_gpu = gpu.wrap(engine_module.free_gpu)  # the light worker never calls it
     worker_settings = WorkerSettings(
         gpus=settings.gpus, min_free_mib=settings.min_free_mib, job_timeout=settings.job_timeout,
         gpu_wait=settings.gpu_wait)
-    workers = [Worker(jobs, engines, worker_settings),  # the light one never calls free_gpu
-               Worker(jobs, engines, worker_settings, light=True)]
+    # A RapidOCR of its own per worker: the two run at once and RapidOCR is not thread-safe;
+    # OllamaVL only makes HTTP calls and is shared.
+    workers = [Worker(jobs, Engines(ocr=core.OCR(), vl=vl, free_gpu=free_gpu), worker_settings,
+                      light=light) for light in (False, True)]
     routes = [*api.routes(settings, jobs, api.health_report(vl, gpu, settings, jobs)),
               *dashboard.routes(settings, jobs), *mcp.routes(settings, jobs)]
     return Service(settings, jobs, workers, vl, api.make_app(routes), threading.Event())

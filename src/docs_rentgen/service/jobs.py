@@ -1,5 +1,6 @@
 """Job list in SQLite on the volume and the two background workers of the service: the heavy
-one runs jobs that need MinerU and a GPU, the light one jobs of drawings alone (light()).
+one runs jobs that need MinerU on a GPU, the light one jobs of drawings and office files
+(light()): office files go to MinerU with no card visible.
 
 Layout on the volume (SERVICE.md): <data>/jobs.sqlite and <data>/jobs/<id>/ with in/f0.pdf…
 (ASCII names; the real ones live only in the database and in the result), work/ (MinerU zips),
@@ -46,7 +47,7 @@ JOB_ID = re.compile(r"[0-9a-f]{32}")  # secrets.token_hex(16)
 STAMP = "%Y-%m-%dT%H:%M:%SZ"  # created, started and the other times of a job: UTC, whole seconds
 SWEEP_AGE = 3600  # s; a folder without a record younger than this may be a submit in progress
 BAD_NAME = re.compile(r"[\\/\x00-\x1f\x7f]")  # path separators and control characters
-LIGHT = core.DRAWINGS  # file kinds that need no GPU; office may join after a check on the server (uax.3)
+LIGHT = core.DRAWINGS | core.OFFICE  # need no GPU: MinerU reads office files the same without one (uax.3)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,  -- queue order
@@ -369,8 +370,8 @@ class Jobs:
     # --- for the worker --------------------------------------------------------------
 
     def next_queued(self, light_lane=False):
-        """The oldest queued job of a lane: of drawings alone for the light one, any other for
-        the heavy one. Picked in Python: the queue holds at most max_queue jobs."""
+        """The oldest queued job of a lane: of drawings and office files alone for the light one,
+        any other for the heavy one. Picked in Python: the queue holds at most max_queue jobs."""
         for row in self._all("SELECT * FROM jobs WHERE state = 'queued' ORDER BY seq"):
             job = unpack(row)
             if light(job) == light_lane:
@@ -517,7 +518,7 @@ class Worker:
         if not job:
             return False
         if self.light:
-            return self._start(job, None)  # drawings alone never start MinerU: no GPU to wait for
+            return self._start(job, None)  # drawings and office files: no GPU to wait for
         since = self.jobs.gpu_wait(job["id"])
         if not since:
             return False  # the job was deleted meanwhile
