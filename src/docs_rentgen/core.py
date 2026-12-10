@@ -26,6 +26,7 @@ import contextlib
 import html
 import io
 import http.client
+import importlib.metadata
 import importlib.resources
 import json
 import math
@@ -46,12 +47,17 @@ from pathlib import Path
 import pymupdf as fitz
 import xlrd
 
+from . import __version__
 from .ocr import OCR, page_info, render, sha256
 
 KEY_ENV = "RENTGEN_KEY"  # the client key of the service; its address is --server, no variable
 POLL_S = 5      # s between two looks at the job's state
 POLL_FAILS = 3  # state requests without an answer in a row: the service is gone
 TIMEOUT_S = 60  # s per request: to connect, and for every piece of the answer
+HEALTH_TIMEOUT_S = 10  # s for /health in setup --server: the service answers it in ~3 s
+INSTALL = "uv tool install --force git+https://github.com/weselow/docs-rentgen@production"  # the branch the service is built from
+COMMIT = re.compile(r"[0-9a-f]{7,40}")  # a git commit, as the deploy builds the image (RENTGEN_VERSION)
+PROBE_JOB = "0" * 32  # GET /jobs/{this}: no such job; 404 means the key was taken, 401 that it was not
 STATE_RU = {"queued": "в очереди", "running": "в работе", "done": "готово",
             "failed": "ошибка", "deleted": "удалено"}  # the states of docs/SERVICE.md
 STAGES = {"mineru": "MinerU", "blocks": "чтение блоков", "merge": "сборка"}  # Progress stage -> words
@@ -90,7 +96,12 @@ SUSPECT_RU = {VL_CUT: "оборван на пределе длины",
 
 
 class ServiceError(Exception):
-    """The run cannot go on; the text is for the user and never holds the key."""
+    """The run cannot go on; the text is for the user and never holds the key. status: the
+    HTTP status of a refusal, None when there was none."""
+
+    def __init__(self, text, status=None):
+        super().__init__(text)
+        self.status = status
 
 
 class Unavailable(ServiceError):
@@ -136,9 +147,9 @@ class Client:
                                f"(id={answer.get('id')!r}, state={answer.get('state')!r})")
         return answer
 
-    def ask(self, method, path, body=None, content_type=None):
+    def ask(self, method, path, body=None, content_type=None, timeout=None):
         """A request whose answer must be a JSON object."""
-        data = self.call(self.request(method, path, body, content_type))
+        data = self.call(self.request(method, path, body, content_type), timeout=timeout)
         try:
             answer = json.loads(data)
         except ValueError:
@@ -156,12 +167,12 @@ class Client:
         return urllib.request.Request(self.address + path, data=body, method=method,
                                       headers=headers)
 
-    def call(self, request, save=None):
+    def call(self, request, save=None, timeout=None):
         """Sends the request. Returns the body of the answer, or None when it is written to
         the file save. Unavailable: no answer, worth another try. ServiceError: the service
         refused, with its message."""
         try:
-            with OPENER.open(request, timeout=TIMEOUT_S) as answer:
+            with OPENER.open(request, timeout=timeout or TIMEOUT_S) as answer:
                 if save is None:
                     return answer.read()
                 with open(save, "wb") as f:
@@ -210,9 +221,9 @@ def refused(exc, address):
                             f"{exc.headers.get('Location', '(адрес не указан)')}, перенаправления "
                             "не поддерживаются — укажите адрес в --server точно")
     if exc.code == 401:  # a key is always sent: the service does not know this one
-        return ServiceError(f"Сервис {address} не принял ключ из {KEY_ENV}: 401{code}. {message}")
+        return ServiceError(f"Сервис {address} не принял ключ из {KEY_ENV}: 401{code}. {message}", 401)
     text = f"Сервис {address} ответил {exc.code}{code}: {message}"
-    return Unavailable(text) if exc.code >= 500 else ServiceError(text)
+    return Unavailable(text, exc.code) if exc.code >= 500 else ServiceError(text, exc.code)
 
 
 def parse_box(text):
@@ -225,6 +236,28 @@ def parse_box(text):
     if len(box) != 4 or not all(math.isfinite(v) for v in box) or box[0] >= box[2] or box[1] >= box[3]:
         raise ValueError("рамка — четыре числа x0 y0 x1 y1, где x0 меньше x1 и y0 меньше y1")
     return box
+
+
+def own_version():
+    """The command's version: the commit it was installed from (uv tool install git+…@commit
+    writes it into direct_url.json), else the package version (an editable or wheel install)."""
+    try:
+        direct = json.loads(importlib.metadata.distribution("docs-rentgen").read_text("direct_url.json")
+                            or "{}")
+    except (importlib.metadata.PackageNotFoundError, ValueError):
+        direct = {}
+    vcs = direct.get("vcs_info") if isinstance(direct, dict) else None
+    commit = vcs.get("commit_id") if isinstance(vcs, dict) else None
+    return commit if isinstance(commit, str) and commit else __version__
+
+
+def versions_differ(own, service):
+    """Whether the command and the service are built from different commits; None when one of
+    them is no commit (a package version, an image built by hand: dev) and they cannot be compared.
+    A short commit is the same as the full one it begins."""
+    if not (isinstance(service, str) and COMMIT.fullmatch(own) and COMMIT.fullmatch(service)):
+        return None
+    return not (own.startswith(service) or service.startswith(own))
 
 
 def serve(args, key):
@@ -1819,8 +1852,7 @@ def check_mode(ap, args):
             ap.error(f"--box: {exc}")
         if not args.server:
             ap.error("--box работает только с --server: чертежи разбирает сервис")
-    if args.server and "://" not in args.server:
-        ap.error("--server: адрес с протоколом, например http://gpu-host:8080")
+    check_address(ap, args.server)
     if args.mineru_zip and len(args.pdfs) != 1:
         ap.error("--mineru-zip takes exactly one file")
     if args.mineru_zip and args.pdfs[0].suffix.lower() in DRAWINGS:
@@ -1838,6 +1870,12 @@ def text_ocr_for(ap, args):
         ap.error("с --mineru-zip блоки сканов читает только RapidOCR: уберите --text-ocr paddle-vl "
                  "или напишите --text-ocr rapidocr; PaddleOCR-VL есть только на сервисе (--server)")
     return "rapidocr"
+
+
+def check_address(ap, address):
+    """--server is an address with its scheme: urllib takes nothing else."""
+    if address and "://" not in address:
+        ap.error("--server: адрес с протоколом, например http://gpu-host:8080")
 
 
 def key_of(ap):
@@ -1880,6 +1918,9 @@ def setup_parser():
                          "проекте (.agents/skills/); по умолчанию claude")
     ap.add_argument("--project", type=Path, default=None,
                     help="папка проекта; по умолчанию текущая")
+    ap.add_argument("--server", metavar="ADDRESS",
+                    help="ещё и проверить сервис: отвечает ли, принят ли ключ из "
+                         f"{KEY_ENV}, та же ли у него версия, что у команды")
     return ap
 
 
@@ -1923,6 +1964,7 @@ def setup(argv):
     """docs-rentgen setup: the skill to the agent, a word about the key."""
     ap = setup_parser()
     args = ap.parse_args(argv)
+    check_address(ap, args.server)
     base, folder = SKILL_HOMES[args.agent]
     root = Path.home() if base == "home" else (args.project or Path.cwd())
     dest = root / folder / SKILL
@@ -1933,6 +1975,53 @@ def setup(argv):
         ap.exit(1, f"{ap.prog}: навык не скопирован в {dest}: {exc.strerror or exc}\n")
     print(f"Навык {SKILL} — в {dest}")
     print(key_hint())
+    if args.server:
+        lines, ok = check_service(args.server, key_of(ap) if os.environ.get(KEY_ENV) else None)
+        print("\n".join(lines))
+        if not ok:
+            ap.exit(1, f"{ap.prog}: проверка сервиса не прошла\n")
+
+
+def check_service(address, key):
+    """setup --server: (lines for the user, whether the service answers and takes the key).
+    The version is only told: a command that differs still works."""
+    client = Client(address, key or "")
+    try:
+        service = client.ask("GET", "/health", timeout=HEALTH_TIMEOUT_S).get("version")
+    except ServiceError as exc:
+        return [f"Сервис: {exc}"], False
+    lines = [f"Сервис {client.address} отвечает, версия {service}."]
+    taken = key_check(client) if key else f"Ключ не проверен: переменная {KEY_ENV} не задана."
+    lines += [taken, version_line(own_version(), service)]
+    return lines, taken == KEY_TAKEN
+
+
+KEY_TAKEN = "Ключ принят."
+
+
+def key_check(client):
+    """GET /jobs/{PROBE_JOB}: changes nothing; 404 (no such job of this client) means the key
+    was taken, a 401 that it was not."""
+    try:
+        client.state(PROBE_JOB)
+    except ServiceError as exc:
+        if exc.status == 401:
+            return f"Ключ не принят: {exc}"
+        return KEY_TAKEN if exc.status == 404 else f"Ключ не проверен: {exc}"
+    return KEY_TAKEN  # a job with that id, of this client: the key was taken all the same
+
+
+def version_line(own, service):
+    """The command's version against the service's, in words."""
+    differ = versions_differ(own, service)
+    if differ is None:
+        return (f"Версии не сравнить: команда {own}, сервис {service}. Сравниваются коммиты: "
+                "команда, поставленная из git, и сервис, собранный выкаткой.")
+    if differ:
+        return (f"Версия команды ({own[:12]}) не та, что у сервиса ({service[:12]}). Так бывает и "
+                "после правок только в документах: выкатка тогда сервис не пересобирает. Чтобы "
+                f"поставить команду с той же ветки, что сервис: {INSTALL}")
+    return f"Версия команды совпадает с сервисом ({own[:12]})."
 
 
 def main(argv=None):
