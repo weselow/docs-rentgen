@@ -1880,6 +1880,7 @@ class WaitJobTests(unittest.TestCase):
                                      "blocks_done": -1}), ["сборка"])
         self.assertEqual(core.where({"stage": "нечто", "blocks_done": 2, "blocks": 5}), ["блоки 2 из 5"])
 
+
 class SetupTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())

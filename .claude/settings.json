@@ -14,6 +14,7 @@
   },
   "enabledPlugins": {
     "claude-protocol@claude-protocol": true,
-    "external-agents@claude-external-agents": true
+    "external-agents@claude-external-agents": true,
+    "frontend-design@anthropic-plugin-directory": true
   }
 }
