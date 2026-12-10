@@ -5,6 +5,7 @@ import base64
 import http.client
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -13,6 +14,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -21,6 +23,11 @@ from docs_rentgen import core
 OCR_PROMPT = "OCR:"  # PaddleOCR-VL transcription instruction.
 VL_MAX_TOKENS = 1024  # Maximum predicted tokens per crop.
 MINERU_READY_PREFIX = ".ready-"  # Per-tier marker for locally downloaded MinerU models.
+MINERU_TAIL = 5  # Lines of MinerU output in its error.
+MINERU_DRAIN_S = 30  # s to wait for MinerU and its output readers after the kill.
+MINERU_WINDOW = re.compile(r"Hybrid processing window \d+/\d+: pages (\d+)-\d+/(\d+)\b")  # a window starts
+MINERU_FINISHED = re.compile(r"model_list infer finished, file_suffix=(\w+), pages=\d+")  # a file is ready
+MINERU_AS_PDF = {"png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff", "jp2"}  # images MinerU parses as PDF
 
 
 def free_gpu(gpus=None, min_free_mib=8000, timeout=30) -> int | None:
@@ -48,32 +55,129 @@ def free_gpu(gpus=None, min_free_mib=8000, timeout=30) -> int | None:
     return max(available)[1] if available else None
 
 
-def _mineru_process(cmd, env, timeout):
+def _read_lines(stream, tail, on_line):
+    """Read one pipe of MinerU to its end, line by line (text mode: \\r ends a line too, so a
+    progress bar gives a line per step); keep the last lines for an error. A failing on_line is
+    dropped with one warning: the pipe must be read on, or MinerU stalls on a full pipe."""
+    try:
+        for line in stream:
+            line = line.rstrip("\n")
+            tail.append(line)
+            if on_line:
+                try:
+                    on_line(line)
+                except Exception as exc:  # progress only: the parse goes on without it
+                    on_line = None
+                    print(f"WARNING: MinerU output reader stopped: {type(exc).__name__}",
+                          file=sys.stderr)
+    except (OSError, ValueError) as exc:  # the pipe broke or was closed under the reader
+        print(f"WARNING: MinerU output not read to its end: {type(exc).__name__}", file=sys.stderr)
+    finally:
+        stream.close()  # read to its end: communicate closed the pipes as well
+
+
+def _mineru_process(cmd, env, timeout, on_line=None):
+    """Run MinerU, its two pipes read in threads, each line to on_line. Past timeout (the
+    process, or a stray of its group that keeps the pipes open) the group is killed; the
+    readers get MINERU_DRAIN_S and are left behind after that (daemon threads).
+
+    Known limit: a child that left the group (setsid) survives killpg and may keep the pipes
+    open; then its two reader threads stay blocked in read with both pipes open for as long as
+    the service runs, and may still report progress of a job already failed (the write changes
+    nothing). The pipes are not closed from here: closing a file under a thread blocked
+    reading it is not safe in CPython. Rare: vLLM's engine process stays in the group."""
     try:
         process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    text=True, encoding="utf-8", errors="replace",
                                    env=env, start_new_session=True)
     except OSError as exc:
         raise RuntimeError(f"MinerU could not start: {type(exc).__name__}") from exc
+    deadline = time.monotonic() + timeout
+    tails = [deque(maxlen=MINERU_TAIL), deque(maxlen=MINERU_TAIL)]
+    readers = [threading.Thread(target=_read_lines, args=(stream, tail, on_line),
+                                name="mineru-output", daemon=True)
+               for stream, tail in zip((process.stdout, process.stderr), tails)]
+    for reader in readers:
+        reader.start()
     try:
-        stdout, stderr = process.communicate(timeout=timeout)
+        process.wait(timeout=timeout)
+        if not _joined(readers, deadline):  # a stray of the group still holds the pipes
+            raise subprocess.TimeoutExpired(cmd, timeout)
     except subprocess.TimeoutExpired as exc:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass  # The process group exited after the timeout was reported.
-        try:
-            process.communicate(timeout=30)
-        except subprocess.TimeoutExpired:
-            pass  # The process group was killed; do not wait indefinitely for pipes.
+        _kill(process, readers)
         raise RuntimeError(f"MinerU timed out after {timeout} s") from exc
     if process.returncode:
-        tail = "\n".join((stdout + stderr).splitlines()[-5:])[-1000:]
+        tail = "\n".join([*tails[0], *tails[1]][-MINERU_TAIL:])[-1000:]
         raise RuntimeError(f"MinerU exited with code {process.returncode}: {tail}")
 
 
-def mineru_parse(paths, out_dir, tier, gpu, timeout) -> list[Path]:
-    """Run MinerU locally and return zips in input order.
+def _joined(readers, deadline):
+    for reader in readers:
+        reader.join(max(0, deadline - time.monotonic()))
+    return not any(reader.is_alive() for reader in readers)
+
+
+def _kill(process, readers):
+    """Kill MinerU's process group; wait at most MINERU_DRAIN_S for it and its readers."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass  # The process group exited after the timeout was reported.
+    drain = time.monotonic() + MINERU_DRAIN_S
+    try:
+        process.wait(timeout=MINERU_DRAIN_S)
+    except subprocess.TimeoutExpired:
+        pass  # The process group was killed; do not wait indefinitely for it.
+    _joined(readers, drain)
+
+
+class MinerULog:
+    """on_line of mineru_parse: the job's progress(dict) from two loguru lines of mineru-kit,
+    by the keys of core.Progress. files: [(path, {file, files, name})], the parse's paths in
+    order with their place among all files of the job. mineru-kit parses its files one by one
+    in that order: a window line «pages a-b/P» tells page a of P of the file under way, «infer
+    finished, file_suffix=s» moves to the next one (an image is told as pdf: MinerU turns it into
+    one). A suffix other than the awaited file's means
+    the order is not known: from then on only pages are told, no file or name. Other lines
+    change nothing. Called from both reader threads."""
+
+    def __init__(self, report, files):
+        self.report, self.files = report, files
+        self.done, self.lost = 0, False
+        self._lock = threading.Lock()
+
+    def __call__(self, line):
+        with self._lock:
+            if window := MINERU_WINDOW.search(line):
+                self._tell(page=int(window[1]), pages=int(window[2]))
+            elif ready := MINERU_FINISHED.search(line):
+                self._finished(ready[1])
+
+    def _current(self):
+        return None if self.lost or self.done >= len(self.files) else self.files[self.done]
+
+    def _tell(self, **pages):
+        current = self._current()
+        self.report({"stage": "mineru", **(current[1] if current else {}), **pages})
+
+    def _finished(self, suffix):
+        current = self._current()
+        if current is None:
+            return
+        awaited = Path(current[0]).suffix.lower().lstrip(".")
+        if ("pdf" if awaited in MINERU_AS_PDF else awaited) != suffix.lower():
+            self.lost = True
+            print("WARNING: MinerU output order not recognized: no file names in progress",
+                  file=sys.stderr)
+            return
+        self.done += 1
+        if self._current():
+            self._tell()
+
+
+def mineru_parse(paths, out_dir, tier, gpu, timeout, on_line=None) -> list[Path]:
+    """Run MinerU locally and return zips in input order; on_line(line) gets each line of its
+    output (MinerULog), from the reader threads.
 
     A GPU becoming busy after selection raises RuntimeError on MinerU failure;
     the worker decides whether and when to retry the job.
@@ -90,7 +194,7 @@ def mineru_parse(paths, out_dir, tier, gpu, timeout) -> list[Path]:
         env["HF_HUB_OFFLINE"] = "1"
     start = time.monotonic()
     try:
-        _mineru_process(cmd, env, timeout)
+        _mineru_process(cmd, env, timeout, on_line)
     finally:
         print(f"MinerU finished in {time.monotonic() - start:.1f} s", flush=True)
     zips = {path.stem: path for path in out_dir.rglob("*.zip")}

@@ -5,9 +5,13 @@ import base64
 import http.client
 import io
 import json
+import os
+import signal
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,6 +19,16 @@ from pathlib import Path
 from unittest import mock
 
 from docs_rentgen.service import engines, jobs
+
+
+def ended(returncode=0, stdout="", stderr=""):
+    """A Popen stand-in that has ended: its output is read from the pipes as text, \\r and
+    \\n ending a line (as universal newlines do)."""
+    process = mock.Mock(returncode=returncode, pid=1)
+    process.stdout = io.StringIO(stdout, newline=None)
+    process.stderr = io.StringIO(stderr, newline=None)
+    process.wait.return_value = returncode
+    return process
 
 
 class EngineTests(unittest.TestCase):
@@ -67,10 +81,7 @@ class EngineTests(unittest.TestCase):
                     z = root / "out" / source.stem / f"{source.stem}.zip"
                     z.parent.mkdir(parents=True)
                     z.touch()
-                process = mock.Mock()
-                process.communicate.return_value = ("done", "")
-                process.returncode = 0
-                return process
+                return ended(stdout="done")
 
             models = root / "models"
             models.mkdir()
@@ -86,8 +97,7 @@ class EngineTests(unittest.TestCase):
             zip_path = root / "out" / "input" / "input.zip"
             zip_path.parent.mkdir(parents=True)
             zip_path.touch()
-            process = mock.Mock(returncode=0)
-            process.communicate.return_value = ("", "")
+            process = ended()
             with (mock.patch.dict(engines.os.environ, {"MINERU_HOME": str(root)}, clear=True),
                   mock.patch.object(engines.subprocess, "Popen", return_value=process) as popen):
                 engines.mineru_parse([source], root / "out", "advanced", 0, 10)
@@ -103,8 +113,7 @@ class EngineTests(unittest.TestCase):
             zip_path = root / "out" / "input" / "input.zip"
             zip_path.parent.mkdir(parents=True)
             zip_path.touch()
-            process = mock.Mock(returncode=0)
-            process.communicate.return_value = ("", "")
+            process = ended()
             with (mock.patch.dict(engines.os.environ, {}, clear=True),
                   mock.patch.object(engines.subprocess, "Popen", return_value=process) as popen):
                 engines.mineru_parse([source], root / "out", "advanced", None, 10)
@@ -118,8 +127,7 @@ class EngineTests(unittest.TestCase):
             zip_path = root / "out" / "input" / "input.zip"
             zip_path.parent.mkdir(parents=True)
             zip_path.touch()
-            process = mock.Mock(returncode=0)
-            process.communicate.return_value = ("", "")
+            process = ended()
             with (mock.patch.dict(engines.os.environ, {"MINERU_HOME": str(root)}, clear=True),
                   mock.patch.object(engines.subprocess, "Popen", return_value=process) as popen):
                 engines.mineru_parse([source], root / "out", "fast", 0, 10)
@@ -136,8 +144,7 @@ class EngineTests(unittest.TestCase):
             zip_path = root / "out" / "input" / "input.zip"
             zip_path.parent.mkdir(parents=True)
             zip_path.touch()
-            process = mock.Mock(returncode=0)
-            process.communicate.return_value = ("", "")
+            process = ended()
             with (mock.patch.dict(engines.os.environ, {"MINERU_HOME": str(root), "HF_HUB_OFFLINE": "0"}, clear=True),
                   mock.patch.object(engines.subprocess, "Popen", return_value=process) as popen):
                 engines.mineru_parse([source], root / "out", "fast", 0, 10)
@@ -147,13 +154,12 @@ class EngineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             source = root / "input.pdf"
-            process = mock.Mock(returncode=7)
-            process.communicate.return_value = ("", "failed")
             with (mock.patch.dict(engines.os.environ, {"MINERU_HOME": str(root)}, clear=True),
-                  mock.patch.object(engines.subprocess, "Popen", return_value=process)):
+                  mock.patch.object(engines.subprocess, "Popen", return_value=ended(7, stderr="failed"))):
                 with self.assertRaises(RuntimeError):
                     engines.mineru_parse([source], root / "out", "fast", 0, 10)
-                process.returncode = 0
+            with (mock.patch.dict(engines.os.environ, {"MINERU_HOME": str(root)}, clear=True),
+                  mock.patch.object(engines.subprocess, "Popen", return_value=ended())):
                 with self.assertRaisesRegex(RuntimeError, "zip"):
                     engines.mineru_parse([source], root / "out", "fast", 0, 10)
             self.assertFalse((root / ".ready-fast").exists())
@@ -165,8 +171,7 @@ class EngineTests(unittest.TestCase):
             zip_path = root / "out" / "input" / "input.zip"
             zip_path.parent.mkdir(parents=True)
             zip_path.touch()
-            process = mock.Mock(returncode=0)
-            process.communicate.return_value = ("", "")
+            process = ended()
             with (mock.patch.dict(engines.os.environ, {"MINERU_HOME": str(root)}, clear=True),
                   mock.patch.object(engines.subprocess, "Popen", return_value=process),
                   mock.patch.object(engines.Path, "touch", side_effect=OSError("read only")),
@@ -183,8 +188,7 @@ class EngineTests(unittest.TestCase):
             zip_path = root / "out" / "input" / "input.zip"
             zip_path.parent.mkdir(parents=True)
             zip_path.touch()
-            process = mock.Mock(returncode=0)
-            process.communicate.return_value = ("", "")
+            process = ended()
             with (mock.patch.dict(engines.os.environ, {}, clear=True),
                   mock.patch.object(engines.subprocess, "Popen", return_value=process) as popen):
                 engines.mineru_parse([source], root / "out", "fast", 0, 10)
@@ -194,49 +198,188 @@ class EngineTests(unittest.TestCase):
     def test_mineru_failures_and_missing_zip(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            process = mock.Mock(returncode=7)
-            process.communicate.return_value = ("first\nlast", "failure")
-            with mock.patch.object(engines.subprocess, "Popen", return_value=process):
+            with mock.patch.object(engines.subprocess, "Popen", return_value=ended(7, "first\nlast", "failure")):
                 with self.assertRaisesRegex(RuntimeError, "last"):
                     engines.mineru_parse([root / "f0.pdf"], root / "out", "fast", 0, 10)
-            process.returncode = 0
-            with mock.patch.object(engines.subprocess, "Popen", return_value=process):
+            with mock.patch.object(engines.subprocess, "Popen", return_value=ended()):
                 with self.assertRaisesRegex(RuntimeError, "zip"):
                     engines.mineru_parse([root / "f0.pdf"], root / "out", "fast", 0, 10)
 
-    def test_mineru_timeout_kills_process_group(self):
-        with tempfile.TemporaryDirectory() as folder:
-            process = mock.Mock(pid=123)
-            process.communicate.side_effect = [subprocess.TimeoutExpired("mineru", 1), ("", "")]
-            with (mock.patch.object(engines.subprocess, "Popen", return_value=process),
-                  mock.patch.object(engines.os, "killpg", create=True) as killpg,
-                  mock.patch.object(engines.signal, "SIGKILL", 9, create=True)):
-                with self.assertRaisesRegex(RuntimeError, "timed out"):
-                    engines.mineru_parse([Path(folder) / "f0.pdf"], Path(folder) / "out", "fast", 0, 1)
-            killpg.assert_called_once_with(123, 9)
-            self.assertEqual(process.communicate.call_count, 2)
-
     def test_mineru_timeout_reports_race_with_process_exit(self):
         with tempfile.TemporaryDirectory() as folder:
-            process = mock.Mock(pid=123)
-            process.communicate.side_effect = [subprocess.TimeoutExpired("mineru", 1), ("", "")]
+            process = ended()
+            process.pid = 123
+            process.wait.side_effect = [subprocess.TimeoutExpired("mineru", 1), 0]
             with (mock.patch.object(engines.subprocess, "Popen", return_value=process),
                   mock.patch.object(engines.os, "killpg", side_effect=ProcessLookupError, create=True),
                   mock.patch.object(engines.signal, "SIGKILL", 9, create=True)):
                 with self.assertRaisesRegex(RuntimeError, "timed out"):
                     engines.mineru_parse([Path(folder) / "f0.pdf"], Path(folder) / "out", "fast", 0, 1)
 
-    def test_mineru_timeout_does_not_wait_forever_after_kill(self):
+
+class MinerUProcessTests(unittest.TestCase):
+    """_mineru_process on real child processes (Python itself); os.killpg is replaced by a
+    kill of the child alone, so a grandchild that keeps the pipes stays alive as a stray would."""
+
+    def run_child(self, code, timeout=10, on_line=None):
+        return engines._mineru_process([sys.executable, "-c", code], dict(os.environ), timeout,
+                                       on_line)
+
+    def killpg(self):
+        def kill(pid, sig):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:  # the child is gone (Windows: access denied): as killpg would say
+                raise ProcessLookupError from None
+        return (mock.patch.object(engines.os, "killpg", side_effect=kill, create=True),
+                mock.patch.object(engines.signal, "SIGKILL", signal.SIGTERM, create=True))
+
+    def test_lines_of_both_streams_split_at_newline_and_carriage_return(self):
+        lines = []
+        self.run_child("import sys\n"
+                       "sys.stdout.write('out one\\nout two\\n')\n"
+                       "sys.stderr.write('bar 1/2\\rbar 2/2\\nпоследняя\\n')", on_line=lines.append)
+        self.assertEqual(sorted(lines), sorted(["out one", "out two", "bar 1/2", "bar 2/2", "последняя"]))
+
+    def test_error_has_the_tail_of_the_output(self):
+        code = ("import sys\n"
+                "print('\\n'.join(f'line {i}' for i in range(20)))\n"
+                "sys.stderr.write('bad thing\\n')\n"
+                "sys.exit(3)")
+        with self.assertRaises(RuntimeError) as raised:
+            self.run_child(code)
+        message = str(raised.exception)
+        self.assertTrue(message.startswith("MinerU exited with code 3: "))
+        self.assertIn("line 19", message)
+        self.assertIn("bad thing", message)  # stderr after stdout, as before
+        self.assertNotIn("line 15", message)  # five lines only
+
+    def test_a_failing_line_reader_does_not_stop_the_output_drain(self):
+        def broken(line):
+            raise ValueError("bad progress")
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.run_child("print('x' * 100000)\nprint('more\\n' * 20000)", on_line=broken)
+        self.assertEqual(stderr.getvalue().count("WARNING:"), 1)
+
+    def test_timeout_kills_the_process_group(self):
+        patches = self.killpg()
+        with patches[0] as killpg, patches[1]:
+            began = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "MinerU timed out after 1 s"):
+                self.run_child("import time\nprint('loading', flush=True)\ntime.sleep(60)", timeout=1)
+        self.assertLess(time.monotonic() - began, 15)
+        killpg.assert_called_once_with(mock.ANY, signal.SIGTERM)  # SIGKILL, replaced in the test
+
+    def test_a_stray_holding_the_pipes_does_not_hold_the_timeout(self):
+        stray = ("import subprocess, sys, time\n"
+                 "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)'])\n"
+                 "time.sleep(60)")
+        patches = self.killpg()
+        with patches[0], patches[1], mock.patch.object(engines, "MINERU_DRAIN_S", 0.5):
+            began = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                self.run_child(stray, timeout=1)
+        self.assertLess(time.monotonic() - began, 6)  # not until the stray lets the pipes go
+
+    def test_a_stray_after_a_clean_exit_counts_as_a_timeout(self):
+        stray = ("import subprocess, sys\n"
+                 "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)'])")
+        patches = self.killpg()
+        with patches[0] as killpg, patches[1], mock.patch.object(engines, "MINERU_DRAIN_S", 0.5):
+            began = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                self.run_child(stray, timeout=1)
+        self.assertLess(time.monotonic() - began, 6)
+        self.assertEqual(killpg.call_count, 1)  # the group is killed: the stray goes with it
+
+
+WINDOW = ("2026-01-01 00:00:01.000 +00:00 | INFO     | mineru.backend.analysis.pdf.window:"
+          "_log_processing_window:116 - Hybrid processing window {i}/{n}: pages {a}-{b}/{p} ({c} pages)")
+PLAN = ("2026-01-01 00:00:01.000 +00:00 | INFO     | mineru.backend.analysis.pdf.window:"
+        "_log_processing_window_plan:108 - Hybrid processing-window run. page_count={p}, "
+        "window_size=64, total_windows={n}")
+FINISHED = ("2026-01-01 00:00:02.000 +00:00 | INFO     | mineru.backend.analyze:"
+            "_log_infer_performance:26 - model_list infer finished, file_suffix={s}, pages={p}, "
+            "cost=0.73s, speed=1.36 page/s")
+NOISE = ["Loading weights:  28%|##        | 272/961 [00:00<00:00, 2710.82it/s]",
+         "2026-01-01 00:00:00.500 +00:00 | INFO     | mineru.model.vlm.selector:get_vlm_engine:61 - "
+         "Using vllm-async-engine as the inference engine",
+         "Two Step Extraction: 3/6", "", "Batch finished: succeeded=3, skipped=0, failed=0, unprocessed=0."]
+
+
+class MinerULogTests(unittest.TestCase):
+    """The two loguru lines of mineru-kit (written down on a server, without client data)."""
+
+    def watch(self, names, total=None):
+        seen = []
+        files = [(Path(f"/w/in/f{i}{Path(name).suffix}"), {"file": i + 1, "files": total or len(names), "name": name})
+                 for i, name in enumerate(names)]
+        return engines.MinerULog(seen.append, files), seen
+
+    def test_mixed_job_tells_file_and_first_page_of_each_window(self):
+        log, seen = self.watch(["а.docx", "скан.pdf", "б.docx"])
+        for line in [FINISHED.format(s="docx", p=1), *NOISE, PLAN.format(p=3, n=1),
+                     WINDOW.format(i=1, n=1, a=1, b=3, p=3, c=3), *NOISE,
+                     FINISHED.format(s="pdf", p=3), FINISHED.format(s="docx", p=1), *NOISE]:
+            log(line)
+        self.assertEqual(seen, [
+            {"stage": "mineru", "file": 2, "files": 3, "name": "скан.pdf"},  # the docx is ready
+            {"stage": "mineru", "file": 2, "files": 3, "name": "скан.pdf", "page": 1, "pages": 3},
+            {"stage": "mineru", "file": 3, "files": 3, "name": "б.docx"}])  # nothing after the last
+
+    def test_a_long_scan_moves_window_by_window(self):
+        log, seen = self.watch(["скан.pdf"], total=2)  # a drawing of the job is not in MinerU
+        log(WINDOW.format(i=1, n=3, a=1, b=64, p=150, c=64))
+        log(WINDOW.format(i=2, n=3, a=65, b=128, p=150, c=64))
+        self.assertEqual([(s["file"], s["files"], s["page"], s["pages"]) for s in seen],
+                         [(1, 2, 1, 150), (1, 2, 65, 150)])
+
+    def test_noise_and_strange_lines_tell_nothing(self):
+        log, seen = self.watch(["скан.pdf"])
+        for line in [*NOISE, "Hybrid processing window x/y: pages a-b/c",
+                     "model_list infer finished, file_suffix=, pages=", "\x00\ufffd"]:
+            log(line)
+        self.assertEqual(seen, [])
+
+    def test_an_unexpected_suffix_stops_naming_files_but_pages_go_on(self):
+        log, seen = self.watch(["а.pdf", "б.pdf"])
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            log(FINISHED.format(s="docx", p=1))  # not the file waited for: the order is unknown
+            log(WINDOW.format(i=1, n=1, a=1, b=5, p=5, c=5))
+            log(FINISHED.format(s="pdf", p=5))
+        self.assertEqual(seen, [{"stage": "mineru", "page": 1, "pages": 5}])  # no file, no name
+        self.assertEqual(stderr.getvalue().count("WARNING:"), 1)
+        self.assertNotIn("а.pdf", stderr.getvalue())  # no file names in the log
+
+    def test_an_image_is_parsed_as_pdf(self):
+        log, seen = self.watch(["фото.png", "скан.JPG", "б.docx"])
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            log(FINISHED.format(s="pdf", p=1))  # MinerU turns an image into a PDF
+            log(FINISHED.format(s="pdf", p=1))
+        self.assertEqual(seen, [
+            {"stage": "mineru", "file": 2, "files": 3, "name": "скан.JPG"},
+            {"stage": "mineru", "file": 3, "files": 3, "name": "б.docx"}])
+        self.assertEqual(stderr.getvalue(), "")  # the order is still known
+
+    def test_more_files_than_expected_tells_only_pages(self):
+        log, seen = self.watch(["а.pdf"])
+        log(FINISHED.format(s="pdf", p=2))
+        log(WINDOW.format(i=1, n=1, a=1, b=2, p=2, c=2))
+        self.assertEqual(seen, [{"stage": "mineru", "page": 1, "pages": 2}])
+
+    def test_mineru_parse_hands_on_line_to_the_process(self):
         with tempfile.TemporaryDirectory() as folder:
-            process = mock.Mock(pid=123)
-            process.communicate.side_effect = [subprocess.TimeoutExpired("mineru", 1),
-                                               subprocess.TimeoutExpired("mineru", 30)]
-            with (mock.patch.object(engines.subprocess, "Popen", return_value=process),
-                  mock.patch.object(engines.os, "killpg", create=True),
-                  mock.patch.object(engines.signal, "SIGKILL", 9, create=True)):
-                with self.assertRaisesRegex(RuntimeError, "timed out"):
-                    engines.mineru_parse([Path(folder) / "f0.pdf"], Path(folder) / "out", "fast", 0, 1)
-            self.assertEqual(process.communicate.call_args.kwargs["timeout"], 30)
+            root = Path(folder)
+            source = root / "f0.pdf"
+            zip_path = root / "out" / "f0" / "f0.zip"
+            zip_path.parent.mkdir(parents=True)
+            zip_path.touch()
+            lines = []
+            with (mock.patch.dict(engines.os.environ, {}, clear=True),
+                  mock.patch.object(engines.subprocess, "Popen",
+                                    return_value=ended(stderr="a\nb\n"))):
+                engines.mineru_parse([source], root / "out", "fast", 0, 10, on_line=lines.append)
+            self.assertEqual(lines, ["a", "b"])
 
 
 class DwgTests(unittest.TestCase):
