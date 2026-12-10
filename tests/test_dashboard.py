@@ -409,6 +409,25 @@ class DashboardTests(unittest.TestCase):
         self.assertIn('сборка · <b class="stale">хода нет 7 мин</b></small>', stale)
         self.assertNotIn("stale", age("2026-12-05T11:55:00Z"))
         self.assertIn("только что", age("2026-12-05T12:00:09Z"))          # a clock ahead of the page
+        self.assertIn("сборка · только что</small>", age("2026-12-05T12:01:00Z"))  # a minute ahead: still skew
+
+    def test_progress_age_from_the_future_is_not_said(self):
+        at = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+        for stamp in ("2026-12-05T12:01:01Z", "2026-12-05T13:00:00Z", "2099-01-01T00:00:00Z"):
+            line = dashboard.outcome(self.running({"stage": "merge", "at": stamp}), at)
+            self.assertIn("<small>сборка</small>", line)                # the age is unknown, not "только что"
+
+    def test_progress_age_past_an_hour_is_in_hours(self):
+        at = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+
+        def age(stamp):
+            return dashboard.outcome(self.running({"stage": "merge", "at": stamp}), at)
+
+        self.assertIn("хода нет 59 мин</b>", age("2026-12-05T11:00:30Z"))
+        self.assertIn("хода нет 1 ч</b>", age("2026-12-05T11:00:00Z"))
+        self.assertIn("хода нет 1 ч 15 мин</b>", age("2026-12-05T10:44:50Z"))
+        self.assertIn("хода нет 26 ч</b>", age("2026-12-04T10:00:00Z"))   # a day: hours, no minutes
+        self.assertEqual(dashboard.ago(3 * 3600 + 120), "3 ч 2 мин")       # the same words before "назад"
         self.assertEqual(dashboard.STALE_S, 300)
         self.assertIn(".stale{color:var(--doubt)", dashboard.STYLE)       # the amber of HIGH_DOUBTS
 
