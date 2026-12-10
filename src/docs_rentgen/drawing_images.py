@@ -5,6 +5,7 @@ figure by the axes limits. A picture over its limits (objects, seconds, seconds 
 not drawn: a row in review.md and a WARNING in stderr. Without matplotlib no pictures are made."""
 from __future__ import annotations
 
+import functools
 import math
 import re
 import sys
@@ -31,6 +32,7 @@ PAPER = {"1": (841, 594), "2": (594, 420), "3": (420, 297), "4": (297, 210),
          "0": (1189, 841)}  # sizes of А0..А4, mm: width, height (landscape)
 FORMAT = re.compile(r"[аa]([0-4])(?!\d)(?:\s*[хx×]\s*(\d))?")  # А1, А3х3 (lower case)
 SIZE = re.compile(r"\(\s*(\d+(?:[.,]\d+)?)\s*[хx×]\s*(\d+(?:[.,]\d+)?)\s*\)")  # (841х594)
+CYRILLIC = "Ж"  # a letter the fallback font of the texts must have
 
 
 class PictureTimeout(Exception):
@@ -234,6 +236,35 @@ def tamed(entity):
     return entity
 
 
+def fallback_has_cyrillic():
+    """ezdxf has a fallback font, the one for texts whose own font is not found, and it has Cyrillic letters."""
+    from ezdxf.fonts import fonts
+    from ezdxf.fonts.font_manager import FontNotFoundError
+
+    manager = fonts.font_manager
+    name = manager.fallback_font_name()
+    try:
+        return manager.has_font(name) and ord(CYRILLIC) in (manager.get_ttf_font(name).getBestCmap() or {})
+    except FontNotFoundError:  # the cache lists a font file that is gone
+        return False
+
+
+@functools.cache
+def fonts_ready():
+    """True: texts have a fallback font with Cyrillic. ezdxf keeps its font cache in XDG_CACHE_HOME (the models
+    volume in the image): one written before fonts were installed lists none and is never rebuilt by ezdxf,
+    so it is rebuilt here, once per process. Also the check of the image build (Dockerfile)."""
+    from ezdxf.fonts import fonts
+
+    if fallback_has_cyrillic():
+        return True
+    fonts.build_system_font_cache()
+    if fallback_has_cyrillic():
+        return True
+    print("WARNING: no font with Cyrillic for drawing texts", file=sys.stderr)
+    return False
+
+
 def drawn(doc, layout, keep, until, dpi=DPI, fit=False):
     """Draws layout on a new figure and returns its Canvas. keep: handles of the top level
     objects to draw, None - all. IMAGE (raster links to other disks) is never drawn, on any level.
@@ -242,12 +273,14 @@ def drawn(doc, layout, keep, until, dpi=DPI, fit=False):
     from ezdxf.addons.drawing import Frontend, RenderContext
     from ezdxf.addons.drawing.config import BackgroundPolicy, ColorPolicy, Configuration, ImagePolicy
     from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
+    from ezdxf.fonts.font_manager import FontNotFoundError
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
 
     class Limited(Frontend):
         """Every entity drawn, nested ones in blocks and viewports too, passes here: the limits hold."""
         count = 0
+        unfonted = 0  # texts not drawn for want of any font
 
         def draw_entity(self, entity, properties):
             self.count += 1
@@ -255,8 +288,16 @@ def drawn(doc, layout, keep, until, dpi=DPI, fit=False):
                 raise PictureTooBig
             if time.monotonic() > until:
                 raise PictureTimeout
-            super().draw_entity(tamed(entity), properties)
+            entity = tamed(entity)
+            try:
+                super().draw_entity(entity, properties)
+            except FontNotFoundError:  # not even a fallback font: the picture goes on without this text
+                self.pipeline.exit_entity(entity)  # what super() skipped: else the next exit of a block meets this one
+                self.unfonted += 1
+                if self.unfonted == 1:
+                    print("WARNING: drawing texts not drawn: no font", file=sys.stderr)
 
+    fonts_ready()
     fig = Figure(figsize=(SIDE, SIDE), dpi=DPI)
     FigureCanvasAgg(fig)
     ax = fig.add_axes((0, 0, 1, 1))

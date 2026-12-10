@@ -404,6 +404,52 @@ class ImageTests(unittest.TestCase):
         box = self.drawn_text(add)
         self.assertGreater(box[2], 300 * 0.3)  # stretched to x = 40 of 100
 
+    def no_fonts(self):
+        """ezdxf with no font at all, as in an image without fonts: an empty font manager that stays empty."""
+        from ezdxf.fonts import font_manager, fonts
+        drawing_images.fonts_ready.cache_clear()
+        self.addCleanup(drawing_images.fonts_ready.cache_clear)
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(fonts, "font_manager", font_manager.FontManager()))
+        stack.enter_context(mock.patch.object(fonts, "build_system_font_cache"))
+        return stack
+
+    def test_text_with_no_font_at_all_is_skipped_and_the_picture_is_drawn(self):
+        def add(doc, msp):
+            msp.add_line((0, 0), (100, 50))
+            msp.add_mtext("\\fArial|b1;Название\\Pлиста", dxfattribs={"insert": (10, 40), "char_height": 2.5})
+        err = io.StringIO()
+        with self.no_fonts(), contextlib.redirect_stderr(err):
+            box = self.drawn_text(add)  # an MTEXT with inline codes asks for a font file: FontNotFoundError
+        self.assertIsNotNone(box)  # the line is in the picture
+        warnings = [l for l in err.getvalue().splitlines() if l.startswith("WARNING:")]
+        self.assertEqual(warnings, ["WARNING: no font with Cyrillic for drawing texts",  # once per process
+                                    "WARNING: drawing texts not drawn: no font"])  # once per picture, no drawing text
+
+    def test_text_with_no_font_inside_a_block_is_skipped_and_the_picture_is_drawn(self):
+        def add(doc, msp):
+            msp.add_line((0, 0), (100, 50))
+            block = doc.blocks.new("ШТАМП")
+            block.add_mtext("\\fArial|b1;Название\\Pлиста", dxfattribs={"insert": (10, 40), "char_height": 2.5})
+            block.add_line((0, 10), (100, 10))
+            msp.add_blockref("ШТАМП", (0, 0))
+        with self.no_fonts(), contextlib.redirect_stderr(io.StringIO()):
+            box = self.drawn_text(add)  # the entity stack of ezdxf is left as it was: no "entity stack mismatch"
+        self.assertIsNotNone(box)
+
+    def test_font_cache_with_no_fonts_is_rebuilt_once(self):
+        from ezdxf.fonts import fonts
+        real = fonts.font_manager
+
+        def rebuild():  # what build_system_font_cache does once fonts are installed
+            fonts.font_manager.clear()
+            fonts.font_manager.loads(real.dumps())
+        with self.no_fonts():
+            with mock.patch.object(fonts, "build_system_font_cache", side_effect=rebuild) as build:
+                self.assertTrue(drawing_images.fonts_ready())  # the cache on the volume was written before the fonts
+                self.assertTrue(drawing_images.fonts_ready())
+        self.assertEqual(build.call_count, 1)
+
     def test_lines_are_not_thinner_than_one_and_a_half_pixels_of_the_picture(self):
         doc = ezdxf.new("R2010")
         doc.modelspace().add_line((0, 0), (100, 50))
