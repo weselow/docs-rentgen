@@ -268,7 +268,7 @@ class MinerUProcessTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "MinerU timed out after 1 s"):
                 self.run_child("import time\nprint('loading', flush=True)\ntime.sleep(60)", timeout=1)
         self.assertLess(time.monotonic() - began, 15)
-        self.assertEqual(killpg.call_count, 1)
+        killpg.assert_called_once_with(mock.ANY, signal.SIGTERM)  # SIGKILL, replaced in the test
 
     def test_a_stray_holding_the_pipes_does_not_hold_the_timeout(self):
         stray = ("import subprocess, sys, time\n"
@@ -350,6 +350,16 @@ class MinerULogTests(unittest.TestCase):
         self.assertEqual(seen, [{"stage": "mineru", "page": 1, "pages": 5}])  # no file, no name
         self.assertEqual(stderr.getvalue().count("WARNING:"), 1)
         self.assertNotIn("а.pdf", stderr.getvalue())  # no file names in the log
+
+    def test_an_image_is_parsed_as_pdf(self):
+        log, seen = self.watch(["фото.png", "скан.JPG", "б.docx"])
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            log(FINISHED.format(s="pdf", p=1))  # MinerU turns an image into a PDF
+            log(FINISHED.format(s="pdf", p=1))
+        self.assertEqual(seen, [
+            {"stage": "mineru", "file": 2, "files": 3, "name": "скан.JPG"},
+            {"stage": "mineru", "file": 3, "files": 3, "name": "б.docx"}])
+        self.assertEqual(stderr.getvalue(), "")  # the order is still known
 
     def test_more_files_than_expected_tells_only_pages(self):
         log, seen = self.watch(["а.pdf"])

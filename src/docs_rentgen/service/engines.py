@@ -27,6 +27,7 @@ MINERU_TAIL = 5  # Lines of MinerU output in its error.
 MINERU_DRAIN_S = 30  # s to wait for MinerU and its output readers after the kill.
 MINERU_WINDOW = re.compile(r"Hybrid processing window \d+/\d+: pages (\d+)-\d+/(\d+)\b")  # a window starts
 MINERU_FINISHED = re.compile(r"model_list infer finished, file_suffix=(\w+), pages=\d+")  # a file is ready
+MINERU_AS_PDF = {"png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff", "jp2"}  # images MinerU parses as PDF
 
 
 def free_gpu(gpus=None, min_free_mib=8000, timeout=30) -> int | None:
@@ -78,7 +79,13 @@ def _read_lines(stream, tail, on_line):
 def _mineru_process(cmd, env, timeout, on_line=None):
     """Run MinerU, its two pipes read in threads, each line to on_line. Past timeout (the
     process, or a stray of its group that keeps the pipes open) the group is killed; the
-    readers get MINERU_DRAIN_S and are left behind after that (daemon threads)."""
+    readers get MINERU_DRAIN_S and are left behind after that (daemon threads).
+
+    Known limit: a child that left the group (setsid) survives killpg and may keep the pipes
+    open; then its two reader threads stay blocked in read with both pipes open for as long as
+    the service runs, and may still report progress of a job already failed (the write changes
+    nothing). The pipes are not closed from here: closing a file under a thread blocked
+    reading it is not safe in CPython. Rare: vLLM's engine process stays in the group."""
     try:
         process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    text=True, encoding="utf-8", errors="replace",
@@ -129,7 +136,8 @@ class MinerULog:
     by the keys of core.Progress. files: [(path, {file, files, name})], the parse's paths in
     order with their place among all files of the job. mineru-kit parses its files one by one
     in that order: a window line «pages a-b/P» tells page a of P of the file under way, «infer
-    finished, file_suffix=s» moves to the next one. A suffix other than the awaited file's means
+    finished, file_suffix=s» moves to the next one (an image is told as pdf: MinerU turns it into
+    one). A suffix other than the awaited file's means
     the order is not known: from then on only pages are told, no file or name. Other lines
     change nothing. Called from both reader threads."""
 
@@ -156,7 +164,8 @@ class MinerULog:
         current = self._current()
         if current is None:
             return
-        if Path(current[0]).suffix.lower().lstrip(".") != suffix.lower():
+        awaited = Path(current[0]).suffix.lower().lstrip(".")
+        if ("pdf" if awaited in MINERU_AS_PDF else awaited) != suffix.lower():
             self.lost = True
             print("WARNING: MinerU output order not recognized: no file names in progress",
                   file=sys.stderr)
