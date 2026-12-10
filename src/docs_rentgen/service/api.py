@@ -452,7 +452,8 @@ def health_report(vl, gpu, settings, jobs):
         except Exception:  # health must answer whatever the model client does
             model = "unreachable"
         try:  # busy: any lane at work (a deploy waits for it); lanes: which one
-            busy, lanes = jobs.busy(), jobs.lanes()
+            lanes = jobs.lanes()  # one read: busy and lanes always agree
+            busy = any(lanes.values())
         except Exception:  # health must answer even when the job database cannot be read
             busy = lanes = None
         answer = {"status": "ok", "vl": model, "gpu": gpu.status,

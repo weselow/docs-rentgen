@@ -215,13 +215,14 @@ class JobsTests(unittest.TestCase):
         with zipfile.ZipFile(self.jobs.result_path(job_id)) as z:
             self.assertIn("план/document.md", z.namelist())
 
-    def test_busy_counts_running_but_not_queued_jobs(self):
+    def test_lanes_count_running_but_not_queued_jobs(self):
         first, second = self.submit("а.pdf"), self.submit("б.pdf")
-        self.assertFalse(self.jobs.busy())
+        idle = {"heavy": False, "light": False}
+        self.assertEqual(self.jobs.lanes(), idle)
         self.assertTrue(self.jobs.claim(first, {}))
-        self.assertTrue(self.jobs.busy())
+        self.assertEqual(self.jobs.lanes(), {"heavy": True, "light": False})
         self.assertTrue(self.jobs.finish(first, [], {}))
-        self.assertFalse(self.jobs.busy())  # second is still queued
+        self.assertEqual(self.jobs.lanes(), idle)  # second is still queued
 
     def test_two_jobs_run_one_after_another(self):
         first, second = self.submit("а.pdf"), self.submit("б.pdf")

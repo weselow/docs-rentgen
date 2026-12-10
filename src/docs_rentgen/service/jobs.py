@@ -326,10 +326,6 @@ class Jobs:
             result.append(public(job, positions[lane(job)] if queued else None))
         return result
 
-    def busy(self):
-        """Whether any job is running; queued jobs survive a restart."""
-        return bool(self._all("SELECT 1 FROM jobs WHERE state = 'running' LIMIT 1"))
-
     def lanes(self):
         """Whether each lane has a running job: {"heavy": bool, "light": bool}."""
         running = {lane({"files": json.loads(r["files"])})

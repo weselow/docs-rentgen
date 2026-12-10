@@ -538,7 +538,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual((state["lane"], state["position"]), ("light", 1))
 
     def test_health_keeps_answering_when_busy_check_fails(self):
-        with mock.patch.object(self.jobs, "busy", side_effect=OSError("disk unavailable")):
+        with mock.patch.object(self.jobs, "lanes", side_effect=OSError("disk unavailable")):
             response = self.client.get("/health")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["busy"], None)
