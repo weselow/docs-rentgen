@@ -665,7 +665,7 @@ class EntryTests(unittest.TestCase):
             worker.start()
         started = time.monotonic()
         service.stop()
-        self.assertLess(time.monotonic() - started, entry.STOP_WAIT)  # one limit, not one per worker
+        self.assertLess(time.monotonic() - started, entry.STOP_WAIT / 2)  # one limit, not one per worker
         self.assertFalse(any(w._thread.is_alive() for w in workers))
 
     def test_main_clears_uploads_left_by_a_crash(self):
