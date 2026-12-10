@@ -261,7 +261,7 @@ def drawn(doc, layout, keep, until, dpi=DPI, fit=False):
     FigureCanvasAgg(fig)
     ax = fig.add_axes((0, 0, 1, 1))
     if not fit:  # the exact extents of every curve added to widen the limits: about half the drawing of a big model
-        ax._update_patch_limits = lambda patch: None
+        ax._update_patch_limits = lambda patch: None  # private API of matplotlib 3.11.2: look here first when it is updated
     config = Configuration(background_policy=BackgroundPolicy.WHITE, color_policy=ColorPolicy.COLOR,
                            image_policy=ImagePolicy.IGNORE, min_lineweight=MIN_LINE_PIXELS * 72 / dpi)  # points
     Limited(RenderContext(doc), MatplotlibBackend(ax, adjust_figure=False), config).draw_layout(
