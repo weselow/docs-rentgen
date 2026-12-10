@@ -1,4 +1,4 @@
-"""python -m docs_rentgen.service: reads the RENTGEN_* variables, starts the worker, the model
+"""python -m docs_rentgen.service: reads the RENTGEN_* variables, starts the workers, the model
 loading and the clean-up, and serves the API, dashboard and MCP on one port (docs/SERVICE.md).
 One process, one uvicorn worker: nothing locks the data folder."""
 from __future__ import annotations
@@ -90,21 +90,23 @@ class Service:
     """The parts of a running service."""
     settings: api.Settings
     jobs: Jobs
-    worker: Worker
+    workers: list[Worker]  # heavy (GPU, MinerU) and light (drawings alone)
     vl: OllamaVL
     app: object
     stop_event: threading.Event
 
     def start(self):
-        """The worker first (it recovers jobs a restart left running), then the rest."""
-        self.worker.start()
+        """The workers first (they recover jobs a restart left running), then the rest."""
+        for worker in self.workers:
+            worker.start()
         threading.Thread(target=keep_model, args=(self.vl, self.stop_event), daemon=True,
                          name="rentgen-model").start()
         retention.start(self.settings, self.jobs)
 
     def stop(self):
         self.stop_event.set()
-        self.worker.stop(timeout=5)  # between jobs; a job under way is taken back after a restart
+        for worker in self.workers:
+            worker.stop(timeout=5)  # between jobs; a job under way is taken back after a restart
 
 
 def build(settings):
@@ -115,12 +117,14 @@ def build(settings):
     incoming.mkdir(parents=True, exist_ok=True)
     vl, gpu = OllamaVL(settings.ollama_url, settings.vl_model, settings.vl_keep_alive, log=log), api.GpuWatch()
     engines = Engines(ocr=core.OCR(), vl=vl, free_gpu=gpu.wrap(engine_module.free_gpu))
-    worker = Worker(jobs, engines, WorkerSettings(
+    worker_settings = WorkerSettings(
         gpus=settings.gpus, min_free_mib=settings.min_free_mib, job_timeout=settings.job_timeout,
-        gpu_wait=settings.gpu_wait))
+        gpu_wait=settings.gpu_wait)
+    workers = [Worker(jobs, engines, worker_settings),  # the light one never calls free_gpu
+               Worker(jobs, engines, worker_settings, light=True)]
     routes = [*api.routes(settings, jobs, api.health_report(vl, gpu, settings, jobs)),
               *dashboard.routes(settings, jobs), *mcp.routes(settings, jobs)]
-    return Service(settings, jobs, worker, vl, api.make_app(routes), threading.Event())
+    return Service(settings, jobs, workers, vl, api.make_app(routes), threading.Event())
 
 
 def main(argv=None, environ=None):

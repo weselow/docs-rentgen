@@ -616,7 +616,7 @@ class EntryTests(unittest.TestCase):
             seen["kw"] = kw
             seen["health"] = TestClient(app).get("/health").json()
             seen["no_key"] = TestClient(app).post("/jobs").status_code
-            self.assertTrue(seen["worker"].is_alive())
+            self.assertTrue(all(t.is_alive() for t in seen["workers"]))
 
         started = threading.Event()
         vl.ensure_model = lambda: started.set()
@@ -624,7 +624,8 @@ class EntryTests(unittest.TestCase):
 
         def start(service):
             real_start(service)
-            seen["worker"] = service.worker._thread
+            seen["workers"] = [w._thread for w in service.workers]
+            seen["lanes"] = sorted(w.lane for w in service.workers)
 
         with mock.patch.object(entry, "OllamaVL", return_value=vl) as vl_class, \
                 mock.patch("uvicorn.run", side_effect=run), \
@@ -637,6 +638,7 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(seen["health"], {"status": "ok", "vl": "ok", "gpu": "unknown",
                                           "version": "dev", "busy": False})
         self.assertEqual(seen["no_key"], 401)
+        self.assertEqual(seen["lanes"], ["heavy", "light"])     # drawings do not wait for scans
         self.assertIs(seen["kw"].get("access_log"), False)       # our own log lines only
         self.assertNotIn("workers", seen["kw"])                  # one process: no lock on the volume
         settings, jobs = retention_start.call_args.args
