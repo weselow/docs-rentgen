@@ -121,23 +121,36 @@ class Canvas:
 
 
 def artist_box(a):
-    """Bounding box [x0, y0, x1, y1] of an artist in data units; None when unknown (it is then always drawn)."""
+    """Bounding box [x0, y0, x1, y1] of an artist in data units; None when unknown (it is then always drawn).
+    Lines and patches: by the vertices, the control points of curves too - a little wider than the exact
+    extents of the curves, which is enough to cull and many times cheaper on a big model."""
     from matplotlib.collections import Collection
     from matplotlib.lines import Line2D
     from matplotlib.patches import Patch
     try:
         if isinstance(a, Line2D):
-            box = a.get_path().get_extents()
+            values = vertex_box(a.get_path())
         elif isinstance(a, Patch):
-            box = a.get_path().get_extents(a.get_patch_transform())
+            values = vertex_box(a.get_path(), a.get_patch_transform())
         elif isinstance(a, Collection):
             box = a.get_datalim(a.axes.transData)
+            values = [box.x0, box.y0, box.x1, box.y1]
         else:
             return None
     except Exception:  # an artist with no box is just always drawn
         return None
-    values = [box.x0, box.y0, box.x1, box.y1]
-    return values if all(math.isfinite(v) for v in values) else None
+    return values if values and all(math.isfinite(v) for v in values) else None
+
+
+def vertex_box(path, transform=None):
+    """[x0, y0, x1, y1] of the vertices of a matplotlib path (the points of CLOSEPOLY are not points), None when it has none."""
+    from matplotlib.path import Path as Curve
+    v = path.vertices if path.codes is None else path.vertices[path.codes != Curve.CLOSEPOLY]
+    if not len(v):
+        return None
+    v = v if transform is None else transform.transform(v)
+    (x0, y0), (x1, y1) = v.min(axis=0), v.max(axis=0)
+    return [float(x0), float(y0), float(x1), float(y1)]
 
 
 def show_only(canvas, region, margin=0.02):
@@ -193,10 +206,11 @@ def tamed(entity):
     return entity
 
 
-def drawn(doc, layout, keep, until, dpi=DPI):
+def drawn(doc, layout, keep, until, dpi=DPI, fit=False):
     """Draws layout on a new figure and returns its Canvas. keep: handles of the top level
     objects to draw, None - all. IMAGE (raster links to other disks) is never drawn, on any level.
-    dpi: of the picture to be saved; lines are drawn not thinner than MIN_LINE_PIXELS of it."""
+    dpi: of the picture to be saved; lines are drawn not thinner than MIN_LINE_PIXELS of it.
+    fit: the axes limits follow what is drawn (a picture with no region); else saved() sets them."""
     from ezdxf.addons.drawing import Frontend, RenderContext
     from ezdxf.addons.drawing.config import BackgroundPolicy, ColorPolicy, Configuration, ImagePolicy
     from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
@@ -218,6 +232,8 @@ def drawn(doc, layout, keep, until, dpi=DPI):
     fig = Figure(figsize=(SIDE, SIDE), dpi=DPI)
     FigureCanvasAgg(fig)
     ax = fig.add_axes((0, 0, 1, 1))
+    if not fit:  # the exact extents of every curve added to widen the limits: about half the drawing of a big model
+        ax._update_patch_limits = lambda patch: None
     config = Configuration(background_policy=BackgroundPolicy.WHITE, color_policy=ColorPolicy.COLOR,
                            image_policy=ImagePolicy.IGNORE, min_lineweight=MIN_LINE_PIXELS * 72 / dpi)  # points
     Limited(RenderContext(doc), MatplotlibBackend(ax, adjust_figure=False), config).draw_layout(
@@ -302,7 +318,7 @@ class Pictures:
         def make():
             view = sheet_view(layout)
             dpi = min(DPI, MAX_PIXELS / max(view[1])) if view else DPI
-            canvas = drawn(self.doc, layout, None, self.until, dpi)
+            canvas = drawn(self.doc, layout, None, self.until, dpi, fit=not view)
             saved(canvas, self.path(name), view and view[0], view[1] if view else (SIDE, SIDE), dpi)
             return f"images/{name}"
         return self.guarded(page, where, make)

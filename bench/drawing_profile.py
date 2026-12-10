@@ -6,11 +6,7 @@ time of drawing (ezdxf Frontend into a matplotlib figure) and of savefig apart, 
 the entities drawn by type (nested ones in blocks and viewports too) with the time spent in each type
 apart from its children; the entities of the model and of each sheet by type; cProfile top 20 by
 cumulative time and top 15 by own time. --text and --hatch draw texts and hatches by another
-ezdxf policy (TextPolicy, HatchPolicy names) to see what a simpler drawing would save. Two trials of
-cheaper code: --no-patch-limits stops matplotlib from widening the data limits by the exact extents of
-every patch added (Axes._update_patch_limits; the axes limits are set by hand anyway), --rough-boxes
-takes the boxes of the artists for culling from the min and max of their vertices instead of the exact
-Bezier extents (Path.get_extents). --limits keeps the limits of the service (MAX_SECONDS, TOTAL_SECONDS); without it
+ezdxf policy (TextPolicy, HatchPolicy names) to see what a simpler drawing would save. --limits keeps the limits of the service (MAX_SECONDS, TOTAL_SECONDS); without it
 they are lifted so that the whole cost is seen. Pictures go to a temporary folder, removed at the end."""
 from __future__ import annotations
 
@@ -18,7 +14,6 @@ import argparse
 import collections
 import cProfile
 import io
-import math
 import pstats
 import sys
 import tempfile
@@ -74,10 +69,10 @@ class Pictures:
         self.drawn, self.saved = di.drawn, di.saved
 
     def install(self):
-        def drawn(doc, layout, keep, until, dpi=di.DPI):
+        def drawn(doc, layout, keep, until, dpi=di.DPI, fit=False):
             self.meter.take()
             start = time.perf_counter()
-            canvas = self.drawn(doc, layout, keep, until, dpi)
+            canvas = self.drawn(doc, layout, keep, until, dpi, fit)
             count, seconds = self.meter.take()
             kind = "model" if layout.is_modelspace else "sheet"
             self.rows.append({"what": f"draw {kind}", "seconds": time.perf_counter() - start,
@@ -154,40 +149,6 @@ def print_pictures(rows):
             print(f"| {r['what']} | {r['seconds']:.1f} | {r['pixels']} at {r['dpi']} dpi, {r['kb']} KB | | |")
 
 
-def trials(no_patch_limits, rough_boxes):
-    """Swaps in the cheaper code of the trials asked for."""
-    if no_patch_limits:
-        from matplotlib.axes import Axes
-        Axes._update_patch_limits = lambda self, patch: None
-    if rough_boxes:
-        di.artist_box = rough_box
-
-
-def rough_box(a):
-    """artist_box from the min and max of the vertices (control points of curves included): a box a bit
-    wider than the exact one, which is enough to cull."""
-    import numpy as np
-    from matplotlib.lines import Line2D
-    from matplotlib.patches import Patch
-    from matplotlib.path import Path as MplPath
-    try:
-        if isinstance(a, Line2D):
-            path, transform = a.get_path(), None
-        elif isinstance(a, Patch):
-            path, transform = a.get_path(), a.get_patch_transform()
-        else:
-            return di.artist_box(a)
-        v = path.vertices if path.codes is None else path.vertices[path.codes != MplPath.CLOSEPOLY]
-        v = v if transform is None else transform.transform(v)
-    except Exception:  # as artist_box: an artist with no box is always drawn
-        return None
-    if not len(v):
-        return None
-    (x0, y0), (x1, y1) = np.nanmin(v, axis=0), np.nanmax(v, axis=0)
-    values = [float(x0), float(y0), float(x1), float(y1)]
-    return values if all(math.isfinite(x) for x in values) else None
-
-
 def run(path, out, limits, text=None, hatch=None):
     if not limits:
         di.MAX_SECONDS, di.TOTAL_SECONDS = 10 ** 6, 10 ** 6
@@ -216,11 +177,8 @@ def main():
     parser.add_argument("dxf")
     parser.add_argument("--text", help="ezdxf TextPolicy: FILLING (as the service), OUTLINE, REPLACE_RECT, IGNORE")
     parser.add_argument("--hatch", help="ezdxf HatchPolicy: NORMAL (as the service), SHOW_OUTLINE, IGNORE")
-    parser.add_argument("--no-patch-limits", action="store_true", help="trial: no Axes._update_patch_limits")
-    parser.add_argument("--rough-boxes", action="store_true", help="trial: boxes for culling by min/max of vertices")
     parser.add_argument("--limits", action="store_true", help="keep MAX_SECONDS and TOTAL_SECONDS of the service")
     args = parser.parse_args()
-    trials(args.no_patch_limits, args.rough_boxes)
     with tempfile.TemporaryDirectory() as out:
         doc, sheets, stages, rows, pics, profile = run(args.dxf, out, args.limits, args.text, args.hatch)
     print("## Stages\n")

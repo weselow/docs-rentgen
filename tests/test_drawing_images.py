@@ -283,6 +283,71 @@ class ImageTests(unittest.TestCase):
         with Image.open(self.dir / "whole.png") as whole, Image.open(self.dir / "cut.png") as cut:
             self.assertEqual(whole.tobytes(), cut.tobytes())
 
+    def curves(self):
+        """A model of curves, fills, texts and linetypes: what matplotlib draws as patches, lines and collections."""
+        doc = ezdxf.new("R2018", setup=True)
+        msp = doc.modelspace()
+        msp.add_circle((50, 40), 30)
+        msp.add_arc((120, 40), 25, 10, 200)
+        msp.add_ellipse((60, 90), (30, 0), 0.5)
+        msp.add_lwpolyline([(0, 0, 0, 0, 0.8), (40, 10), (80, 0, 0, 0, -1), (100, 30)])
+        hatch = msp.add_hatch(color=3)
+        hatch.paths.add_polyline_path([(10, 10), (40, 10), (40, 30), (10, 30)])
+        msp.add_text("Колодец", height=6, dxfattribs={"insert": (40, 60)})
+        msp.add_mtext("Труба\\Pдве строки", dxfattribs={"insert": (100, 90), "char_height": 5})
+        for i in range(40):
+            msp.add_line((i * 5, -20), (i * 5 + 40, 110), dxfattribs={"linetype": "DASHED" if i % 2 else "CONTINUOUS"})
+        return doc
+
+    def test_model_is_drawn_without_widening_the_axes_by_every_patch_and_looks_the_same(self):
+        from matplotlib.axes import Axes
+        doc = self.curves()
+        with mock.patch.object(Axes, "_update_patch_limits", autospec=True, side_effect=Axes._update_patch_limits) as widen:
+            fast = drawing_images.drawn(doc, doc.modelspace(), None, time.monotonic() + 60)
+        self.assertEqual(widen.call_count, 0)  # saved() sets the limits: the exact extents of each curve are not needed
+        exact = drawing_images.drawn(doc, doc.modelspace(), None, time.monotonic() + 60, fit=True)
+        for name, canvas in (("fast", fast), ("exact", exact)):
+            drawing_images.saved(canvas, self.dir / f"{name}.png", [-10, -30, 250, 120], drawing_images.figsize(260, 150))
+        with Image.open(self.dir / "fast.png") as a, Image.open(self.dir / "exact.png") as b:
+            self.assertEqual(a.tobytes(), b.tobytes())
+
+    def test_sheet_with_no_paper_is_drawn_by_what_it_holds(self):
+        def fill(doc, msp):
+            self.sheet(doc, "Лист 1", (420, 297)).add_circle((200, 150), 50)  # a circle is a patch: no limits from it, no picture
+        with mock.patch.object(drawing_images, "sheet_view", return_value=None):
+            report, md, review, out = self.run_convert(self.build(fill))
+        self.assertGreater(dark_pixels(out / "images" / "sheet-2.png"), 100)  # the axes fit the circle
+
+    def test_boxes_for_culling_skip_exact_curve_extents_and_hold_the_exact_ones(self):
+        from matplotlib.lines import Line2D
+        from matplotlib.patches import Patch
+        from matplotlib.path import Path as MplPath
+        doc = self.curves()
+        canvas = drawing_images.drawn(doc, doc.modelspace(), None, time.monotonic() + 60)
+        with mock.patch.object(MplPath, "get_extents", side_effect=AssertionError("exact extents of curves are slow")):
+            drawing_images.show_only(canvas, [0, 0, 50, 50])
+        boxes = dict(canvas.boxes)
+        shapes = [a for a in (*canvas.ax.lines, *canvas.ax.patches) if isinstance(a, (Line2D, Patch))]
+        self.assertTrue(shapes)
+        for a in shapes:
+            exact = a.get_path().get_extents(None if isinstance(a, Line2D) else a.get_patch_transform())
+            x0, y0, x1, y1 = boxes[a]  # every line and patch has a box: none is drawn on every picture
+            self.assertTrue(x0 <= exact.x0 + 1e-9 and y0 <= exact.y0 + 1e-9 and x1 >= exact.x1 - 1e-9 and y1 >= exact.y1 - 1e-9)
+        self.assertTrue(any(b for a, b in canvas.boxes if a in canvas.ax.collections))  # collections keep their boxes
+
+    def test_cutting_curves_and_texts_leaves_the_same_pixels_as_drawing_them_whole(self):
+        doc = self.curves()
+        canvas = drawing_images.drawn(doc, doc.modelspace(), None, time.monotonic() + 60)
+        for i, region in enumerate(([0, 0, 60, 50], [90, 20, 160, 100], [30, 50, 130, 100])):
+            inches = drawing_images.figsize(region[2] - region[0], region[3] - region[1])
+            drawing_images.saved(canvas, self.dir / f"whole{i}.png", region, inches)
+            drawing_images.saved(canvas, self.dir / f"cut{i}.png", region, inches, cull=True)
+            self.assertTrue(any(not a.get_visible() for a, _ in canvas.boxes))  # something lay off the region
+            with Image.open(self.dir / f"whole{i}.png") as whole, Image.open(self.dir / f"cut{i}.png") as cut:
+                self.assertEqual(whole.tobytes(), cut.tobytes(), region)
+            for a, _ in canvas.boxes:
+                a.set_visible(True)
+
     def test_warnings_in_stderr_are_english_and_carry_no_drawing_text(self):
         def fill(doc, msp):
             self.form3(msp, 1000, 500)
