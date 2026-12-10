@@ -44,10 +44,20 @@ curl -H "Authorization: Bearer $RENTGEN_KEY" -F file=@скан.pdf -F file=@см
      "tier": "advanced", "text_ocr": "paddle-vl", "box": null,
      "files": [{"name": "скан.pdf", "pages": 12, "blocks": 340, "doubts": 7}],
      "steps": {"wait_s": 3, "mineru_s": 68, "blocks_s": 41, "merge_s": 9, "run_s": 118},
-     "error": null, "message": null, "result_until": "2026-12-05T15:02:03Z"}
+     "error": null, "message": null, "result_until": "2026-12-05T15:02:03Z", "progress": null}
 ```
 
 `lane` — полоса задания: `light`, если все файлы — чертежи или офисные, иначе `heavy`. `position` — место в очереди своей полосы, у задания не в очереди — `null`. В очереди: `{"id": "…", "state": "queued", "lane": "light", "position": 1, …}`.
+
+`progress` — ход задания в работе, у остальных состояний `null`. В работе:
+
+```text
+200 {"id": "5f0c…7a54", "state": "running", "lane": "heavy", "position": null, …,
+     "progress": {"stage": "merge", "file": 1, "files": 2, "name": "скан.pdf", "page": 7, "pages": 12,
+                  "at": "2026-12-04T15:01:40Z"}}
+```
+
+Ключи: `stage` — этап: `mineru` (разбор MinerU; до него `files` — сколько файлов идёт в MinerU, `pages` — сумма страниц PDF), `blocks` (чтение сомнительных блоков через PaddleOCR-VL: `blocks_done` из `blocks`), `merge` (сборка); `file` и `files` — номер файла среди всех файлов задания и их число; `name` — имя файла; `page` и `pages` — страница текущего прохода (у офисного файла — раздел или лист). Пустые ключи не передаются. `at` — когда ход записан, UTC. Ход пишется в базу не чаще раза в 2 с, смена этапа или файла — сразу. Ход, который не менялся несколько минут, виден по старому `at`: задание долго идёт одним шагом (большой файл в MinerU) или зависло. После перезапуска сервиса задание начинает ход заново. Сбой записи хода не роняет задание: в журнале одна строка `progress_failed`, дальше ход этого задания не обновляется.
 
 **GET /jobs/{id}/result** — zip потоком, `application/zip`: `curl -H "Authorization: Bearer $RENTGEN_KEY" -o result.zip http://gpu-host:8080/jobs/5f0c…7a54/result`. Внутри по папке на файл, по имени без расширения: `document.md`, `review.md`, `report.json`, `blocks.jsonl`, `mineru.zip`, `images/`. Не готово — 409 `not_ready`; задание с ошибкой (`failed`) — тоже 409 `not_ready`, в `message` сказано, что результата нет из-за ошибки; удалено или срок `result_until` прошёл — 410, не дожидаясь уборки.
 
@@ -122,7 +132,7 @@ curl -H "Authorization: Bearer $RENTGEN_KEY" -F file=@скан.pdf -F file=@см
 | Инструмент | Вход | Выход |
 |---|---|---|
 | `submit_document` | `url` (необязательный `filename`, если по ссылке не видно имени с расширением) или `content_base64` + `filename`; `tier`; `box` (рамка чертежа, «x0 y0 x1 y1») | `{"id": "…", "state": "queued"}` |
-| `job_status` | `id` | то же, что GET /jobs/{id}, с полосой `lane` и местом `position` в её очереди |
+| `job_status` | `id` | то же, что GET /jobs/{id}, с полосой `lane`, местом `position` в её очереди и ходом `progress` |
 | `read_document` | `id`, `file` (если файлов несколько), `from_page`, `to_page` (не больше 10 страниц) | текст `document.md` по меткам страниц; `next_page`, `note` |
 | `read_review` | `id`, `file` (если файлов несколько), `from_page`, `to_page` (не больше 10 страниц) | текст `review.md` по страницам; `doubts`, `next_page`, `note` |
 

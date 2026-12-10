@@ -130,7 +130,7 @@ class JobsTests(unittest.TestCase):
         self.assertEqual(self.jobs.get(job_id)["box"], [1.0, 2.0, 30.0, 40.0])
         seen = []
 
-        def rentgen(pairs, out, parse, read, ocr, dpi, dwg_to_dxf, box):
+        def rentgen(pairs, out, parse, read, ocr, dpi, dwg_to_dxf, box, progress=None):
             seen.append(box)
             return iter([{"pages": 1, "review": [], "blocks_s": 0, "merge_s": 0}] * len(pairs))
         with mock.patch("docs_rentgen.service.jobs.core.rentgen", rentgen):
@@ -684,7 +684,7 @@ class JobsTests(unittest.TestCase):
 
     def test_text_ocr_picks_reader(self):
         class VL:
-            def read(self, crops):
+            def read(self, crops, done=None):
                 return {}
 
         vl = VL()
@@ -770,6 +770,136 @@ class JobsTests(unittest.TestCase):
         self.assertFalse(orphan.exists())
         self.assertTrue(young.exists())
         self.assertTrue((self.job_dir(job_id) / "in" / "f0.pdf").exists())
+
+    # --- progress of a running job ------------------------------------------------------
+
+    def raw_progress(self, job_id):
+        return self.jobs._all("SELECT progress FROM jobs WHERE id = ?", job_id)[0][0]
+
+    def test_a_database_without_the_progress_column_is_migrated(self):
+        data = self.tmp / "old"
+        data.mkdir()
+        db = sqlite3.connect(data / "jobs.sqlite")
+        old = re.sub(r"\n\s+(box|progress) TEXT,[^\n]*", "", jobs_module.SCHEMA)  # before box and progress
+        self.assertNotIn("progress", old)
+        db.execute(old)
+        db.execute("INSERT INTO jobs (id, client, state, tier, text_ocr, files, created)"
+                   " VALUES ('b' || hex(randomblob(15)), 'proj', 'done', 'basic', 'rapidocr', '[]', '2026-01-01T00:00:00Z')")
+        db.commit()
+        db.close()
+        jobs = Jobs(data)
+        self.addCleanup(jobs.close)
+        (job,) = jobs.list()
+        self.assertEqual((job["box"], job["progress"]), (None, None))
+        Jobs(data).close()  # a second open: the columns are there, no second ALTER
+
+    def test_progress_is_written_only_for_an_own_running_job(self):
+        job_id = self.submit()
+        self.assertFalse(self.jobs.progress(job_id, {"stage": "mineru"}))  # still queued
+        self.assertIsNone(self.jobs.get(job_id)["progress"])
+        self.assertTrue(self.jobs.claim(job_id, {}))
+        self.assertTrue(self.jobs.progress(job_id, {"stage": "mineru", "pages": 3}))
+        shown = self.jobs.get(job_id)["progress"]
+        self.assertEqual({k: shown[k] for k in ("stage", "pages")}, {"stage": "mineru", "pages": 3})
+        self.assertRegex(shown["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")  # UTC, whole seconds
+        other = Jobs(self.tmp / "data")
+        self.addCleanup(other.close)
+        self.assertFalse(other.progress(job_id, {"stage": "merge"}))  # another owner's job
+        self.assertEqual(self.jobs.get(job_id)["progress"]["stage"], "mineru")
+
+    def test_progress_is_shown_only_while_running(self):
+        job_id = self.submit()
+        self.jobs._update(job_id, {"progress": '{"stage": "merge"}'}, "1")  # a tail of an old row
+        self.assertIsNone(self.jobs.get(job_id)["progress"])  # queued: none shown
+
+    def test_progress_is_cleared_by_claim_finish_and_fail(self):
+        first, second = self.submit("а.pdf"), self.submit("б.pdf")
+        self.jobs._update(first, {"progress": '{"stage": "merge"}'}, "1")
+        self.assertTrue(self.jobs.claim(first, {}))
+        self.assertIsNone(self.raw_progress(first))  # a new run starts from nothing
+        self.assertTrue(self.jobs.progress(first, {"stage": "merge"}))
+        self.assertTrue(self.jobs.finish(first, [], {}))
+        self.assertIsNone(self.raw_progress(first))
+        self.assertTrue(self.jobs.claim(second, {}))
+        self.assertTrue(self.jobs.progress(second, {"stage": "blocks"}))
+        self.assertTrue(self.jobs.fail(second, "parse_failed", MESSAGES["parse_failed"], {}))
+        self.assertIsNone(self.raw_progress(second))
+
+    def test_progress_is_cleared_by_recover_in_every_outcome(self):
+        again, lost, done = self.submit("а.pdf"), self.submit("б.pdf"), self.submit("в.pdf")
+        for job_id in (again, lost, done):
+            self.assertTrue(self.jobs.claim(job_id, {}))
+            self.assertTrue(self.jobs.progress(job_id, {"stage": "mineru"}))
+        shutil.rmtree(self.job_dir(lost) / "in")                       # -> failed
+        (self.job_dir(done) / "result.zip").write_bytes(b"zip")        # -> done
+        restarted = Jobs(self.tmp / "data")
+        self.addCleanup(restarted.close)
+        restarted.recover()
+        self.assertEqual([restarted.get(i)["state"] for i in (again, lost, done)],
+                         ["queued", "failed", "done"])
+        self.assertEqual([self.raw_progress(i) for i in (again, lost, done)], [None, None, None])
+
+    def test_progress_writes_at_most_every_two_seconds_but_a_new_stage_or_file_at_once(self):
+        written, clock = [], [100.0]
+        fake = types.SimpleNamespace(progress=lambda job_id, data: written.append(data) or True)
+        track = jobs_module.Throttle(fake, "j", clock=lambda: clock[0])
+        steps = [(0, {"stage": "mineru", "pages": 3}),            # the first: written
+                 (1, {"stage": "blocks", "blocks_done": 1}),      # a new stage: at once
+                 (1.5, {"stage": "blocks", "blocks_done": 2}),    # too soon
+                 (3.1, {"stage": "blocks", "blocks_done": 3}),    # 2 s since the last write
+                 (3.2, {"stage": "merge", "file": 1, "page": 1}),
+                 (3.3, {"stage": "merge", "file": 1, "page": 2}),  # too soon
+                 (3.4, {"stage": "merge", "file": 2, "page": 1})]  # a new file: at once
+        for at, data in steps:
+            clock[0] = 100.0 + at
+            track(data)
+        self.assertEqual(written, [steps[i][1] for i in (0, 1, 3, 4, 6)])
+        self.assertEqual(jobs_module.PROGRESS_S, 2)
+
+    def test_a_failing_progress_write_never_raises_and_is_logged_once(self):
+        calls = []
+
+        def broken(job_id, data):
+            calls.append(data)
+            raise sqlite3.OperationalError("database is locked")
+        track = jobs_module.Throttle(types.SimpleNamespace(progress=broken), "j", clock=lambda: 0)
+        threads = [threading.Thread(target=track, args=({"stage": "blocks", "file": i},))
+                   for i in range(8)]  # as the Ollama pool calls it
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        track({"stage": "merge"})
+        self.assertEqual(len(calls), 1)  # after the first failure the job writes no more
+        failed = [e for e in self.logs() if e["event"] == "progress_failed"]
+        self.assertEqual(failed, [{"ts": failed[0]["ts"], "event": "progress_failed", "job": "j",
+                                   "error": "OperationalError"}])
+
+    def test_the_worker_writes_progress_while_mineru_runs_and_clears_it_at_the_end(self):
+        job_id = self.submit()
+        seen = []
+        worker = self.worker()
+        parse = self.parse
+
+        def watch(*args):
+            seen.append(self.jobs.get(job_id)["progress"])
+            return parse(*args)
+
+        worker.engines.parse = watch
+        self.assertTrue(worker.step())
+        self.assertEqual({k: seen[0].get(k) for k in ("stage", "files", "pages")},
+                         {"stage": "mineru", "files": 1, "pages": 1})  # PDF pages counted before MinerU
+        self.assertIn("at", seen[0])
+        self.assertNotIn("progress", json.dumps(self.logs()))  # progress is not logged
+        self.assertIsNone(self.raw_progress(job_id))
+        self.assertEqual(self.jobs.get(job_id)["state"], "done")
+
+    def test_a_database_failing_on_progress_does_not_fail_the_job(self):
+        job_id = self.submit()
+        with mock.patch.object(self.jobs, "progress", side_effect=sqlite3.OperationalError("disk I/O error")):
+            self.assertTrue(self.worker().step())
+        self.assertEqual(self.jobs.get(job_id)["state"], "done")
+        self.assertEqual([e["event"] for e in self.logs()].count("progress_failed"), 1)
 
 
 if __name__ == "__main__":

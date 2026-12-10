@@ -48,6 +48,8 @@ STAMP = "%Y-%m-%dT%H:%M:%SZ"  # created, started and the other times of a job: U
 SWEEP_AGE = 3600  # s; a folder without a record younger than this may be a submit in progress
 BAD_NAME = re.compile(r"[\\/\x00-\x1f\x7f]")  # path separators and control characters
 LIGHT = core.DRAWINGS | core.OFFICE  # need no GPU: MinerU reads office files the same without one (uax.3)
+PROGRESS_S = 2  # s between progress writes of a job; a new stage or file is written at once
+ADDED = ("box", "progress")  # TEXT columns a database made before them gets by ALTER TABLE
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,  -- queue order
@@ -59,6 +61,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     box TEXT,                               -- JSON [x0, y0, x1, y1] of a drawing's model, or NULL
     files TEXT NOT NULL,                    -- JSON [{name, path, pages, blocks, doubts}]
     steps TEXT NOT NULL DEFAULT '{}',       -- JSON {wait_s, mineru_s, blocks_s, merge_s, run_s}
+    progress TEXT,                          -- JSON progress of a running job (core.Progress keys, at), or NULL
     error TEXT,
     message TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
@@ -178,6 +181,7 @@ def unpack(row):
     job = dict(row)
     job["files"], job["steps"] = json.loads(job["files"]), json.loads(job["steps"])
     job["box"] = json.loads(job["box"]) if job["box"] else None
+    job["progress"] = json.loads(job["progress"]) if job["progress"] else None
     return job
 
 
@@ -186,7 +190,9 @@ def public(job, position):
     keys = ("id", "client", "state", "created", "started", "finished", "tier", "text_ocr",
             "box", "error", "message", "result_until", "deleted", "attempts", "steps")
     files = [{k: f.get(k) for k in ("name", "pages", "blocks", "doubts")} for f in job["files"]]
-    return {**{k: job[k] for k in keys}, "lane": lane(job), "position": position, "files": files}
+    progress = job["progress"] if job["state"] == "running" else None  # an old row may keep a tail
+    return {**{k: job[k] for k in keys}, "lane": lane(job), "position": position, "files": files,
+            "progress": progress}
 
 
 def light(job):
@@ -212,12 +218,12 @@ def recovery(job, folder, hours):
     first time -> queued; else failed 'restarted'."""
     inputs = all((folder / "in" / f["path"]).is_file() for f in job["files"])
     if (folder / "result.zip").is_file():
-        return {"state": "done", **ends(hours)}, ("in", "work", "out", "result.zip.tmp")
+        return {"state": "done", "progress": None, **ends(hours)}, ("in", "work", "out", "result.zip.tmp")
     if inputs and job["attempts"] < ATTEMPTS:
-        return ({"state": "queued", "owner": None, "started": None, "gpu_since": None},
+        return ({"state": "queued", "owner": None, "started": None, "gpu_since": None, "progress": None},
                 ("work", "out", "result.zip.tmp"))
     return {"state": "failed", "error": "restarted", "message": MESSAGES["restarted"],
-            **ends(hours)}, None
+            "progress": None, **ends(hours)}, None
 
 
 class Jobs:
@@ -239,9 +245,11 @@ class Jobs:
         self._migrate()
 
     def _migrate(self):
-        """A database made before the box column gets it (ALTER TABLE; the old jobs have no box)."""
-        if "box" not in {r["name"] for r in self._db.execute("PRAGMA table_info(jobs)")}:
-            self._db.execute("ALTER TABLE jobs ADD COLUMN box TEXT")
+        """A database made before the ADDED columns gets them (ALTER TABLE; old jobs have NULL)."""
+        have = {r["name"] for r in self._db.execute("PRAGMA table_info(jobs)")}
+        for name in ADDED:
+            if name not in have:
+                self._db.execute(f"ALTER TABLE jobs ADD COLUMN {name} TEXT")
 
     def close(self):
         with self._lock:
@@ -397,7 +405,7 @@ class Jobs:
         """queued -> running for this owner; False when the job is gone or taken."""
         with self._lock:
             cur = self._db.execute(
-                "UPDATE jobs SET state = 'running', started = ?, owner = ?, steps = ?,"
+                "UPDATE jobs SET state = 'running', started = ?, owner = ?, steps = ?, progress = NULL,"
                 " attempts = attempts + 1 WHERE id = ? AND state = 'queued'",
                 (iso(now()), self.owner, json.dumps(steps), job_id))
             return cur.rowcount > 0
@@ -407,12 +415,17 @@ class Jobs:
         return self._update(job_id, {"files": json.dumps(files), "steps": json.dumps(steps)},
                             "state = 'running' AND owner = ?", self.owner)
 
+    def progress(self, job_id, data):
+        """The progress of an own running job (core.Progress keys) with the time it was written."""
+        return self._update(job_id, {"progress": json.dumps({**data, "at": iso(now())}, ensure_ascii=False)},
+                            "state = 'running' AND owner = ?", self.owner)
+
     def drop_inputs(self, job_id):
         drop(self.dir(job_id) / "in", self.dir(job_id) / "work")
 
     def finish(self, job_id, files, steps):
         cols = {"state": "done", "files": json.dumps(files), "steps": json.dumps(steps),
-                **ends(self.result_hours)}
+                "progress": None, **ends(self.result_hours)}
         done = self._update(job_id, cols, "state = 'running' AND owner = ?", self.owner)
         if done:
             drop(self.dir(job_id) / "out")
@@ -421,7 +434,7 @@ class Jobs:
     def fail(self, job_id, code, message, steps, files=None):
         """A queued or own running job -> failed; its folder goes, there is no result."""
         cols = {"state": "failed", "error": code, "message": message,
-                "steps": json.dumps(steps), **ends(self.result_hours)}
+                "steps": json.dumps(steps), "progress": None, **ends(self.result_hours)}
         if files is not None:
             cols["files"] = json.dumps(files)
         failed = self._update(job_id, cols,
@@ -445,6 +458,36 @@ class Jobs:
         drop(*(folder / t for t in tails) if tails else (folder,))
         log("job_recovered", job=job["id"], client=job["client"], state=cols["state"],
             attempts=job["attempts"])
+
+
+class Throttle:
+    """The progress(dict) the worker hands to core.rentgen: written to the job at most every
+    PROGRESS_S, a new stage or file at once (a short stage would be lost). Called from the
+    Ollama pool's threads too, under the reader's lock: it is quick and never raises. The first
+    failed write is logged and the job writes no more progress; the job itself goes on."""
+
+    def __init__(self, jobs, job_id, clock=time.monotonic):
+        self.jobs, self.job_id, self.clock = jobs, job_id, clock
+        self._lock = threading.Lock()
+        self._last = None  # (stage, file, monotonic time) of the last write
+        self._broken = False
+
+    def __call__(self, data):
+        try:
+            with self._lock:  # one write at a time: an older one never overwrites a newer
+                if self._broken or not self._due(data):
+                    return
+                self.jobs.progress(self.job_id, data)
+        except Exception as exc:  # never into core: read_blocks catches RuntimeError only
+            self._broken = True
+            log("progress_failed", job=self.job_id, error=type(exc).__name__)
+
+    def _due(self, data):
+        at, last = self.clock(), self._last
+        if last and (data.get("stage"), data.get("file")) == last[:2] and at - last[2] < PROGRESS_S:
+            return False
+        self._last = (data.get("stage"), data.get("file"), at)
+        return True
 
 
 @dataclass
@@ -630,7 +673,7 @@ class Worker:
         pairs = [(folder / "in" / f["path"], f["name"]) for f in files]
         try:
             reports = core.rentgen(pairs, out, parse, read, self.engines.ocr, self.settings.dpi,
-                                   dwg_to_dxf, job["box"])
+                                   dwg_to_dxf, job["box"], progress=Throttle(self.jobs, job["id"]))
             for f, report in zip(files, reports):
                 f.update(pages=report["pages"], doubts=len(report["review"]),
                          blocks=count_lines(out / Path(f["name"]).stem / "blocks.jsonl"))

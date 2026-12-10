@@ -189,7 +189,8 @@ class ApiTests(unittest.TestCase):
         done = self.client.get(f"/jobs/{job_id}", headers=bearer(KEYS["proj"])).json()
         self.assertEqual(set(done), {"id", "state", "lane", "position", "created", "started", "finished",
                                      "tier", "text_ocr", "box", "files", "steps", "error", "message",
-                                     "result_until"})  # no client, no attempts, no disk names
+                                     "result_until", "progress"})  # no client, no attempts, no disk names
+        self.assertIsNone(done["progress"])                  # only a running job has progress
         self.assertEqual((done["state"], done["error"], done["message"]), ("done", None, None))
         self.assertEqual([f["name"] for f in done["files"]], ["скан изысканий.pdf", "смета.pdf"])
         self.assertEqual(set(done["files"][0]), {"name", "pages", "blocks", "doubts"})
@@ -245,6 +246,16 @@ class ApiTests(unittest.TestCase):
                          ("failed", "parse_failed", "Не удалось разобрать документ"))
         self.assert_error(self.client.get(f"/jobs/{job_id}/result", headers=bearer(KEYS["proj"])),
                           409, "not_ready")
+
+    def test_a_running_job_shows_its_progress(self):
+        job_id = self.submit("а.doc")
+        self.assertTrue(self.jobs.claim(job_id, {}))
+        self.assertTrue(self.jobs.progress(job_id, {"stage": "merge", "file": 1, "files": 1,
+                                                    "page": 2, "pages": 5}))
+        shown = self.client.get(f"/jobs/{job_id}", headers=bearer(KEYS["proj"])).json()["progress"]
+        self.assertEqual({k: v for k, v in shown.items() if k != "at"},
+                         {"stage": "merge", "file": 1, "files": 1, "page": 2, "pages": 5})
+        self.assertRegex(shown["at"], r"Z$")
 
     def test_result_and_delete_of_unfinished_jobs(self):
         queued, running = self.submit("а.doc"), self.submit("б.doc")
