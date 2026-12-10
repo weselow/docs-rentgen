@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from docs_rentgen.service.jobs import Engines, Jobs, Worker, WorkerSettings, log
 
 HOST, PORT = "0.0.0.0", 8080  # inside the container; Compose maps RENTGEN_PORT to it
 MODEL_RETRY_FIRST, MODEL_RETRY_LAST = 30, 300  # s between tries to load the model, doubling
+STOP_WAIT = 5  # s to wait for all workers together on stop
 
 
 def number(environ, name, default, kind=float, minimum=1):
@@ -104,9 +106,14 @@ class Service:
         retention.start(self.settings, self.jobs)
 
     def stop(self):
+        """Tell every worker to stop first, then wait for them all within one limit: between jobs;
+        a job under way is taken back after a restart."""
         self.stop_event.set()
         for worker in self.workers:
-            worker.stop(timeout=5)  # between jobs; a job under way is taken back after a restart
+            worker.stop(timeout=0)
+        deadline = time.monotonic() + STOP_WAIT
+        for worker in self.workers:
+            worker.join(max(0, deadline - time.monotonic()))
 
 
 def build(settings):

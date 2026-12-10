@@ -485,6 +485,9 @@ class Worker:
         """Stop between jobs; a job under way runs to its end."""
         self._stop.set()
         self.wake.set()
+        self.join(timeout)
+
+    def join(self, timeout=None):
         if self._thread:
             self._thread.join(timeout)
 

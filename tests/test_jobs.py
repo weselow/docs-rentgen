@@ -58,8 +58,9 @@ def dxf_body(folder):
 class FakeMinerU:
     """engines.mineru_parse stand-in: one zip per path in out_dir; counts parses running at once."""
 
-    def __init__(self, fail=None, hold=0.0, count=None):
-        self.fail, self.hold, self.count = fail, hold, count
+    def __init__(self, fail=None, hold=0.0, count=None, gate=None):
+        self.fail, self.hold, self.count, self.gate = fail, hold, count, gate
+        self.entered = threading.Event()  # set when a parse starts
         self.calls, self.active, self.peak = [], 0, 0
         self.lock = threading.Lock()
 
@@ -68,8 +69,11 @@ class FakeMinerU:
             self.active += 1
             self.peak = max(self.peak, self.active)
             self.calls.append({"paths": list(paths), "tier": tier, "gpu": gpu, "timeout": timeout})
+        self.entered.set()
         try:
             time.sleep(self.hold)
+            if self.gate is not None:
+                self.gate.wait(30)  # held until the test lets go; the cap only guards a hang
             if self.fail:
                 raise self.fail
             Path(out_dir).mkdir(parents=True, exist_ok=True)
@@ -273,16 +277,21 @@ class JobsTests(unittest.TestCase):
 
     @unittest.skipUnless(ezdxf, "ezdxf is in the service group")
     def test_drawing_is_done_while_a_scan_holds_the_heavy_worker(self):
+        release = threading.Event()
+        mineru = FakeMinerU(gate=release)                   # the scan stays in MinerU until released
         scan = self.submit("а.doc")
-        heavy = self.worker(parse=FakeMinerU(hold=3))
+        heavy = self.worker(parse=mineru)
         light = self.worker(gpu=self.no_gpu_check, light=True)
         heavy.start()
         self.addCleanup(heavy.stop)
         light.start()
         self.addCleanup(light.stop)
+        self.addCleanup(release.set)                        # runs first: a failure leaves no thread stuck
+        self.assertTrue(mineru.entered.wait(10))
         plan = self.jobs.submit("proj", [self.src("план.dxf", dxf_body(self.tmp))])
         self.assertTrue(self.wait_state(plan, "done", 10))
         self.assertEqual(self.jobs.get(scan)["state"], "running")  # the scan is still under way
+        release.set()
         self.assertTrue(self.wait_state(scan, "done", 10))
 
     def wait_state(self, job_id, state, seconds):
@@ -293,17 +302,13 @@ class JobsTests(unittest.TestCase):
 
     def test_submit_wakes_each_worker_by_its_own_signal(self):
         heavy, light = self.worker(), self.worker(light=True)
-        heavy.settings.poll_s = light.settings.poll_s = 60   # only a wake can make them look
-        with mock.patch.object(Worker, "step", lambda w: False):
+        with mock.patch.object(Worker, "run", lambda w: None):  # registered, no loop clears a signal
             heavy.start()
             light.start()
-            time.sleep(0.1)                                   # both asleep in their wait
-            heavy.wake.clear()                                # as heavy's next round would do
-            self.submit("а.doc")
-            self.assertTrue(light.wake.is_set())              # light's signal is its own
-            heavy.stop(5)
-            light.stop(5)
-        self.assertFalse(heavy._thread.is_alive() or light._thread.is_alive())
+        self.submit("а.doc")
+        self.assertTrue(heavy.wake.is_set() and light.wake.is_set())  # submit wakes both lanes
+        heavy.wake.clear()                                    # heavy's next round begins
+        self.assertTrue(light.wake.is_set())                  # light has not looked yet: still woken
 
     def test_starting_the_light_worker_keeps_a_running_heavy_job_of_this_process(self):
         doc = self.submit("а.doc")
