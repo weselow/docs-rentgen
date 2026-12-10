@@ -378,6 +378,46 @@ class ImageTests(unittest.TestCase):
             self.assertEqual([round(v, 2) for v in limits], [0, 0, *size], units)  # as they are in the file
             self.assertEqual([round(v, 2) for v in inches], [round(v * per_unit, 2) for v in size], units)
 
+    def test_sheet_drawn_at_a_plot_scale_takes_the_paper_size_by_that_scale(self):
+        for units, per_unit in (("mm", 1 / 25.4), ("inch", 1)):  # inches per unit of the paper
+            layout = ezdxf.new("R2018", setup=True).layouts.new("Лист 1")
+            layout.page_setup(size=(841, 594) if units == "mm" else (33.11, 23.39), margins=(0, 0, 0, 0), units=units)
+            plot = layout.dxf_layout.dxf
+            plot.scale_numerator, plot.scale_denominator = 1, 100  # the sheet is drawn 100 units to a unit of paper
+            size = (plot.paper_width, plot.paper_height) if units == "mm" else (33.11, 23.39)
+            plot.limmin, plot.limmax = (0, 0), (size[0] * 100, size[1] * 100)
+            limits, inches = drawing_images.sheet_view(layout)
+            self.assertEqual([round(v) for v in limits], [0, 0, round(size[0] * 100), round(size[1] * 100)], units)
+            self.assertEqual([round(v, 2) for v in inches], [round(v * per_unit, 2) for v in size], units)  # not 100 times wider
+
+    def test_plot_scale_that_does_not_match_the_paper_is_not_applied(self):
+        for units, per_unit in (("mm", 1 / 25.4), ("inch", 1)):  # inches per unit of the paper
+            for scale in ((1, 100), (1, 10000), (0, 1), (1, 0), (-1, 100)):
+                layout = ezdxf.new("R2018", setup=True).layouts.new("Лист 1")
+                size = (841, 594) if units == "mm" else (33.11, 23.39)
+                layout.page_setup(size=size, margins=(0, 0, 0, 0), units=units)  # the limits are the paper already
+                plot = layout.dxf_layout.dxf
+                plot.scale_numerator, plot.scale_denominator = scale
+                limits, inches = drawing_images.sheet_view(layout)
+                self.assertEqual([round(v, 2) for v in inches], [round(v * per_unit, 2) for v in size], (units, scale))  # not 100 times smaller
+
+    def test_plot_scale_holds_when_the_limits_are_of_another_paper(self):
+        layout = ezdxf.new("R2018", setup=True).layouts.new("Лист 1")
+        layout.page_setup(size=(420, 297), margins=(0, 0, 0, 0), units="mm")  # paper A3
+        plot = layout.dxf_layout.dxf
+        plot.scale_numerator, plot.scale_denominator = 1, 100
+        plot.limmin, plot.limmax = (0, 0), (21000, 29700)  # limits of an A4 sheet it was copied from, at 1:100
+        limits, inches = drawing_images.sheet_view(layout)
+        self.assertEqual([round(v, 2) for v in inches], [round(210 / 25.4, 2), round(297 / 25.4, 2)])  # nearer A3 by the scale than without
+
+    def test_sheet_with_no_limits_at_a_plot_scale_takes_the_paper_size(self):
+        layout = ezdxf.new("R2018", setup=True).layouts.new("Лист 1")  # no page_setup: no limits in the file
+        plot = layout.dxf_layout.dxf
+        plot.paper_width, plot.paper_height = 841, 594
+        plot.scale_numerator, plot.scale_denominator = 1, 100
+        limits, inches = drawing_images.sheet_view(layout)
+        self.assertEqual([round(v, 2) for v in inches], [round(841 / 25.4, 2), round(594 / 25.4, 2)])  # the paper size is in mm of paper: no scale
+
     def test_when_the_whole_model_hits_its_limit_the_frames_are_drawn_one_by_one(self):
         def fill(doc, msp):
             self.form3(msp, 1000, 500)
