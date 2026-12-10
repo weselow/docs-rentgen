@@ -506,6 +506,22 @@ class DrawingTests(unittest.TestCase):
         vp = report["sheets"][-1]["viewports"][0]
         self.assertEqual(vp["model_box"], [E - 200000, N - 125000, E + 200000, N + 125000])
 
+    def test_paper_viewport_of_a_sheet_never_opened_in_cad_is_not_a_working_one(self):
+        def fill(doc, msp):
+            msp.add_line((E, N), (E + 100, N))
+            work = self.sheet(doc, "Лист 1")
+            work.add_viewport(center=(400, 300), size=(800, 500), view_center_point=(E, N), view_height=250000)
+            self.sheet(doc, "Лист 2")  # nothing but the paper itself
+            for layout in (work, doc.layouts.get("Лист 2")):
+                for v in layout.viewports():
+                    v.dxf.id = 0  # a sheet never opened in CAD may keep 0 in all ids
+        report, md, _, _ = self.run_convert(self.build(fill))
+        sheets = {s["name"]: s for s in report["sheets"]}
+        self.assertEqual([v["size"] for v in sheets["Лист 1"]["viewports"]], [[800, 500]])  # the paper is not counted
+        self.assertIn("Рабочих: 1", self.stamp_rows(md, "Лист 1"))
+        self.assertEqual(sheets["Лист 2"]["viewports"], [])
+        self.assertEqual(report["pages"], 2)  # «Лист 2» is empty: the model and «Лист 1» only
+
     def test_stamp_from_block_attributes_on_sheet(self):
         tags = {"ШИФР_ЧЕРТЕЖА": "12-34-НВ", "НАИМЕНОВАНИЕ_ОБЪЕКТА": "Склад", "НАЗВАНИЕ_ЧЕРТЕЖА": "План сетей",
                 "СТАДИЯ": "Р", "ЛИСТ": "3", "ЛИСТОВ": "7", "ФОРМАТ": "А3"}
