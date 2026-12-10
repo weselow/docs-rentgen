@@ -498,6 +498,16 @@ class ImageTests(unittest.TestCase):
                 self.assertEqual(len(canvas.ax.lines), 10)  # the paper viewport is told by id 1, by place only with no ids
                 self.assertTrue(all(v.dxf.status == 0 for v in layout.viewports()))  # left as it was
 
+    def test_viewport_passes_only_the_model_objects_it_can_show(self):
+        doc, layout = self.viewport_sheet(0)
+        for i in range(50):  # far off the viewport: drawing them through it only to be clipped costs the time
+            doc.modelspace().add_line((10000 + i, 0), (10000 + i, 100))
+        with mock.patch.object(drawing_images, "tamed", wraps=drawing_images.tamed) as through:
+            canvas = drawing_images.drawn(doc, layout, None, time.monotonic() + 60)
+        far = [c for c in through.call_args_list if c.args[0].dxftype() == "LINE" and c.args[0].dxf.start.x >= 10000]
+        self.assertEqual(far, [])  # the bounding boxes tell they are off the viewport
+        self.assertEqual(len(canvas.ax.lines), 10)  # the lines inside it are all drawn
+
     def test_viewport_switched_off_shows_nothing(self):
         doc, layout = self.viewport_sheet(0, flags=drawing_images.VIEWPORT_OFF)
         canvas = drawing_images.drawn(doc, layout, None, time.monotonic() + 60)

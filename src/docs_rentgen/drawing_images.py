@@ -12,6 +12,7 @@ import sys
 import time
 from pathlib import Path
 
+from ezdxf import bbox
 from ezdxf.math import Vec2
 
 DPI = 150  # picture resolution
@@ -297,11 +298,14 @@ def opened(layout):
     return was
 
 
-def drawn(doc, layout, keep, until, dpi=DPI, fit=False):
+def drawn(doc, layout, keep, until, dpi=DPI, fit=False, boxes=None):
     """Draws layout on a new figure and returns its Canvas. keep: handles of the top level
     objects to draw, None - all. IMAGE (raster links to other disks) is never drawn, on any level.
     dpi: of the picture to be saved; lines are drawn not thinner than MIN_LINE_PIXELS of it.
-    fit: the axes limits follow what is drawn (a picture with no region); else saved() sets them."""
+    fit: the axes limits follow what is drawn (a picture with no region); else saved() sets them.
+    boxes: ezdxf bbox.Cache of the model, shared by the sheets of one drawing (None - a new one): with it
+    a viewport passes only the model objects whose box meets its view, without it the whole model
+    is drawn through each viewport only to be clipped (about 17 s a sheet of a big model)."""
     from ezdxf.addons.drawing import Frontend, RenderContext
     from ezdxf.addons.drawing.config import BackgroundPolicy, ColorPolicy, Configuration, ImagePolicy
     from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
@@ -339,7 +343,8 @@ def drawn(doc, layout, keep, until, dpi=DPI, fit=False):
                            image_policy=ImagePolicy.IGNORE, min_lineweight=MIN_LINE_PIXELS * 72 / dpi)  # points
     was = opened(layout)
     try:
-        Limited(RenderContext(doc), MatplotlibBackend(ax, adjust_figure=False), config).draw_layout(
+        Limited(RenderContext(doc), MatplotlibBackend(ax, adjust_figure=False), config,
+                bbox.Cache() if boxes is None else boxes).draw_layout(
             layout, filter_func=None if keep is None else (lambda e: e.dxf.handle in keep))
     finally:  # the document is left as it was
         for view, status in was:
@@ -376,6 +381,7 @@ class Pictures:
         self.doc, self.out = doc, Path(out)
         self.sheets, self.frames, self.model, self.problems = {}, {}, [], []
         self.deadline, self.until, self.cut = time.monotonic() + TOTAL_SECONDS, 0, False
+        self.boxes = bbox.Cache()  # boxes of the model objects for the viewports of all sheets
 
     def expired(self):
         """True when the time for all pictures is over; the first time it is a row in review.md."""
@@ -424,7 +430,7 @@ class Pictures:
         def make():
             view = sheet_view(layout)
             dpi = min(DPI, MAX_PIXELS / max(view[1])) if view else DPI
-            canvas = drawn(self.doc, layout, None, self.until, dpi, fit=not view)
+            canvas = drawn(self.doc, layout, None, self.until, dpi, fit=not view, boxes=self.boxes)
             saved(canvas, self.path(name), view and view[0], view[1] if view else (SIDE, SIDE), dpi)
             return f"images/{name}"
         return self.guarded(page, where, make)
