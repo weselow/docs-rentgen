@@ -187,7 +187,7 @@ class ApiTests(unittest.TestCase):
                          ("queued", "standard", "paddle-vl"))
         self.assertTrue(self.worker.step())
         done = self.client.get(f"/jobs/{job_id}", headers=bearer(KEYS["proj"])).json()
-        self.assertEqual(set(done), {"id", "state", "position", "created", "started", "finished",
+        self.assertEqual(set(done), {"id", "state", "lane", "position", "created", "started", "finished",
                                      "tier", "text_ocr", "box", "files", "steps", "error", "message",
                                      "result_until"})  # no client, no attempts, no disk names
         self.assertEqual((done["state"], done["error"], done["message"]), ("done", None, None))
@@ -504,7 +504,8 @@ class ApiTests(unittest.TestCase):
     def test_health_needs_no_key_and_shows_model_and_gpu(self):
         self.assertEqual(self.client.get("/health").json(),
                          {"status": "ok", "vl": "ok", "gpu": "unknown",
-                          "version": "abc123", "busy": False})
+                          "version": "abc123", "busy": False,
+                          "lanes": {"heavy": False, "light": False}})
         self.vl.state = "loading"
         self.assertEqual(self.client.get("/health").json()["vl"], "loading")
         self.vl.status = mock.Mock(side_effect=OSError)
@@ -521,11 +522,27 @@ class ApiTests(unittest.TestCase):
         self.assertTrue(self.jobs.claim(job_id, {}))
         self.assertIs(self.client.get("/health").json()["busy"], True)
 
+    def test_health_lanes_show_which_lane_works_and_busy_means_any(self):
+        plan = self.submit("план.dxf")
+        self.assertTrue(self.jobs.claim(plan, {}))
+        health = self.client.get("/health").json()
+        self.assertEqual(health["lanes"], {"heavy": False, "light": True})
+        self.assertIs(health["busy"], True)                  # a deploy waits for a light job too
+
+    def test_submit_answers_the_place_in_the_jobs_own_lane(self):
+        self.submit("скан.pdf")
+        response = self.post(file_part("план.dxf"))
+        self.assertEqual(response.status_code, 202, response.text)
+        self.assertEqual(response.json()["position"], 1)     # the scan ahead is in the other lane
+        state = self.client.get(f"/jobs/{response.json()['id']}", headers=bearer(KEYS["proj"])).json()
+        self.assertEqual((state["lane"], state["position"]), ("light", 1))
+
     def test_health_keeps_answering_when_busy_check_fails(self):
         with mock.patch.object(self.jobs, "busy", side_effect=OSError("disk unavailable")):
             response = self.client.get("/health")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["busy"], None)
+        self.assertEqual(response.json()["lanes"], None)
         self.assertEqual(response.json()["version"], "abc123")
 
     def test_health_shows_a_gpu_check_that_keeps_failing(self):
@@ -648,7 +665,8 @@ class EntryTests(unittest.TestCase):
                                                        "hf.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF"))
         self.assertTrue(started.wait(5))                         # the model is loaded in the background
         self.assertEqual(seen["health"], {"status": "ok", "vl": "ok", "gpu": "unknown",
-                                          "version": "dev", "busy": False})
+                                          "version": "dev", "busy": False,
+                                          "lanes": {"heavy": False, "light": False}})
         self.assertEqual(seen["no_key"], 401)
         self.assertEqual(seen["lanes"], ["heavy", "light"])     # drawings do not wait for scans
         self.assertIs(seen["kw"].get("access_log"), False)       # our own log lines only

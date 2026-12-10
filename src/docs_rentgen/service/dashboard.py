@@ -178,7 +178,8 @@ def outcome(job, today):
     """The state in words and when, as HTML: the message of an error is escaped here."""
     state = job["state"]
     if state == "queued":
-        return f"в очереди, место {job['position']}<small>подано в {when(job['created'], today)}</small>"
+        where = "в очереди без видеокарты" if job.get("lane") == "light" else "в очереди"
+        return f"{where}, место {job['position']}<small>подано в {when(job['created'], today)}</small>"
     if state == "running":
         return f"в работе с {when(job['started'], today)}"
     if state == "done":

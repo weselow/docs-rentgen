@@ -186,13 +186,18 @@ def public(job, position):
     keys = ("id", "client", "state", "created", "started", "finished", "tier", "text_ocr",
             "box", "error", "message", "result_until", "deleted", "attempts", "steps")
     files = [{k: f.get(k) for k in ("name", "pages", "blocks", "doubts")} for f in job["files"]]
-    return {**{k: job[k] for k in keys}, "position": position, "files": files}
+    return {**{k: job[k] for k in keys}, "lane": lane(job), "position": position, "files": files}
 
 
 def light(job):
     """Whether every file of the job is of a LIGHT kind: the light worker's job, not the heavy's.
     The path on disk has the suffix in lower case (submit)."""
     return all(Path(f["path"]).suffix in LIGHT for f in job["files"])
+
+
+def lane(job):
+    """'light' or 'heavy': the worker, and so the queue, the job waits for."""
+    return "light" if light(job) else "heavy"
 
 
 def ends(hours):
@@ -304,24 +309,32 @@ class Jobs:
             return None
         job = unpack(rows[0])
         position = None
-        if job["state"] == "queued":
-            position = self._all("SELECT COUNT(*) FROM jobs WHERE state = 'queued' AND seq <= ?",
-                                 job["seq"])[0][0]
+        if job["state"] == "queued":  # the place among the queued jobs of its own lane
+            ahead = self._all("SELECT files FROM jobs WHERE state = 'queued' AND seq <= ?", job["seq"])
+            position = sum(lane({"files": json.loads(r["files"])}) == lane(job) for r in ahead)
         return public(job, position)
 
     def list(self, states=None, client=None):
-        """Jobs in queue order, with their place in the one queue of all clients."""
-        result, position = [], 0
+        """Jobs in queue order, with their place in the queue of their lane (all clients)."""
+        result, positions = [], {"heavy": 0, "light": 0}
         for row in self._all("SELECT * FROM jobs ORDER BY seq"):
-            position += row["state"] == "queued"
-            if (states and row["state"] not in states) or (client and row["client"] != client):
+            job = unpack(row)
+            queued = job["state"] == "queued"
+            positions[lane(job)] += queued
+            if (states and job["state"] not in states) or (client and job["client"] != client):
                 continue
-            result.append(public(unpack(row), position if row["state"] == "queued" else None))
+            result.append(public(job, positions[lane(job)] if queued else None))
         return result
 
     def busy(self):
         """Whether any job is running; queued jobs survive a restart."""
         return bool(self._all("SELECT 1 FROM jobs WHERE state = 'running' LIMIT 1"))
+
+    def lanes(self):
+        """Whether each lane has a running job: {"heavy": bool, "light": bool}."""
+        running = {lane({"files": json.loads(r["files"])})
+                   for r in self._all("SELECT files FROM jobs WHERE state = 'running'")}
+        return {name: name in running for name in ("heavy", "light")}
 
     def result_path(self, job_id):
         """The result zip of a done job, or None."""

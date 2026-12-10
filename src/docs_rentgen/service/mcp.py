@@ -571,7 +571,9 @@ def build_server(settings, jobs):
                          ) -> dict[str, Any]:
         """Состояние задания: queued (в очереди), running (в работе), done (готово), failed (ошибка,
         причина в message), deleted (удалено). Для done видно файлы, страницы, число сомнений и
-        срок хранения result_until. Видны только свои задания."""
+        срок хранения result_until. Видны только свои задания. lane — очередь задания: light (одни
+        чертежи и офисные файлы, без видеокарты) или heavy (остальное, ждёт видеокарту); position —
+        место в очереди своей полосы."""
         return api.view(await own_job(jobs, id))
 
     for name, kind, title in (("read_document", "document", "document.md — разобранный текст документа"),

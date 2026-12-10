@@ -219,8 +219,9 @@ class McpTests(unittest.TestCase):
                 z.writestr(f"{stem}/document.md", document)
                 z.writestr(f"{stem}/review.md", review)
                 z.writestr(f"{stem}/report.json", "{}")
-        self.assertTrue(self.jobs.finish(job_id, [{"name": n, "pages": 12, "blocks": 1, "doubts": 1}
-                                                  for n in files], {"run_s": 1}))
+        self.assertTrue(self.jobs.finish(job_id, [{"name": n, "path": f"f{i}{Path(n).suffix.lower()}",
+                                                   "pages": 12, "blocks": 1, "doubts": 1}
+                                                  for i, n in enumerate(files)], {"run_s": 1}))
 
     def serve(self, host, path, body=PDF, **kwargs):
         self.web.pages[(host, path)] = FakeResponse(body=body, **kwargs)
@@ -334,6 +335,7 @@ class McpTests(unittest.TestCase):
         self.assertEqual({k: status[k] for k in ("id", "state", "position", "tier")},
                          {"id": job_id, "state": "queued", "position": 1, "tier": "advanced"})
         self.assertEqual(set(status), set(api.VIEW))
+        self.assertEqual(status["lane"], "heavy")            # a PDF waits for the GPU
         self.assertNotIn("client", status)
 
     def test_another_clients_job_is_not_found(self):

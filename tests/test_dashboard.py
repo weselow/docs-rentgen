@@ -181,6 +181,7 @@ class DashboardTests(unittest.TestCase):
         self.assertIn('title="очередь: 4 с"', text)
         self.assertIn(" с и идёт<small>", text)                            # the running job
         self.assertLess(text.index("место 1"), text.index("место 2"))      # the queue in order
+        self.assertIn("в очереди без видеокарты, место 1", text)        # .doc jobs: the light lane
         self.assertLess(text.index(running), text.index(queued))          # at work on top
         self.assertIn(f"в работе с {hhmm(self.jobs.get(running)['started'])}", text)
         self.assertIn(f"готово в {hhmm(ready['finished'])}", text)
@@ -193,6 +194,14 @@ class DashboardTests(unittest.TestCase):
             self.assertIn(f'href="{path}"', text)                           # ready: all three links
         for job_id in (failed, gone, running, queued):
             self.assertNotIn(f"/dashboard/jobs/{job_id}/", text)           # nothing to download
+
+    def test_queued_light_job_says_it_waits_without_a_gpu(self):
+        at = dashboard.now()
+        job = {"state": "queued", "position": 3, "created": at.strftime(dashboard.STAMP)}
+        self.assertTrue(dashboard.outcome({**job, "lane": "light"}, at).startswith(
+            "в очереди без видеокарты, место 3<small>"))
+        self.assertTrue(dashboard.outcome({**job, "lane": "heavy"}, at).startswith(
+            "в очереди, место 3<small>"))                                   # the GPU queue as before
 
     def test_empty_list_says_so_once(self):
         text = self.page()
@@ -244,7 +253,8 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("обновляется раз в 15 секунд", self.page())
         self.assertTrue(self.jobs.claim(queued, {"wait_s": 1}))
         self.assertIn(refresh, self.page())                                # running
-        self.assertTrue(self.jobs.finish(queued, self.jobs.get(done)["files"], {"wait_s": 1, "run_s": 1}))
+        self.assertTrue(self.jobs.finish(queued, [{**f, "path": "f0.doc"} for f in self.jobs.get(done)["files"]],
+                                         {"wait_s": 1, "run_s": 1}))
         self.assertNotIn("http-equiv", self.page())
 
     def test_theme_is_light_by_default_and_kept_in_a_cookie(self):

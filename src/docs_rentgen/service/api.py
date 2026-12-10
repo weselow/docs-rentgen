@@ -39,7 +39,7 @@ FIELDS_MAX = 16  # form fields besides the files
 BODY_SLACK = MB  # multipart framing and fields on top of the files
 NAME_MAX = 200  # chars of a file name
 PATH_MAX = 200  # chars of a request path in a log line
-VIEW = ("id", "state", "position", "created", "started", "finished", "tier", "text_ocr", "box",
+VIEW = ("id", "state", "lane", "position", "created", "started", "finished", "tier", "text_ocr", "box",
         "files", "steps", "error", "message", "result_until")  # what GET /jobs/{id} shows
 
 
@@ -445,18 +445,18 @@ class GpuWatch:
 
 
 def health_report(vl, gpu, settings, jobs):
-    """The answer of GET /health: model, GPU check, image version and running work."""
+    """The answer of GET /health: model, GPU check, image version and running work, by lane."""
     def report():
         try:
             model = vl.status()
         except Exception:  # health must answer whatever the model client does
             model = "unreachable"
-        try:
-            busy = jobs.busy()
+        try:  # busy: any lane at work (a deploy waits for it); lanes: which one
+            busy, lanes = jobs.busy(), jobs.lanes()
         except Exception:  # health must answer even when the job database cannot be read
-            busy = None
+            busy = lanes = None
         answer = {"status": "ok", "vl": model, "gpu": gpu.status,
-                  "version": settings.version, "busy": busy}
+                  "version": settings.version, "busy": busy, "lanes": lanes}
         if settings.dwg2dxf:
             answer["dwg2dxf"] = settings.dwg2dxf
         return answer
