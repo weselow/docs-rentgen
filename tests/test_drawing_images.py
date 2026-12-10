@@ -498,6 +498,127 @@ class ImageTests(unittest.TestCase):
                 self.assertEqual(len(canvas.ax.lines), 10)  # the paper viewport is told by id 1, by place only with no ids
                 self.assertTrue(all(v.dxf.status == 0 for v in layout.viewports()))  # left as it was
 
+    def test_viewport_passes_only_the_model_objects_it_can_show(self):
+        doc, layout = self.viewport_sheet(0)
+        for i in range(50):  # far off the viewport: drawing them through it only to be clipped costs the time
+            doc.modelspace().add_line((10000 + i, 0), (10000 + i, 100))
+        with mock.patch.object(drawing_images, "tamed", wraps=drawing_images.tamed) as through:
+            canvas = drawing_images.drawn(doc, layout, None, time.monotonic() + 60)
+        far = [c for c in through.call_args_list if c.args[0].dxftype() == "LINE" and c.args[0].dxf.start.x >= 10000]
+        self.assertEqual(far, [])  # the bounding boxes tell they are off the viewport
+        self.assertEqual(len(canvas.ax.lines), 10)  # the lines inside it are all drawn
+
+    def shapes(self, canvas):
+        """What a drawn figure holds: lines, patches and collections (texts are drawn as patches)."""
+        return len(canvas.ax.lines) + len(canvas.ax.patches) + len(canvas.ax.collections)
+
+    def test_text_drawn_bigger_than_its_box_is_not_lost_off_the_view(self):
+        def inline_height(msp):  # the box of ezdxf takes char_height 2.5, the letters are 8 high and reach the view
+            msp.add_mtext("\\H8x;ABCDEFGH", dxfattribs={"insert": (-70, 50), "char_height": 2.5})
+
+        def fit(msp):  # FIT to a second point that cannot be: drawn left aligned at full length by fit_fixed
+            msp.add_text("ABCDEFGHIJKLMNOP", height=5, dxfattribs={"insert": (-60, 50), "halign": 5, "valign": 0,
+                                                                      "align_point": (-59.5, 50)})
+        def attribute(msp):  # the same FIT text as an attribute of a block reference: the box of the block holds it
+            msp.add_blockref("ПУСТОЙ", (0, 0)).add_attrib("ИМЯ", "ABCDEFGHIJKLMNOP", (-60, 50), dxfattribs={
+                "height": 5, "halign": 5, "valign": 0, "align_point": (-59.5, 50)})
+        def block_text(msp):  # the same MTEXT inside a block: the box of the reference is the line at the block origin
+            msp.add_blockref("ТЕКСТ", (-70, 50))
+        def indent(msp):  # a left indent of the paragraph moves the letters right of the box (width 20) into the view
+            msp.add_mtext("\\pxl30;ABCDEFGH", dxfattribs={"insert": (-80, 50), "char_height": 2.5, "width": 20})
+        def long_word(msp):  # a word longer than the width is drawn on one line past it, into the view
+            msp.add_mtext("A" * 34, dxfattribs={"insert": (-80, 50), "char_height": 2.5, "width": 20})
+        for name, add in (("inline height", inline_height), ("fit", fit), ("attribute", attribute),
+                          ("block text", block_text), ("paragraph indent", indent), ("long word", long_word)):
+            with self.subTest(name):
+                doc, layout = self.viewport_sheet(0)
+                doc.blocks.new("ПУСТОЙ")
+                block = doc.blocks.new("ТЕКСТ")
+                block.add_line((0, 0), (0, -1))
+                block.add_mtext("\\H8x;ABCDEFGH", dxfattribs={"insert": (0, 0), "char_height": 2.5})
+                bare = self.shapes(drawing_images.drawn(doc, layout, None, time.monotonic() + 60))
+                add(doc.modelspace())
+                canvas = drawing_images.drawn(doc, layout, None, time.monotonic() + 60)
+                self.assertGreater(self.shapes(canvas), bare)  # the text inside the viewport is drawn
+
+    def test_plain_text_off_the_view_is_still_not_passed(self):
+        doc, layout = self.viewport_sheet(0)
+        doc.modelspace().add_mtext("Труба", dxfattribs={"insert": (10000, 50), "char_height": 2.5})
+        doc.modelspace().add_text("Колодец", height=5, dxfattribs={"insert": (10000, 70)})
+        doc.modelspace().add_mtext("\\A1;\\C1;\\pxqc;Труба", dxfattribs={"insert": (10000, 90), "char_height": 2.5})  # codes that keep the size
+        doc.modelspace().add_mtext("\\pxql,sm3;Труба Колодец", dxfattribs={"insert": (10000, 110), "char_height": 2.5,
+                                                                        "width": 30})  # alignment, spacing, words within the width
+        with mock.patch.object(drawing_images, "tamed", wraps=drawing_images.tamed) as through:
+            drawing_images.drawn(doc, layout, None, time.monotonic() + 60)
+        self.assertNotIn("MTEXT", [c.args[0].dxftype() for c in through.call_args_list])  # its box is sound
+        self.assertNotIn("TEXT", [c.args[0].dxftype() for c in through.call_args_list])
+
+    def test_boxes_of_a_big_model_are_counted_within_the_time_limit(self):
+        doc, layout = self.viewport_sheet(0)
+        block = doc.blocks.new("ДАЛЕКО")
+        block.add_line((0, 0), (1, 1))
+        for i in range(2000):  # far off the viewport: their boxes are counted before any is drawn
+            doc.modelspace().add_blockref("ДАЛЕКО", (10000 + i, 0))
+        ticks = itertools.count(0, 0.001)  # a fake clock: every look at it is 1 ms later
+        boxes = drawing_images.Boxes()
+        with mock.patch.object(drawing_images, "time", types.SimpleNamespace(monotonic=lambda: next(ticks))):
+            with self.assertRaises(drawing_images.PictureTimeout):
+                drawing_images.drawn(doc, layout, None, 0.1, boxes=boxes)
+        self.assertLess(len(boxes._boxes), 500)  # stopped at about 100 boxes, not after all 2000
+
+    def test_box_of_one_big_block_reference_is_counted_within_the_time_limit(self):
+        doc, layout = self.viewport_sheet(0)
+        doc.blocks.new("ДАЛЕКО").add_line((0, 0), (1, 1))
+        plan = doc.blocks.new("ПЛАН")  # the whole plan in one block, as an attached drawing
+        for i in range(2000):
+            plan.add_blockref("ДАЛЕКО", (i, 0))
+        doc.modelspace().add_blockref("ПЛАН", (10000, 0))
+        ticks = itertools.count(0, 0.001)  # a fake clock: every look at it is 1 ms later
+        parts = mock.Mock(wraps=ezdxf.disassemble.make_primitive)  # ezdxf's own count of boxes goes through it too
+        with mock.patch.object(drawing_images, "time", types.SimpleNamespace(monotonic=lambda: next(ticks))), \
+                mock.patch("ezdxf.disassemble.make_primitive", parts):
+            with self.assertRaises(drawing_images.PictureTimeout):
+                drawing_images.drawn(doc, layout, None, 0.1)
+        self.assertLess(parts.call_count, 500)  # stopped at about 100 parts of the reference, not after all 2000
+
+    def test_sheet_with_no_viewport_on_the_model_does_not_count_its_boxes(self):
+        for name, flags, model_view in (("no viewport", 0, False), ("switched off", drawing_images.VIEWPORT_OFF, True)):
+            with self.subTest(name):
+                doc, layout = self.viewport_sheet(0, flags=flags)
+                if not model_view:
+                    layout.delete_entity(next(v for v in layout.viewports() if v.dxf.id != 1))
+                layout.add_line((10, 10), (100, 10))
+                for i in range(2000):
+                    doc.modelspace().add_line((10000 + i, 0), (10000 + i, 1))
+                ticks = itertools.count(0, 0.001)
+                boxes = drawing_images.Boxes()
+                with mock.patch.object(drawing_images, "time", types.SimpleNamespace(monotonic=lambda: next(ticks))):
+                    canvas = drawing_images.drawn(doc, layout, None, 0.1, boxes=boxes)  # no PictureTimeout
+                self.assertEqual(len(canvas.ax.lines), 1)  # the line of the sheet itself
+                self.assertFalse(boxes.has_data)  # the model was not looked at
+
+    def test_sheets_of_one_drawing_share_the_boxes_and_each_shows_its_own_part(self):
+        doc, layout = self.viewport_sheet(0)
+        for i in range(30):
+            doc.modelspace().add_line((10000 + i, 0), (10000 + i, 100))
+        other = doc.layouts.new("Лист 2")
+        other.page_setup(size=(420, 297), margins=(0, 0, 0, 0), units="mm")
+        other.add_viewport(center=(210, 148), size=(400, 280), view_center_point=(10015, 50), view_height=120)
+        pics = drawing_images.Pictures(doc, self.dir)
+        canvases = []
+        real = drawing_images.drawn
+
+        def kept(*args, **kwargs):
+            canvases.append((kwargs["boxes"], real(*args, **kwargs)))
+            return canvases[-1][1]
+        with mock.patch.object(drawing_images, "drawn", side_effect=kept):
+            for number, sheet in enumerate((layout, other), 1):
+                self.assertTrue(pics.sheet(sheet, number, {"name": sheet.name, "records": [], "viewports": []}, []))
+        (first, a), (second, b) = canvases
+        self.assertIs(first, second)  # one cache for both sheets
+        self.assertEqual(len(a.ax.lines), 10)  # the first sheet: the 10 lines near the origin
+        self.assertEqual(len(b.ax.lines), 30)  # the second: the 30 far ones, from the boxes counted for the first
+
     def test_viewport_switched_off_shows_nothing(self):
         doc, layout = self.viewport_sheet(0, flags=drawing_images.VIEWPORT_OFF)
         canvas = drawing_images.drawn(doc, layout, None, time.monotonic() + 60)

@@ -69,10 +69,10 @@ class Pictures:
         self.drawn, self.saved = di.drawn, di.saved
 
     def install(self):
-        def drawn(doc, layout, keep, until, dpi=di.DPI, fit=False):
+        def drawn(doc, layout, keep, until, dpi=di.DPI, fit=False, boxes=None):
             self.meter.take()
             start = time.perf_counter()
-            canvas = self.drawn(doc, layout, keep, until, dpi, fit)
+            canvas = self.drawn(doc, layout, keep, until, dpi, fit, boxes)
             count, seconds = self.meter.take()
             kind = "model" if layout.is_modelspace else "sheet"
             self.rows.append({"what": f"draw {kind}", "seconds": time.perf_counter() - start,

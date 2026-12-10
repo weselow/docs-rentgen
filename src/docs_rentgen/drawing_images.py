@@ -12,7 +12,8 @@ import sys
 import time
 from pathlib import Path
 
-from ezdxf.math import Vec2
+from ezdxf import bbox, disassemble
+from ezdxf.math import BoundingBox, Vec2
 
 DPI = 150  # picture resolution
 SIDE = 20  # inches of the longer side of a model picture: 3000 px at DPI
@@ -197,6 +198,10 @@ HEIGHT_RATIO = 3  # a multi-line attribute whose MTEXT is this many times higher
 MIN_LINE_PIXELS = 1.5  # a line is not thinner than this many pixels of the picture
 VIEWPORT_OFF = 0x20000  # flag of a VIEWPORT switched off in CAD (VSF_VIEWPORT_OFF of the DXF reference)
 MAIN_VIEWPORT = 1  # id of the viewport that shows the sheet itself, not the model
+INLINE_CODE = re.compile(r"\\[HWTQSXNfF]")  # MTEXT codes that change the size of letters or lines: height, width, tracking, slant, stack, break, column, font
+PARAGRAPH = re.compile(r"\\p([^;]*);")  # MTEXT paragraph code: \pxi-3,l3,t4; - its items after an optional x
+SHIFTING = "ilt"  # items of a paragraph code that move the text off its box: first line indent, left indent, tabs
+LETTER_WIDTH = 1.0  # width of a letter at most, share of the character height: a word wider than the MTEXT is drawn past it
 
 
 def mtext_fixed(entity):
@@ -297,11 +302,82 @@ def opened(layout):
     return was
 
 
-def drawn(doc, layout, keep, until, dpi=DPI, fit=False):
+class Boxes(bbox.Cache):
+    """Boxes of the model objects for the viewports of the sheets; filled: all of them are in."""
+    filled = False
+
+
+def unboxed(entity):
+    """True when the fast box of ezdxf may be smaller than what is drawn: an MTEXT with codes of size (\\H8x;),
+    a text tamed() replaces or with an embedded MTEXT."""
+    kind = entity.dxftype()
+    if kind == "MTEXT":
+        return bool(INLINE_CODE.search(entity.text)) or shifted(entity.text) or overlong(entity)
+    if kind in ("TEXT", "ATTRIB", "ATTDEF"):
+        if kind != "TEXT" and entity.has_embedded_mtext_entity:
+            return True
+        return entity.dxf.get("halign", 0) in (3, 5) and fit_fixed(entity) is not entity  # what tamed() replaces
+    return False
+
+
+def shifted(text):
+    """True when an MTEXT text has a paragraph code with an indent or tabs (alignment and spacing keep the box)."""
+    return any(item[:1] in SHIFTING for code in PARAGRAPH.findall(text)
+               for item in code.removeprefix("x").split(","))
+
+
+def overlong(mtext):
+    """True when a word of an MTEXT with a width may be wider than it: ezdxf draws it on one line past the width,
+    its fast box ends at the width."""
+    width = mtext.dxf.get("width", 0)
+    words = mtext.plain_text(split=False).split()
+    return width > 0 and bool(words) and max(map(len, words)) * mtext.dxf.char_height * LETTER_WIDTH > width
+
+
+def box_of(entity, until):
+    """The box of a model object counted by its parts (attributes and blocks opened, as ezdxf does), the time
+    checked between them (PictureTimeout): one reference may hold a whole plan. Empty when a part is unboxed():
+    ezdxf passes it through every viewport."""
+    box = BoundingBox()
+    for part in disassemble.recursive_decompose((entity,)):
+        if time.monotonic() > until:
+            raise PictureTimeout
+        if unboxed(part):
+            return BoundingBox()
+        primitive = disassemble.make_primitive(part)
+        if not primitive.is_empty:
+            box.extend(primitive.bbox(fast=True))
+    return box
+
+
+def models_shown(layout, keep):
+    """True when ezdxf will draw a viewport on the model on this sheet: statuses above 0 but the paper's 1
+    (its rule; opened() has set them already), the viewport among the objects kept."""
+    views = sorted((v for v in layout.viewports() if v.dxf.status > 0), key=lambda v: v.dxf.status)
+    if views and views[0].dxf.status == 1:
+        views = views[1:]
+    return any(keep is None or v.dxf.handle in keep for v in views)
+
+
+def model_boxes(doc, boxes, until):
+    """Fills boxes with the model objects (box_of, the time checked): ezdxf would count them all at once, with
+    no limit. Stopped by the time, the next sheet goes on from the object where it stopped."""
+    for entity in doc.modelspace():
+        if time.monotonic() > until:
+            raise PictureTimeout
+        if boxes.get(entity) is None:
+            boxes.store(entity, box_of(entity, until))
+    boxes.filled = True
+
+
+def drawn(doc, layout, keep, until, dpi=DPI, fit=False, boxes=None):
     """Draws layout on a new figure and returns its Canvas. keep: handles of the top level
     objects to draw, None - all. IMAGE (raster links to other disks) is never drawn, on any level.
     dpi: of the picture to be saved; lines are drawn not thinner than MIN_LINE_PIXELS of it.
-    fit: the axes limits follow what is drawn (a picture with no region); else saved() sets them."""
+    fit: the axes limits follow what is drawn (a picture with no region); else saved() sets them.
+    boxes: ezdxf bbox.Cache of the model, shared by the sheets of one drawing (None - a new one): with it
+    a viewport passes only the model objects whose box meets its view, without it the whole model
+    is drawn through each viewport only to be clipped (about 17 s a sheet of a big model)."""
     from ezdxf.addons.drawing import Frontend, RenderContext
     from ezdxf.addons.drawing.config import BackgroundPolicy, ColorPolicy, Configuration, ImagePolicy
     from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
@@ -337,9 +413,12 @@ def drawn(doc, layout, keep, until, dpi=DPI, fit=False):
         ax._update_patch_limits = lambda patch: None  # private API of matplotlib 3.11.2: look here first when it is updated
     config = Configuration(background_policy=BackgroundPolicy.WHITE, color_policy=ColorPolicy.COLOR,
                            image_policy=ImagePolicy.IGNORE, min_lineweight=MIN_LINE_PIXELS * 72 / dpi)  # points
+    boxes = Boxes() if boxes is None else boxes
     was = opened(layout)
     try:
-        Limited(RenderContext(doc), MatplotlibBackend(ax, adjust_figure=False), config).draw_layout(
+        if layout.is_any_paperspace and not boxes.filled and models_shown(layout, keep):
+            model_boxes(doc, boxes, until)
+        Limited(RenderContext(doc), MatplotlibBackend(ax, adjust_figure=False), config, boxes).draw_layout(
             layout, filter_func=None if keep is None else (lambda e: e.dxf.handle in keep))
     finally:  # the document is left as it was
         for view, status in was:
@@ -376,6 +455,7 @@ class Pictures:
         self.doc, self.out = doc, Path(out)
         self.sheets, self.frames, self.model, self.problems = {}, {}, [], []
         self.deadline, self.until, self.cut = time.monotonic() + TOTAL_SECONDS, 0, False
+        self.boxes = Boxes()  # boxes of the model objects for the viewports of all sheets
 
     def expired(self):
         """True when the time for all pictures is over; the first time it is a row in review.md."""
@@ -424,7 +504,7 @@ class Pictures:
         def make():
             view = sheet_view(layout)
             dpi = min(DPI, MAX_PIXELS / max(view[1])) if view else DPI
-            canvas = drawn(self.doc, layout, None, self.until, dpi, fit=not view)
+            canvas = drawn(self.doc, layout, None, self.until, dpi, fit=not view, boxes=self.boxes)
             saved(canvas, self.path(name), view and view[0], view[1] if view else (SIDE, SIDE), dpi)
             return f"images/{name}"
         return self.guarded(page, where, make)
