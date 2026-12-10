@@ -46,11 +46,21 @@ def mineru_zip(path, text="Пункт 1"):
     return path
 
 
+def dxf_body(folder):
+    """A small DXF model with one text, as bytes."""
+    path = Path(folder) / "d.dxf"
+    doc = ezdxf.new("R2010")
+    doc.modelspace().add_text("Отм. +1.200", dxfattribs={"height": 2.5})
+    doc.saveas(path)
+    return path.read_bytes()
+
+
 class FakeMinerU:
     """engines.mineru_parse stand-in: one zip per path in out_dir; counts parses running at once."""
 
-    def __init__(self, fail=None, hold=0.0, count=None):
-        self.fail, self.hold, self.count = fail, hold, count
+    def __init__(self, fail=None, hold=0.0, count=None, gate=None):
+        self.fail, self.hold, self.count, self.gate = fail, hold, count, gate
+        self.entered = threading.Event()  # set when a parse starts
         self.calls, self.active, self.peak = [], 0, 0
         self.lock = threading.Lock()
 
@@ -59,8 +69,11 @@ class FakeMinerU:
             self.active += 1
             self.peak = max(self.peak, self.active)
             self.calls.append({"paths": list(paths), "tier": tier, "gpu": gpu, "timeout": timeout})
+        self.entered.set()
         try:
             time.sleep(self.hold)
+            if self.gate is not None:
+                self.gate.wait(30)  # held until the test lets go; the cap only guards a hang
             if self.fail:
                 raise self.fail
             Path(out_dir).mkdir(parents=True, exist_ok=True)
@@ -91,10 +104,10 @@ class JobsTests(unittest.TestCase):
     def submit(self, *names, **kw):
         return self.jobs.submit("proj", [self.src(n) for n in names or ("договор.doc",)], **kw)
 
-    def worker(self, parse=None, gpu=lambda gpus, min_free_mib: 0, vl=None, **settings):
+    def worker(self, parse=None, gpu=lambda gpus, min_free_mib: 0, vl=None, light=False, **settings):
         self.parse = parse or FakeMinerU()
         engines = Engines(ocr=FakeOCR(), vl=vl, free_gpu=gpu, parse=self.parse)
-        return Worker(self.jobs, engines, WorkerSettings(poll_s=0.01, **settings))
+        return Worker(self.jobs, engines, WorkerSettings(poll_s=0.01, **settings), light=light)
 
     def job_dir(self, job_id):
         return self.tmp / "data" / "jobs" / job_id
@@ -112,7 +125,7 @@ class JobsTests(unittest.TestCase):
             seen.append(box)
             return iter([{"pages": 1, "review": [], "blocks_s": 0, "merge_s": 0}] * len(pairs))
         with mock.patch("docs_rentgen.service.jobs.core.rentgen", rentgen):
-            self.assertTrue(self.worker().step())
+            self.assertTrue(self.worker(light=True).step())
         self.assertEqual(seen, [[1.0, 2.0, 30.0, 40.0]])
 
     def test_bad_box_is_refused_by_submit(self):
@@ -174,14 +187,7 @@ class JobsTests(unittest.TestCase):
 
     @unittest.skipUnless(ezdxf, "ezdxf is in the service group")
     def test_job_of_drawings_skips_mineru(self):
-        def dxf_body():
-            path = self.tmp / "d.dxf"
-            doc = ezdxf.new("R2010")
-            doc.modelspace().add_text("Отм. +1.200", dxfattribs={"height": 2.5})
-            doc.saveas(path)
-            return path.read_bytes()
-
-        body = dxf_body()
+        body = dxf_body(self.tmp)
 
         def fake_dwg_to_dxf(path, folder, timeout):
             out = Path(folder) / "out.dxf"
@@ -189,7 +195,7 @@ class JobsTests(unittest.TestCase):
             return out
 
         job_id = self.jobs.submit("proj", [self.src("схема.dxf", body), self.src("план.dwg", b"AC1027")])
-        worker = self.worker()
+        worker = self.worker(light=True)
         worker.engines.dwg_to_dxf = fake_dwg_to_dxf
         self.assertTrue(worker.step())
         self.assertEqual(self.parse.calls, [])  # MinerU was not started
@@ -223,12 +229,109 @@ class JobsTests(unittest.TestCase):
                          [first, second])                    # in the order they came
         self.assertLessEqual(self.jobs.get(first)["finished"], self.jobs.get(second)["started"])
 
-    def test_second_worker_start_is_refused(self):
-        worker = self.worker()
-        worker.start()
-        self.addCleanup(worker.stop)
+    def test_second_worker_of_a_lane_is_refused_but_light_and_heavy_go_together(self):
+        heavy, light = self.worker(), self.worker(light=True)
+        heavy.start()
+        self.addCleanup(heavy.stop)
+        light.start()                                        # the other lane: allowed
+        self.addCleanup(light.stop)
         with self.assertRaises(RuntimeError):
             self.worker().start()
+        with self.assertRaises(RuntimeError):
+            self.worker(light=True).start()
+        names = {t.name for t in threading.enumerate()}
+        self.assertTrue({"rentgen-worker-heavy", "rentgen-worker-light"} <= names, names)
+
+    def no_gpu_check(self, gpus, min_free_mib):
+        raise AssertionError("the light worker must not look for a GPU")
+
+    @unittest.skipUnless(ezdxf, "ezdxf is in the service group")
+    def test_light_worker_takes_a_drawing_past_a_scan_without_a_gpu_check(self):
+        scan = self.submit("скан.pdf")
+        plan = self.jobs.submit("proj", [self.src("план.dxf", dxf_body(self.tmp))])
+        worker = self.worker(gpu=self.no_gpu_check, gpu_wait=0.001, light=True)
+        self.assertTrue(worker.step())
+        done = self.jobs.get(plan)
+        self.assertEqual((done["state"], done["error"]), ("done", None))  # not no_free_gpu
+        self.assertEqual(self.parse.calls, [])                # gpu=None never reached MinerU
+        self.assertEqual(self.jobs.get(scan)["state"], "queued")
+        started = next(e for e in self.logs() if e["event"] == "job_started")
+        self.assertEqual((started["lane"], started["gpu"]), ("light", None))
+        self.assertFalse(worker.step())                       # the scan is not its job
+
+    def test_heavy_worker_does_not_take_a_job_of_drawings(self):
+        plan = self.submit("план.dxf")
+        checked = []
+        worker = self.worker(gpu=lambda gpus, min_free_mib: checked.append(1) or 0)
+        self.assertFalse(worker.step())                       # only drawings queued: nothing to do
+        self.assertEqual((self.jobs.get(plan)["state"], checked), ("queued", []))
+        doc = self.submit("а.doc")
+        self.assertTrue(worker.step())                        # the later office job goes first
+        self.assertEqual(self.jobs.get(doc)["state"], "done")
+        self.assertEqual(self.jobs.get(plan)["state"], "queued")
+
+    def test_light_worker_takes_neither_a_mixed_job_nor_a_scan(self):
+        mixed, scan = self.submit("а.pdf", "план.dxf"), self.submit("скан.pdf")
+        self.assertFalse(self.worker(gpu=self.no_gpu_check, light=True).step())
+        self.assertEqual([self.jobs.get(i)["state"] for i in (mixed, scan)], ["queued", "queued"])
+
+    @unittest.skipUnless(ezdxf, "ezdxf is in the service group")
+    def test_drawing_is_done_while_a_scan_holds_the_heavy_worker(self):
+        release = threading.Event()
+        mineru = FakeMinerU(gate=release)                   # the scan stays in MinerU until released
+        scan = self.submit("а.doc")
+        heavy = self.worker(parse=mineru)
+        light = self.worker(gpu=self.no_gpu_check, light=True)
+        heavy.start()
+        self.addCleanup(heavy.stop)
+        light.start()
+        self.addCleanup(light.stop)
+        self.addCleanup(release.set)                        # runs first: a failure leaves no thread stuck
+        self.assertTrue(mineru.entered.wait(10))
+        plan = self.jobs.submit("proj", [self.src("план.dxf", dxf_body(self.tmp))])
+        self.assertTrue(self.wait_state(plan, "done", 10))
+        self.assertEqual(self.jobs.get(scan)["state"], "running")  # the scan is still under way
+        release.set()
+        self.assertTrue(self.wait_state(scan, "done", 10))
+
+    def wait_state(self, job_id, state, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline and self.jobs.get(job_id)["state"] != state:
+            time.sleep(0.02)
+        return self.jobs.get(job_id)["state"] == state
+
+    def test_submit_wakes_each_worker_by_its_own_signal(self):
+        heavy, light = self.worker(), self.worker(light=True)
+        with mock.patch.object(Worker, "run", lambda w: None):  # registered, no loop clears a signal
+            heavy.start()
+            light.start()
+        self.submit("а.doc")
+        self.assertTrue(heavy.wake.is_set() and light.wake.is_set())  # submit wakes both lanes
+        heavy.wake.clear()                                    # heavy's next round begins
+        self.assertTrue(light.wake.is_set())                  # light has not looked yet: still woken
+
+    def test_starting_the_light_worker_keeps_a_running_heavy_job_of_this_process(self):
+        doc = self.submit("а.doc")
+        self.assertTrue(self.jobs.claim(doc, {}))             # the heavy worker of this process runs it
+        light = self.worker(light=True)
+        light.start()
+        self.addCleanup(light.stop)
+        job = self.jobs.get(doc)
+        self.assertEqual((job["state"], job["attempts"]), ("running", 1))
+
+    def test_claim_is_taken_by_one_of_two_workers_at_once(self):
+        doc = self.submit("а.doc")
+        barrier, won = threading.Barrier(2), []
+
+        def take():
+            barrier.wait()
+            won.append(self.jobs.claim(doc, {}))
+        threads = [threading.Thread(target=take) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(5)
+        self.assertEqual(sorted(won), [False, True])
 
     def test_parse_failure_fails_with_reason_and_queue_goes_on(self):
         bad, good = self.submit("а.doc"), self.submit("б.doc")
@@ -521,7 +624,7 @@ class JobsTests(unittest.TestCase):
             clock[0] += timeout  # the limit is whole seconds, the job's rest is 10.4
             raise RuntimeError(f"dwg2dxf timed out after {timeout} s")
 
-        worker = self.worker(job_timeout=10.4)
+        worker = self.worker(job_timeout=10.4, light=True)
         worker.engines.dwg_to_dxf = killed
         worker.step()
         job = self.jobs.get(job_id)

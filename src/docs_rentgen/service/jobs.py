@@ -1,11 +1,12 @@
-"""Job list in SQLite on the volume and the one background worker of the service.
+"""Job list in SQLite on the volume and the two background workers of the service: the heavy
+one runs jobs that need MinerU and a GPU, the light one jobs of drawings alone (light()).
 
 Layout on the volume (SERVICE.md): <data>/jobs.sqlite and <data>/jobs/<id>/ with in/f0.pdf…
 (ASCII names; the real ones live only in the database and in the result), work/ (MinerU zips),
 out/ (one folder per file) and, once done, result.zip only.
 
-One process owns a data folder. A Jobs instance stamps the jobs its worker takes with its own
-owner token: recover() touches only running jobs of other (dead) owners, and a worker whose job
+One process owns a data folder. A Jobs instance stamps the jobs its workers take with its own
+owner token (one for both lanes): recover() touches only running jobs of other (dead) owners, and a worker whose job
 was recovered meanwhile cannot finish or fail it any more.
 """
 from __future__ import annotations
@@ -45,6 +46,7 @@ JOB_ID = re.compile(r"[0-9a-f]{32}")  # secrets.token_hex(16)
 STAMP = "%Y-%m-%dT%H:%M:%SZ"  # created, started and the other times of a job: UTC, whole seconds
 SWEEP_AGE = 3600  # s; a folder without a record younger than this may be a submit in progress
 BAD_NAME = re.compile(r"[\\/\x00-\x1f\x7f]")  # path separators and control characters
+LIGHT = core.DRAWINGS  # file kinds that need no GPU; office may join after a check on the server (uax.3)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,  -- queue order
@@ -186,6 +188,12 @@ def public(job, position):
     return {**{k: job[k] for k in keys}, "position": position, "files": files}
 
 
+def light(job):
+    """Whether every file of the job is of a LIGHT kind: the light worker's job, not the heavy's.
+    The path on disk has the suffix in lower case (submit)."""
+    return all(Path(f["path"]).suffix in LIGHT for f in job["files"])
+
+
 def ends(hours):
     """finished and result_until of a job that ends now."""
     t = now()
@@ -215,8 +223,7 @@ class Jobs:
         self.root.mkdir(parents=True, exist_ok=True)
         self.result_hours, self.max_queue = result_hours, max_queue
         self.owner = secrets.token_hex(8)  # stamps the jobs this process's worker takes
-        self.wake = threading.Event()  # set on submit: the worker need not sleep out its poll
-        self.worker = None  # the one Worker of this list
+        self.workers = {}  # lane ("light" / "heavy") -> its one Worker of this list
         self._lock = threading.Lock()
         self._db = sqlite3.connect(Path(data) / "jobs.sqlite", timeout=30,
                                    isolation_level=None, check_same_thread=False)
@@ -272,7 +279,8 @@ class Jobs:
         except BaseException:
             drop(self.dir(job_id))
             raise
-        self.wake.set()
+        for worker in list(self.workers.values()):  # each its own signal: none clears another's
+            worker.wake.set()
         log("job_queued", job=job_id, client=client, state="queued", files=len(files))
         return job_id
 
@@ -360,9 +368,14 @@ class Jobs:
 
     # --- for the worker --------------------------------------------------------------
 
-    def next_queued(self):
-        rows = self._all("SELECT * FROM jobs WHERE state = 'queued' ORDER BY seq LIMIT 1")
-        return unpack(rows[0]) if rows else None
+    def next_queued(self, light_lane=False):
+        """The oldest queued job of a lane: of drawings alone for the light one, any other for
+        the heavy one. Picked in Python: the queue holds at most max_queue jobs."""
+        for row in self._all("SELECT * FROM jobs WHERE state = 'queued' ORDER BY seq"):
+            job = unpack(row)
+            if light(job) == light_lane:
+                return job
+        return None
 
     def gpu_wait(self, job_id):
         """When the GPU wait of a queued job began (unix time); None if it is not queued."""
@@ -446,72 +459,89 @@ class Engines:
 
 
 class Worker:
-    """The one background worker: one job at a time, in queue order."""
+    """A background worker of one lane: one job at a time, in the queue order of its lane. The
+    heavy lane waits for a free GPU before each job; the light lane (light()) never looks."""
 
-    def __init__(self, jobs, engines, settings=None):
+    def __init__(self, jobs, engines, settings=None, light=False):
         self.jobs, self.engines = jobs, engines
         self.settings = settings or WorkerSettings()
+        self.light, self.lane = light, "light" if light else "heavy"
+        self.wake = threading.Event()  # set on submit: the worker need not sleep out its poll
         self._stop = threading.Event()
         self._thread = None
         self._unsettled = None  # the last write of a job the database refused: (write, event, fields)
 
     def start(self):
-        """Recover what a restart left running, then work in a daemon thread."""
-        if self.jobs.worker is not None:
-            raise RuntimeError("this job list already has a worker")
-        self.jobs.worker = self
+        """Recover what a restart left running, then work in a daemon thread. recover() leaves
+        the jobs of this process alone, so the second lane's start does no harm."""
+        if self.jobs.workers.setdefault(self.lane, self) is not self:
+            raise RuntimeError(f"this job list already has a {self.lane} worker")
         self.jobs.recover()
-        self._thread = threading.Thread(target=self.run, name="rentgen-worker", daemon=True)
+        self._thread = threading.Thread(target=self.run, name=f"rentgen-worker-{self.lane}",
+                                        daemon=True)
         self._thread.start()
 
     def stop(self, timeout=None):
         """Stop between jobs; a job under way runs to its end."""
         self._stop.set()
-        self.jobs.wake.set()
+        self.wake.set()
+        self.join(timeout)
+
+    def join(self, timeout=None):
         if self._thread:
             self._thread.join(timeout)
 
     def run(self):
-        log("worker_started")
+        log("worker_started", lane=self.lane)
         while not self._stop.is_set():
-            self.jobs.wake.clear()
+            self.wake.clear()
             try:
                 busy = self.step()
             except Exception as exc:  # e.g. the database: the worker must outlive it
                 log("worker_error", error=type(exc).__name__)
                 busy = False
             if not busy:
-                self.jobs.wake.wait(self.settings.poll_s)
-        log("worker_stopped")
+                self.wake.wait(self.settings.poll_s)
+        log("worker_stopped", lane=self.lane)
 
     def step(self):
         """One look at the queue. True when a job ended (done or failed); False when there was
-        nothing to run or the oldest job waits for a free GPU."""
+        nothing to run or the oldest job waits for a free GPU (heavy lane only)."""
         if self._unsettled:
             write, event, fields = self._unsettled
             self._unsettled = None
             self._settle(write, event, **fields)
             if self._unsettled:
                 return False  # the database still refuses: no new job before this one is settled
-        job = self.jobs.next_queued()
-        since = job and self.jobs.gpu_wait(job["id"])
+        job = self.jobs.next_queued(self.light)
+        if not job:
+            return False
+        if self.light:
+            return self._start(job, None)  # drawings alone never start MinerU: no GPU to wait for
+        since = self.jobs.gpu_wait(job["id"])
         if not since:
-            return False  # empty queue, or the job was deleted meanwhile
+            return False  # the job was deleted meanwhile
         gpu = self._free_gpu()
         gpu_waited = time.time() - since  # RENTGEN_GPU_WAIT counts from the first GPU check only
         if gpu is None and gpu_waited <= self.settings.gpu_wait:
             return False
-        waited = time.time() - unix(job["created"])  # the whole queue, the GPU wait included
-        steps = {"wait_s": int(waited)}  # whole seconds, as created and started are
         if gpu is None:
-            if self.jobs.fail(job["id"], "no_free_gpu", MESSAGES["no_free_gpu"], steps):
+            waited = time.time() - unix(job["created"])
+            if self.jobs.fail(job["id"], "no_free_gpu", MESSAGES["no_free_gpu"],
+                              {"wait_s": int(waited)}):
                 log("job_failed", job=job["id"], client=job["client"], state="failed",
                     error="no_free_gpu", duration_ms=round(waited * 1000))
             return True
+        return self._start(job, gpu)
+
+    def _start(self, job, gpu):
+        """Claim the job and run it; False when another took it or it was deleted meanwhile."""
+        waited = time.time() - unix(job["created"])  # the whole queue, the GPU wait included
+        steps = {"wait_s": int(waited)}  # whole seconds, as created and started are
         if not self.jobs.claim(job["id"], steps):
             return False
-        log("job_started", job=job["id"], client=job["client"], state="running", gpu=gpu,
-            attempt=job["attempts"] + 1, duration_ms=round(waited * 1000))
+        log("job_started", job=job["id"], client=job["client"], state="running", lane=self.lane,
+            gpu=gpu, attempt=job["attempts"] + 1, duration_ms=round(waited * 1000))
         self._run(job, gpu, steps)
         return True
 

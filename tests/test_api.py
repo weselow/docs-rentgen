@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -616,7 +617,7 @@ class EntryTests(unittest.TestCase):
             seen["kw"] = kw
             seen["health"] = TestClient(app).get("/health").json()
             seen["no_key"] = TestClient(app).post("/jobs").status_code
-            self.assertTrue(seen["worker"].is_alive())
+            self.assertTrue(all(t.is_alive() for t in seen["workers"]))
 
         started = threading.Event()
         vl.ensure_model = lambda: started.set()
@@ -624,7 +625,8 @@ class EntryTests(unittest.TestCase):
 
         def start(service):
             real_start(service)
-            seen["worker"] = service.worker._thread
+            seen["workers"] = [w._thread for w in service.workers]
+            seen["lanes"] = sorted(w.lane for w in service.workers)
 
         with mock.patch.object(entry, "OllamaVL", return_value=vl) as vl_class, \
                 mock.patch("uvicorn.run", side_effect=run), \
@@ -637,11 +639,34 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(seen["health"], {"status": "ok", "vl": "ok", "gpu": "unknown",
                                           "version": "dev", "busy": False})
         self.assertEqual(seen["no_key"], 401)
+        self.assertEqual(seen["lanes"], ["heavy", "light"])     # drawings do not wait for scans
         self.assertIs(seen["kw"].get("access_log"), False)       # our own log lines only
         self.assertNotIn("workers", seen["kw"])                  # one process: no lock on the volume
         settings, jobs = retention_start.call_args.args
         self.assertEqual(settings.keys["proj"], "abcabcabcabcabcabc")
         self.assertIsInstance(jobs, Jobs)
+
+    def test_stop_halts_both_workers_within_one_limit(self):
+        jobs = Jobs(self.tmp / "data", result_hours=24, max_queue=5)
+        self.addCleanup(jobs.close)
+        engines = Engines(ocr=FakeOCR(), vl=None, free_gpu=lambda gpus, min_free_mib: 0,
+                          parse=fake_parse)
+        workers = [Worker(jobs, engines, WorkerSettings(poll_s=0.01)),
+                   Worker(jobs, engines, WorkerSettings(poll_s=0.01), light=True)]
+
+        def step(worker):  # a job under way in each lane, ending only once both are told to stop
+            for other in workers:
+                other._stop.wait(10)
+            return False
+
+        mock.patch.object(Worker, "step", step).start()
+        service = entry.Service(None, jobs, workers, None, None, threading.Event())
+        for worker in workers:
+            worker.start()
+        started = time.monotonic()
+        service.stop()
+        self.assertLess(time.monotonic() - started, entry.STOP_WAIT)  # one limit, not one per worker
+        self.assertFalse(any(w._thread.is_alive() for w in workers))
 
     def test_main_clears_uploads_left_by_a_crash(self):
         incoming = self.tmp / "data" / "incoming"
