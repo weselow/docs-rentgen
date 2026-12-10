@@ -12,7 +12,7 @@ import sys
 import time
 from pathlib import Path
 
-from ezdxf import bbox
+from ezdxf import bbox, disassemble
 from ezdxf.math import BoundingBox, Vec2
 
 DPI = 150  # picture resolution
@@ -198,7 +198,7 @@ HEIGHT_RATIO = 3  # a multi-line attribute whose MTEXT is this many times higher
 MIN_LINE_PIXELS = 1.5  # a line is not thinner than this many pixels of the picture
 VIEWPORT_OFF = 0x20000  # flag of a VIEWPORT switched off in CAD (VSF_VIEWPORT_OFF of the DXF reference)
 MAIN_VIEWPORT = 1  # id of the viewport that shows the sheet itself, not the model
-INLINE_CODE = re.compile(r"\\(?![P\\])")  # an MTEXT code other than \P (new line) and \\: heights, fonts, stacks
+INLINE_CODE = re.compile(r"\\[HWTQSXNfF]")  # MTEXT codes that change the size of letters or lines: height, width, tracking, slant, stack, break, column, font
 
 
 def mtext_fixed(entity):
@@ -305,8 +305,8 @@ class Boxes(bbox.Cache):
 
 
 def unboxed(entity):
-    """True when the fast box of ezdxf may be smaller than what is drawn: an MTEXT with inline codes (\\H8x;),
-    a text tamed() replaces or with an embedded MTEXT, a block reference with such an attribute."""
+    """True when the fast box of ezdxf may be smaller than what is drawn: an MTEXT with codes of size (\\H8x;),
+    a text tamed() replaces or with an embedded MTEXT."""
     kind = entity.dxftype()
     if kind == "MTEXT":
         return bool(INLINE_CODE.search(entity.text))
@@ -314,21 +314,42 @@ def unboxed(entity):
         if kind != "TEXT" and entity.has_embedded_mtext_entity:
             return True
         return entity.dxf.get("halign", 0) in (3, 5) and fit_fixed(entity) is not entity  # what tamed() replaces
-    return kind == "INSERT" and any(unboxed(a) for a in entity.attribs)
+    return False
+
+
+def box_of(entity, until):
+    """The box of a model object counted by its parts (attributes and blocks opened, as ezdxf does), the time
+    checked between them (PictureTimeout): one reference may hold a whole plan. Empty when a part is unboxed():
+    ezdxf passes it through every viewport."""
+    box = BoundingBox()
+    for part in disassemble.recursive_decompose((entity,)):
+        if time.monotonic() > until:
+            raise PictureTimeout
+        if unboxed(part):
+            return BoundingBox()
+        primitive = disassemble.make_primitive(part)
+        if not primitive.is_empty:
+            box.extend(primitive.bbox(fast=True))
+    return box
+
+
+def models_shown(layout, keep):
+    """True when ezdxf will draw a viewport on the model on this sheet: statuses above 0 but the paper's 1
+    (its rule; opened() has set them already), the viewport among the objects kept."""
+    views = sorted((v for v in layout.viewports() if v.dxf.status > 0), key=lambda v: v.dxf.status)
+    if views and views[0].dxf.status == 1:
+        views = views[1:]
+    return any(keep is None or v.dxf.handle in keep for v in views)
 
 
 def model_boxes(doc, boxes, until):
-    """Fills boxes with the model objects, the time checked between them (PictureTimeout): ezdxf would count them
-    all at once, with no limit. An object whose box may be too small gets an empty one: ezdxf passes it through
-    every viewport. Stopped by the time, the next sheet goes on from where it stopped."""
+    """Fills boxes with the model objects (box_of, the time checked): ezdxf would count them all at once, with
+    no limit. Stopped by the time, the next sheet goes on from the object where it stopped."""
     for entity in doc.modelspace():
         if time.monotonic() > until:
             raise PictureTimeout
         if boxes.get(entity) is None:
-            if unboxed(entity):
-                boxes.store(entity, BoundingBox())
-            else:
-                bbox.extents((entity,), fast=True, cache=boxes)
+            boxes.store(entity, box_of(entity, until))
     boxes.filled = True
 
 
@@ -376,10 +397,10 @@ def drawn(doc, layout, keep, until, dpi=DPI, fit=False, boxes=None):
     config = Configuration(background_policy=BackgroundPolicy.WHITE, color_policy=ColorPolicy.COLOR,
                            image_policy=ImagePolicy.IGNORE, min_lineweight=MIN_LINE_PIXELS * 72 / dpi)  # points
     boxes = Boxes() if boxes is None else boxes
-    if layout.is_any_paperspace and not boxes.filled:
-        model_boxes(doc, boxes, until)
     was = opened(layout)
     try:
+        if layout.is_any_paperspace and not boxes.filled and models_shown(layout, keep):
+            model_boxes(doc, boxes, until)
         Limited(RenderContext(doc), MatplotlibBackend(ax, adjust_figure=False), config, boxes).draw_layout(
             layout, filter_func=None if keep is None else (lambda e: e.dxf.handle in keep))
     finally:  # the document is left as it was
