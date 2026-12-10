@@ -473,14 +473,14 @@ class Throttle:
         self._broken = False
 
     def __call__(self, data):
-        try:
-            with self._lock:  # one write at a time: an older one never overwrites a newer
-                if self._broken or not self._due(data):
-                    return
+        with self._lock:  # one write at a time: an older one never overwrites a newer
+            if self._broken or not self._due(data):
+                return
+            try:
                 self.jobs.progress(self.job_id, data)
-        except Exception as exc:  # never into core: read_blocks catches RuntimeError only
-            self._broken = True
-            log("progress_failed", job=self.job_id, error=type(exc).__name__)
+            except Exception as exc:  # never into core: read_blocks catches RuntimeError only
+                self._broken = True  # under the lock: a waiting call sees it, no second write
+                log("progress_failed", job=self.job_id, error=type(exc).__name__)
 
     def _due(self, data):
         at, last = self.clock(), self._last

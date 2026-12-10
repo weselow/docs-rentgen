@@ -875,6 +875,43 @@ class JobsTests(unittest.TestCase):
         self.assertEqual(failed, [{"ts": failed[0]["ts"], "event": "progress_failed", "job": "j",
                                    "error": "OperationalError"}])
 
+    def test_a_call_waiting_on_the_lock_sees_the_failure_and_does_not_write(self):
+        calls = []
+
+        class Lock:  # the next call comes right as the failed write lets the lock go
+            def __init__(self):
+                self.inner, self.next = threading.Lock(), None
+
+            def __enter__(self):
+                self.inner.acquire()
+
+            def __exit__(self, *exc):
+                self.inner.release()
+                follow, self.next = self.next, None
+                if follow:
+                    follow()
+
+        def broken(job_id, data):
+            calls.append(data)
+            lock.next = lambda: track({"stage": "blocks", "file": 2})
+            raise sqlite3.OperationalError("database is locked")
+        track = jobs_module.Throttle(types.SimpleNamespace(progress=broken), "j", clock=lambda: 0)
+        track._lock = lock = Lock()
+        track({"stage": "blocks", "file": 1})
+        self.assertEqual(len(calls), 1)  # the waiting call found the job already broken
+        self.assertEqual([e["event"] for e in self.logs()].count("progress_failed"), 1)
+
+    def test_progress_after_finish_or_fail_changes_nothing(self):
+        done, failed = self.submit("а.pdf"), self.submit("б.pdf")
+        for job_id in (done, failed):
+            self.assertTrue(self.jobs.claim(job_id, {}))
+        self.assertTrue(self.jobs.finish(done, [], {}))
+        self.assertTrue(self.jobs.fail(failed, "parse_failed", MESSAGES["parse_failed"], {}))
+        for job_id in (done, failed):
+            self.assertFalse(self.jobs.progress(job_id, {"stage": "merge"}))  # a late write
+            self.assertIsNone(self.raw_progress(job_id))
+            self.assertIsNone(self.jobs.get(job_id)["progress"])
+
     def test_the_worker_writes_progress_while_mineru_runs_and_clears_it_at_the_end(self):
         job_id = self.submit()
         seen = []
