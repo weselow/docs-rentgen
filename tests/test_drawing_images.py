@@ -423,6 +423,25 @@ class ImageTests(unittest.TestCase):
         self.assertLessEqual(drawn.dxf.box_fill_scale, drawing_images.BOX_FILL_MAX)
         self.assertEqual(mtext.dxf.box_fill_scale, 2.6e9)  # the document itself is not changed
 
+    def test_attribute_with_a_huge_embedded_mtext_mask_scale_does_not_cover_the_picture(self):
+        doc = ezdxf.new("R2010")
+        msp = doc.modelspace()
+        msp.add_line((0, 25), (100, 25))
+        doc.blocks.new("ШТАМП").add_attdef("ПРИМЕЧАНИЕ", (10, 40), "Примечание", dxfattribs={"height": 2.5})
+        attrib = msp.add_blockref("ШТАМП", (0, 0)).add_attrib("ПРИМЕЧАНИЕ", "Примечание", (10, 40), dxfattribs={"height": 2.5})
+        mtext = ezdxf.entities.MText.new(dxfattribs={"insert": (10, 40), "char_height": 2.5})  # the usual height
+        mtext.text = "\\LПримечание"  # ezdxf draws the mask of an MTEXT with formatting codes only
+        mtext.set_bg_color((255, 255, 255), scale=1.5)
+        mtext.dxf.box_fill_scale = 2.6e9  # as dwg2dxf wrote it in a drawing
+        attrib.embed_mtext(mtext)
+        canvas = drawing_images.drawn(doc, msp, None, time.monotonic() + 60)
+        drawing_images.saved(canvas, self.dir / "a.png", [0, 0, 100, 50], (6, 3), dpi=50)
+        box = self.ink_box(self.dir / "a.png")
+        self.assertGreater(box[2] - box[0], 300 * 0.9)  # the line 0..100 is seen: the mask of the huge scale whited out all but the text
+        drawn = drawing_images.tamed(attrib).virtual_mtext_entity()
+        self.assertLessEqual(drawn.dxf.box_fill_scale, drawing_images.BOX_FILL_MAX)
+        self.assertEqual(attrib.virtual_mtext_entity().dxf.box_fill_scale, 2.6e9)  # the document itself is not changed
+
     def test_mtext_with_a_usual_mask_scale_is_left_as_it_was(self):
         box, drawn, mtext = self.masked_line(1.5)
         self.assertGreater(box[2] - box[0], 300 * 0.9)  # a mask around the text, not over the line

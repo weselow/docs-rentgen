@@ -207,13 +207,18 @@ LETTER_WIDTH = 1.5  # width of a letter at most, share of the character height: 
 
 def mtext_fixed(entity):
     """An ATTRIB/ATTDEF with an embedded MTEXT whose character height is not near the height of the
-    attribute itself (dwg2dxf writes 68-120 for 2-4): a copy with the MTEXT at the attribute's height; else entity."""
+    attribute itself (dwg2dxf writes 68-120 for 2-4) or whose mask is over BOX_FILL_MAX: a copy with the
+    MTEXT at the attribute's height and the mask at BOX_FILL_MAX; else entity."""
     height = entity.dxf.get("height", 0)
     mtext = entity.virtual_mtext_entity()
     ratio = mtext.dxf.char_height / height if height > 0 else 1
-    if 1 / HEIGHT_RATIO < ratio < HEIGHT_RATIO:
+    sound = 1 / HEIGHT_RATIO < ratio < HEIGHT_RATIO
+    masked = mask_fixed(mtext)
+    if sound and masked is mtext:
         return entity
-    mtext.dxf.char_height = height
+    mtext = masked
+    if not sound:
+        mtext.dxf.char_height = height
     clone = entity.copy()
     clone.set_mtext(mtext, graphic_properties=False)
     return clone
