@@ -40,7 +40,7 @@ BODY_SLACK = MB  # multipart framing and fields on top of the files
 NAME_MAX = 200  # chars of a file name
 PATH_MAX = 200  # chars of a request path in a log line
 VIEW = ("id", "state", "lane", "position", "created", "started", "finished", "tier", "text_ocr", "box",
-        "files", "steps", "error", "message", "result_until")  # what GET /jobs/{id} shows
+        "files", "steps", "error", "message", "result_until", "progress")  # what GET /jobs/{id} shows
 
 
 @dataclass

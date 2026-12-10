@@ -337,6 +337,17 @@ class McpTests(unittest.TestCase):
         self.assertEqual(set(status), set(api.VIEW))
         self.assertEqual(status["lane"], "heavy")            # a PDF waits for the GPU
         self.assertNotIn("client", status)
+        self.assertIsNone(status["progress"])                # queued: no progress yet
+        self.assertTrue(self.jobs.claim(job_id, {}))
+        self.assertTrue(self.jobs.progress(job_id, {"stage": "blocks", "blocks_done": 4, "blocks": 9}))
+        progress = self.ok("job_status", id=job_id)["progress"]
+        self.assertEqual((progress["stage"], progress["blocks_done"], progress["blocks"]), ("blocks", 4, 9))
+
+    def test_job_status_explains_progress_to_an_agent(self):
+        tools = {t["name"]: t for t in self.rpc("tools/list").json()["result"]["tools"]}
+        text = tools["job_status"]["description"]
+        for word in ("progress", "stage", "at"):
+            self.assertIn(word, text)
 
     def test_another_clients_job_is_not_found(self):
         job_id = self.submit_file()
