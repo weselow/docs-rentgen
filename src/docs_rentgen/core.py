@@ -944,23 +944,24 @@ def block_crops(pdf, mineru_zip, ocr, dpi=240, lines_cache=None, on_page=None):
     return crops
 
 
-def read_blocks(jobs, reader, ocr, dpi=240, progress=None):
+def read_blocks(jobs, reader, ocr, dpi=240, track=None):
     """One reader call for all PDFs (the server warms the model up once).
     jobs: [(pdf, mineru_zip, lines_cache)]; returns one {block_key: text} per PDF,
-    or None per PDF when reading failed (RapidOCR text stays). progress: the job's Progress;
-    with it the reader is called as reader(crops, done=done(ready, all))."""
+    or None per PDF when reading failed (RapidOCR text stays). track: the Progress that rentgen
+    makes of its progress(dict); with it the reader is called as
+    reader(crops, done=done(ready, all))."""
     crops = {}
     for i, (pdf, z, cache) in enumerate(jobs):
-        on_page = progress.on_page("blocks", progress.docs[i]) if progress else None
+        on_page = track.on_page("blocks", track.docs[i]) if track else None
         crops.update({f"{i}_{k}": png for k, png in
                       block_crops(pdf, z, ocr, dpi, cache, on_page).items()})
     texts = [{} for _ in jobs]
     if not crops:
         return texts
     try:
-        if progress:
-            progress.blocks(0, len(crops))
-            got = reader(crops, done=progress.blocks)
+        if track:
+            track.blocks(0, len(crops))
+            got = reader(crops, done=track.blocks)
         else:
             got = reader(crops)
     except RuntimeError as exc:
@@ -1661,14 +1662,15 @@ def rentgen(files, out, parse, read, ocr, dpi=240, dwg_to_dxf=None, box=None, pr
     convert, so the caller prints a file's line before the next one starts. The report is
     convert's one plus the step times: mineru_s (one parse call for all files), blocks_s
     (read_blocks), merge_s (this file's convert). box: [x0, y0, x1, y1] in model coordinates, for
-    drawings only (drawing.convert); other files ignore it. progress(dict): the job's progress
-    (Progress); None: no page count, read gets the crops alone."""
+    drawings only (drawing.convert); other files ignore it. progress(dict): the job's progress,
+    wrapped in a Progress (track) for the steps below; None: no page count, read gets the crops
+    alone. Stage mineru is told only when there are files for MinerU."""
     drawings = [Path(name).suffix.lower() in DRAWINGS for _, name in files]
     docs = [f for f, d in zip(files, drawings) if not d]
     paths = [path for path, _ in docs]
-    if progress:
-        progress = Progress(progress, [name for _, name in files], drawings)
-        progress(stage="mineru", files=len(docs), pages=pdf_pages(paths))
+    track = Progress(progress, [name for _, name in files], drawings) if progress else None
+    if track and paths:
+        track(stage="mineru", files=len(docs), pages=pdf_pages(paths))
     start = time.time()
     zips = parse(paths) if paths else []  # drawings alone: MinerU is not started
     if len(zips) != len(docs):  # zip() would drop the files past the zips silently
@@ -1677,19 +1679,19 @@ def rentgen(files, out, parse, read, ocr, dpi=240, dwg_to_dxf=None, box=None, pr
     start = time.time()
     caches = [{} for _ in zips]
     jobs = list(zip(paths, zips, caches))
-    texts = read_blocks(jobs, read, ocr, dpi, progress) if read and jobs else [None] * len(jobs)
+    texts = read_blocks(jobs, read, ocr, dpi, track) if read and jobs else [None] * len(jobs)
     steps["blocks_s"] = round(time.time() - start)
     done = iter(zip(zips, texts, caches))
     for i, ((path, name), drawing) in enumerate(zip(files, drawings)):
         start = time.time()
         if drawing:
-            if progress:
-                progress.file("merge", i)
+            if track:
+                track.file("merge", i)
             r = convert_drawing(path, out / Path(name).stem, name, dwg_to_dxf, box)
         else:
             z, block_text, cache = next(done)
             r = convert(path, z, out / Path(name).stem, ocr, dpi, block_text, cache, name=name,
-                        on_page=progress.on_page("merge", i) if progress else None)
+                        on_page=track.on_page("merge", i) if track else None)
         yield {**r, **steps, "merge_s": round(time.time() - start)}
 
 

@@ -750,6 +750,15 @@ class RentgenTests(unittest.TestCase):
                               progress=seen.append))
         self.assertEqual(seen, [{"stage": "mineru", "files": 2}])
 
+    def test_rentgen_progress_of_drawings_alone_skips_mineru_stage(self):
+        """MinerU is not started for drawings alone: the job begins with merge."""
+        files = self.rentgen_files("схема.dxf")
+        seen = []
+        with mock.patch.object(core, "convert_drawing", return_value={}):
+            list(core.rentgen(files, self.tmp / "out", lambda paths: self.fail("parse called"),
+                              None, FakeOCR([]), progress=seen.append))
+        self.assertEqual(seen, [{"stage": "merge", "file": 1, "files": 1, "name": "схема.dxf"}])
+
     def test_rentgen_without_progress_counts_no_pages_and_reader_gets_crops_only(self):
         (path, name), = self.rentgen_files("отчёт.pdf")
         calls = []
