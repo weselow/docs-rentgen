@@ -1,6 +1,6 @@
 # Подключить агента или программу к docs-rentgen
 
-Инструкция для тех, кто сам сервис не ставит, а пользуется готовым: ИИ-агентов, скриптов и программ. Сервис принимает PDF, сканы, картинки, Word и Excel и отдаёт текст в Markdown по страницам плюс список мест, которые надо сверить с оригиналом. Как поставить сам сервис — в [README](../README.md), полный договор API — в [SERVICE.md](SERVICE.md).
+Инструкция для тех, кто сам сервис не ставит, а пользуется готовым: ИИ-агентов, скриптов и программ. Сервис принимает PDF, сканы, картинки, офисные файлы и чертежи и отдаёт текст в Markdown по страницам плюс список мест, которые надо сверить с оригиналом. Как поставить сам сервис — в [README](../README.md), полный договор API — в [SERVICE.md](SERVICE.md).
 
 Дальше `gpu-host` — адрес машины с сервисом, `<ключ>` — ключ клиента. Оба выдаёт тот, кто держит сервис.
 
@@ -14,32 +14,53 @@
 
 Файл больше 20 МБ или лежит у агента на диске — только пути 1 и 2. Читать результат такого задания можно и через MCP.
 
-Что принимается: PDF, картинки (JPG, JPEG, PNG, WEBP, BMP), DOCX, DOC, XLSX, XLS. Жив ли сервис, можно узнать без ключа: `GET http://gpu-host:8080/health`.
+Что принимается: PDF, картинки (JPG, JPEG, PNG, WEBP, BMP), офисные файлы (DOCX, DOC, XLSX, XLS, ODT, ODS, ODP) и чертежи (DWG, DXF). Жив ли сервис, можно узнать без ключа: `GET http://gpu-host:8080/health`.
 
 ## 1. Агент с командной строкой: навык
 
-Навык лежит в репозитории, в папке [`src/docs_rentgen/skills/docs-rentgen/`](../src/docs_rentgen/skills/docs-rentgen/). Что в нём написано, здесь не повторяется: агент прочтёт сам.
+Навык лежит в пакете команды, в папке [`src/docs_rentgen/skills/docs-rentgen/`](../src/docs_rentgen/skills/docs-rentgen/). Что в нём написано, здесь не повторяется: агент прочтёт сам. Ставит его сама команда — `docs-rentgen setup`; навык тогда той же версии, что команда.
 
-**Поставить команду.** Нужен [uv](https://docs.astral.sh/uv/) и Python 3.11 или новее:
+**Поставить команду.** Нужны [uv](https://docs.astral.sh/uv/), Python 3.11 или новее и [Git](https://git-scm.com/downloads): без Git установка падает с ошибкой «Git executable not found»; на Windows — `winget install Git.Git` и новый терминал. Ставьте с ветки `production`: из неё собран сервис, а `main` бывает новее него.
 
 ```bash
-uv tool install git+https://github.com/weselow/docs-rentgen
+uv tool install git+https://github.com/weselow/docs-rentgen@production
 ```
 
-**Скопировать навык** — команда `docs-rentgen setup` (`--agent claude`, `claude-global` или `codex`) или руками всю папку `src/docs_rentgen/skills/docs-rentgen/`, не один файл:
+После установки `docs-rentgen` не находится — `uv tool update-shell` и новый терминал.
 
-| Агент | Куда положить |
-|---|---|
-| Claude Code, для одного проекта | `.claude/skills/docs-rentgen/` в папке проекта |
-| Claude Code, для всех проектов | `~/.claude/skills/docs-rentgen/` |
-| Codex | `.agents/skills/docs-rentgen/` в папке проекта |
+**Положить навык** — в папке проекта (или с `--project <папка>`):
+
+| Агент | Команда | Куда ляжет навык |
+|---|---|---|
+| Claude Code, для одного проекта | `docs-rentgen setup` | `.claude/skills/docs-rentgen/` в папке проекта |
+| Claude Code, для всех проектов | `docs-rentgen setup --agent claude-global` | `~/.claude/skills/docs-rentgen/` |
+| Codex | `docs-rentgen setup --agent codex` | `.agents/skills/docs-rentgen/` в папке проекта |
+
+Повторный `setup` заменяет только папку `docs-rentgen`, соседние навыки не трогает.
+
+**Ключ** — в переменную окружения `RENTGEN_KEY` до запуска агента, адрес — флагом `--server http://gpu-host:8080`. Другого места для ключа у команды нет. Windows (PowerShell): `setx RENTGEN_KEY "<ключ>"`, действует в новых окнах. Linux, macOS: строка `export RENTGEN_KEY='<ключ>'` в `~/.bashrc` или `~/.zshrc`. Потом перезапустите терминал и агента.
+
+**Проверить** — тем же `--agent`, что при установке навыка:
 
 ```bash
-git clone --depth 1 https://github.com/weselow/docs-rentgen /tmp/docs-rentgen
+docs-rentgen setup --server http://gpu-host:8080   # Codex: добавьте --agent codex; Claude Code для всех проектов: --agent claude-global
+```
+
+Команда кладёт навык, потом спрашивает сервис: отвечает ли он, принят ли ключ, та же ли версия. Ключ она не печатает. Код выхода 1 — сервис не ответил, ключ не принят или не задан. Версии разные — это только предупреждение, команда работает; в нём же написано, как поставить ту же версию.
+
+**Обновить** — поставить команду заново и снова положить навык:
+
+```bash
+uv tool install --force git+https://github.com/weselow/docs-rentgen@production
+docs-rentgen setup        # с тем же --agent, что раньше
+```
+
+**Запасной путь: без `setup`.** Если команду поставить нельзя, а навык нужен, скопируйте руками всю папку `src/docs_rentgen/skills/docs-rentgen/`, не один файл, туда же, куда её кладёт `setup` (таблица выше):
+
+```bash
+git clone --depth 1 --branch production https://github.com/weselow/docs-rentgen /tmp/docs-rentgen
 cp -r /tmp/docs-rentgen/src/docs_rentgen/skills/docs-rentgen ~/.claude/skills/
 ```
-
-**Ключ** — в переменную окружения `RENTGEN_KEY` до запуска агента, адрес — ключом `--server http://gpu-host:8080`. Другого места для ключа у команды нет.
 
 ## 2. Программа: HTTP напрямую
 
