@@ -201,7 +201,7 @@ MAIN_VIEWPORT = 1  # id of the viewport that shows the sheet itself, not the mod
 INLINE_CODE = re.compile(r"\\[HWTQSXNfF]")  # MTEXT codes that change the size of letters or lines: height, width, tracking, slant, stack, break, column, font
 PARAGRAPH = re.compile(r"\\p([^;]*);")  # MTEXT paragraph code: \pxi-3,l3,t4; - its items after an optional x
 SHIFTING = "ilt"  # items of a paragraph code that move the text off its box: first line indent, left indent, tabs
-LETTER_WIDTH = 1.0  # width of a letter at most, share of the character height: a word wider than the MTEXT is drawn past it
+LETTER_WIDTH = 1.5  # width of a letter at most, share of the character height: a word wider than the MTEXT is drawn past it
 
 
 def mtext_fixed(entity):
