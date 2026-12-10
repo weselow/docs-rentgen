@@ -412,6 +412,31 @@ class ImageTests(unittest.TestCase):
         self.assertTrue(widths)
         self.assertTrue(all(w >= 1.5 * 72 / 60 - 1e-9 for w in widths), widths)  # points: 1.5 px at 60 dpi
 
+    def viewport_sheet(self, status, flags=0):
+        """A sheet with one viewport on a model of 10 lines, the statuses of its viewports set to status
+        (a sheet never opened in CAD keeps 0 in all of them), flags added to the viewport on the model."""
+        doc = ezdxf.new("R2010")
+        for i in range(10):
+            doc.modelspace().add_line((i * 10, 0), (i * 10, 100))
+        layout = doc.layouts.get("Layout1")
+        layout.page_setup(size=(420, 297), margins=(0, 0, 0, 0), units="mm")
+        view = layout.add_viewport(center=(210, 148), size=(400, 280), view_center_point=(50, 50), view_height=120)
+        view.dxf.flags |= flags
+        for v in layout.viewports():
+            v.dxf.status = v.dxf.id = status
+        return doc, layout
+
+    def test_viewport_of_a_sheet_never_opened_in_cad_shows_the_model(self):
+        doc, layout = self.viewport_sheet(0)
+        canvas = drawing_images.drawn(doc, layout, None, time.monotonic() + 60)
+        self.assertEqual(len(canvas.ax.lines), 10)  # the lines of the model through the viewport, not an empty sheet
+        self.assertEqual([v.dxf.status for v in layout.viewports()], [0, 0])  # the file is left as it was
+
+    def test_viewport_switched_off_shows_nothing(self):
+        doc, layout = self.viewport_sheet(0, flags=drawing_images.VIEWPORT_OFF)
+        canvas = drawing_images.drawn(doc, layout, None, time.monotonic() + 60)
+        self.assertEqual(len(canvas.ax.lines), 0)
+
     def test_sheet_with_no_limits_takes_the_paper_size(self):
         def fill(doc, msp):
             layout = doc.layouts.new("Лист 1")  # no page_setup: no limits in the file
