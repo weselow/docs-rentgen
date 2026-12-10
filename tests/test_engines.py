@@ -96,6 +96,20 @@ class EngineTests(unittest.TestCase):
             self.assertTrue((root / ".ready-flash").is_file())   # marker follows the real tier
             self.assertFalse((root / ".ready-advanced").exists())
 
+    def test_mineru_without_a_gpu_hides_every_card(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "input.docx"
+            zip_path = root / "out" / "input" / "input.zip"
+            zip_path.parent.mkdir(parents=True)
+            zip_path.touch()
+            process = mock.Mock(returncode=0)
+            process.communicate.return_value = ("", "")
+            with (mock.patch.dict(engines.os.environ, {}, clear=True),
+                  mock.patch.object(engines.subprocess, "Popen", return_value=process) as popen):
+                engines.mineru_parse([source], root / "out", "advanced", None, 10)
+            self.assertEqual(popen.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"], "")  # not "None"
+
     def test_mineru_ready_tier_sets_offline_only_for_matching_tier(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

@@ -40,10 +40,19 @@ def mineru_zip(path, text="Пункт 1"):
     mj = {"metadata": {"producer": {"name": "mineru", "version": "4.3.0"}},
           "extensions": {"mineru": {"tier": "advanced"}},
           "pages": [{"page_idx": 0, "blocks": [
-              {"type": "text", "content": [{"type": "text", "content": text}]}]}]}
+              {"type": "text", "bbox": [0.1, 0.07, 0.5, 0.1],  # over pdf_body()'s text
+               "content": [{"type": "text", "content": text}]}]}]}
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("middle_json.json", json.dumps(mj, ensure_ascii=False))
     return path
+
+
+def pdf_body():
+    """A one-page PDF with a text layer, as bytes: a job the heavy lane takes."""
+    import pymupdf
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 72), "Item 1")
+    return doc.tobytes()
 
 
 def dxf_body(folder):
@@ -94,15 +103,15 @@ class JobsTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.addCleanup(lambda: self.jobs.close())
 
-    def src(self, name, body=b"office body"):
-        """An uploaded file the API saved to a temporary path."""
+    def src(self, name, body=None):
+        """An uploaded file the API saved to a temporary path; a PDF is a real one."""
         path = self.tmp / "upload" / name
         path.parent.mkdir(exist_ok=True)
-        path.write_bytes(body)
+        path.write_bytes(body or (pdf_body() if name.endswith(".pdf") else b"office body"))
         return name, path
 
     def submit(self, *names, **kw):
-        return self.jobs.submit("proj", [self.src(n) for n in names or ("договор.doc",)], **kw)
+        return self.jobs.submit("proj", [self.src(n) for n in names or ("договор.pdf",)], **kw)
 
     def worker(self, parse=None, gpu=lambda gpus, min_free_mib: 0, vl=None, light=False, **settings):
         self.parse = parse or FakeMinerU()
@@ -155,7 +164,7 @@ class JobsTests(unittest.TestCase):
         self.assertRegex(job_id, r"^[0-9a-f]{32}$")
         queued = self.jobs.get(job_id)
         self.assertEqual((queued["state"], queued["position"]), ("queued", 1))
-        self.assertEqual([p.name for p in (self.job_dir(job_id) / "in").iterdir()], ["f0.doc"])
+        self.assertEqual([p.name for p in (self.job_dir(job_id) / "in").iterdir()], ["f0.pdf"])
         seen = []
         worker = self.worker()
         parse = self.parse
@@ -169,7 +178,7 @@ class JobsTests(unittest.TestCase):
         done = self.jobs.get(job_id)
         self.assertEqual(seen, ["running"])
         self.assertEqual((done["state"], done["error"], done["position"]), ("done", None, None))
-        self.assertEqual(done["files"], [{"name": "договор.doc", "pages": 1, "blocks": 1, "doubts": 0}])
+        self.assertEqual(done["files"], [{"name": "договор.pdf", "pages": 1, "blocks": 1, "doubts": 0}])
         self.assertEqual(set(done["steps"]),
                          {"wait_s", "mineru_s", "blocks_s", "merge_s", "run_s"})
         self.assertTrue(done["started"] and done["finished"] and done["result_until"])
@@ -207,7 +216,7 @@ class JobsTests(unittest.TestCase):
             self.assertIn("план/document.md", z.namelist())
 
     def test_busy_counts_running_but_not_queued_jobs(self):
-        first, second = self.submit("а.doc"), self.submit("б.doc")
+        first, second = self.submit("а.pdf"), self.submit("б.pdf")
         self.assertFalse(self.jobs.busy())
         self.assertTrue(self.jobs.claim(first, {}))
         self.assertTrue(self.jobs.busy())
@@ -215,7 +224,7 @@ class JobsTests(unittest.TestCase):
         self.assertFalse(self.jobs.busy())  # second is still queued
 
     def test_two_jobs_run_one_after_another(self):
-        first, second = self.submit("а.doc"), self.submit("б.doc")
+        first, second = self.submit("а.pdf"), self.submit("б.pdf")
         self.assertEqual(self.jobs.get(second)["position"], 2)
         worker = self.worker(parse=FakeMinerU(hold=0.2))
         worker.start()
@@ -265,8 +274,8 @@ class JobsTests(unittest.TestCase):
         worker = self.worker(gpu=lambda gpus, min_free_mib: checked.append(1) or 0)
         self.assertFalse(worker.step())                       # only drawings queued: nothing to do
         self.assertEqual((self.jobs.get(plan)["state"], checked), ("queued", []))
-        doc = self.submit("а.doc")
-        self.assertTrue(worker.step())                        # the later office job goes first
+        doc = self.submit("а.pdf")
+        self.assertTrue(worker.step())                        # the later scan goes first
         self.assertEqual(self.jobs.get(doc)["state"], "done")
         self.assertEqual(self.jobs.get(plan)["state"], "queued")
 
@@ -275,11 +284,40 @@ class JobsTests(unittest.TestCase):
         self.assertFalse(self.worker(gpu=self.no_gpu_check, light=True).step())
         self.assertEqual([self.jobs.get(i)["state"] for i in (mixed, scan)], ["queued", "queued"])
 
+    def test_light_worker_takes_an_office_job_past_a_scan_and_parses_without_a_gpu(self):
+        scan, doc = self.submit("скан.pdf"), self.submit("смета.doc")
+        worker = self.worker(gpu=self.no_gpu_check, light=True)
+        self.assertTrue(worker.step())
+        done = self.jobs.get(doc)
+        self.assertEqual((done["state"], done["error"]), ("done", None))
+        self.assertEqual([c["gpu"] for c in self.parse.calls], [None])  # MinerU runs without a card
+        self.assertEqual(self.jobs.get(scan)["state"], "queued")
+        started = next(e for e in self.logs() if e["event"] == "job_started")
+        self.assertEqual((started["lane"], started["gpu"]), ("light", None))
+
+    def test_office_mixed_with_a_scan_is_heavy_office_alone_is_not(self):
+        mixed, doc = self.submit("смета.doc", "скан.pdf"), self.submit("а.doc")
+        heavy = self.worker()
+        self.assertTrue(heavy.step())                         # the mixed job: needs the card
+        self.assertEqual(self.jobs.get(mixed)["state"], "done")
+        self.assertEqual([c["gpu"] for c in self.parse.calls], [0])
+        self.assertFalse(heavy.step())                        # office alone is not its job
+        self.assertEqual(self.jobs.get(doc)["state"], "queued")
+        self.assertTrue(self.worker(gpu=self.no_gpu_check, light=True).step())
+        self.assertEqual(self.jobs.get(doc)["state"], "done")
+
+    @unittest.skipUnless(ezdxf, "ezdxf is in the service group")
+    def test_light_worker_takes_drawings_together_with_office_files(self):
+        job_id = self.jobs.submit("proj", [self.src("план.dxf", dxf_body(self.tmp)), self.src("смета.doc")])
+        self.assertTrue(self.worker(gpu=self.no_gpu_check, light=True).step())
+        self.assertEqual(self.jobs.get(job_id)["state"], "done")
+        self.assertEqual([c["gpu"] for c in self.parse.calls], [None])
+
     @unittest.skipUnless(ezdxf, "ezdxf is in the service group")
     def test_drawing_is_done_while_a_scan_holds_the_heavy_worker(self):
         release = threading.Event()
         mineru = FakeMinerU(gate=release)                   # the scan stays in MinerU until released
-        scan = self.submit("а.doc")
+        scan = self.submit("а.pdf")
         heavy = self.worker(parse=mineru)
         light = self.worker(gpu=self.no_gpu_check, light=True)
         heavy.start()
@@ -305,13 +343,13 @@ class JobsTests(unittest.TestCase):
         with mock.patch.object(Worker, "run", lambda w: None):  # registered, no loop clears a signal
             heavy.start()
             light.start()
-        self.submit("а.doc")
+        self.submit("а.pdf")
         self.assertTrue(heavy.wake.is_set() and light.wake.is_set())  # submit wakes both lanes
         heavy.wake.clear()                                    # heavy's next round begins
         self.assertTrue(light.wake.is_set())                  # light has not looked yet: still woken
 
     def test_starting_the_light_worker_keeps_a_running_heavy_job_of_this_process(self):
-        doc = self.submit("а.doc")
+        doc = self.submit("а.pdf")
         self.assertTrue(self.jobs.claim(doc, {}))             # the heavy worker of this process runs it
         light = self.worker(light=True)
         light.start()
@@ -320,7 +358,7 @@ class JobsTests(unittest.TestCase):
         self.assertEqual((job["state"], job["attempts"]), ("running", 1))
 
     def test_claim_is_taken_by_one_of_two_workers_at_once(self):
-        doc = self.submit("а.doc")
+        doc = self.submit("а.pdf")
         barrier, won = threading.Barrier(2), []
 
         def take():
@@ -334,7 +372,7 @@ class JobsTests(unittest.TestCase):
         self.assertEqual(sorted(won), [False, True])
 
     def test_parse_failure_fails_with_reason_and_queue_goes_on(self):
-        bad, good = self.submit("а.doc"), self.submit("б.doc")
+        bad, good = self.submit("а.pdf"), self.submit("б.pdf")
         worker = self.worker(parse=FakeMinerU(fail=RuntimeError("MinerU exited with code 1: boom")))
         self.assertTrue(worker.step())
         failed = self.jobs.get(bad)
@@ -349,7 +387,7 @@ class JobsTests(unittest.TestCase):
         self.assertEqual(self.jobs.get(good)["state"], "done")
 
     def test_failure_after_parse_keeps_mineru_time(self):
-        job_id = self.submit("а.doc", "б.doc")
+        job_id = self.submit("а.pdf", "б.pdf")
         self.worker(parse=FakeMinerU(count=1)).step()        # one zip for two files: rentgen raises
         failed = self.jobs.get(job_id)
         self.assertEqual((failed["state"], failed["error"]), ("failed", "parse_failed"))
@@ -357,10 +395,10 @@ class JobsTests(unittest.TestCase):
         self.assertFalse(self.job_dir(job_id).exists())
 
     def test_failed_parse_and_first_file_keep_step_times(self):
-        parse_failed = self.submit("а.doc")
+        parse_failed = self.submit("а.pdf")
         self.worker(parse=FakeMinerU(fail=RuntimeError("MinerU exited with code 1"))).step()
         self.assertIn("mineru_s", self.jobs.get(parse_failed)["steps"])   # MinerU failed itself
-        convert_failed = self.submit("б.doc")
+        convert_failed = self.submit("б.pdf")
         with mock.patch.object(jobs_module.core, "convert", side_effect=ValueError("x")):
             self.worker().step()
         steps = self.jobs.get(convert_failed)["steps"]
@@ -406,7 +444,7 @@ class JobsTests(unittest.TestCase):
                 self.assertIn("settle_failed", [e["event"] for e in self.logs()])
 
     def test_new_job_waits_until_the_last_one_is_settled(self):
-        first, second = self.submit("а.doc"), self.submit("б.doc")
+        first, second = self.submit("а.pdf"), self.submit("б.pdf")
         worker = self.worker()
         self.flaky_update("done")
         self.assertTrue(worker.step())                       # the first job ran, its write failed
@@ -484,7 +522,7 @@ class JobsTests(unittest.TestCase):
         self.assertEqual(self.jobs.get(job_id)["state"], "done")
 
     def test_restart_after_parse_without_inputs(self):
-        lost, zipped = self.submit("а.doc"), self.submit("б.doc")
+        lost, zipped = self.submit("а.pdf"), self.submit("б.pdf")
         for job_id in (lost, zipped):
             self.jobs.claim(job_id, {})
             shutil.rmtree(self.job_dir(job_id) / "in")        # inputs go right after the parse
@@ -657,7 +695,7 @@ class JobsTests(unittest.TestCase):
                 self.assertEqual(run.call_args.args[3], want)
 
     def test_logs_have_no_file_names_or_text(self):
-        name = "секретный договор.doc"
+        name = "секретный договор.pdf"
         self.jobs.submit("proj", [self.src(name)])
         self.worker().step()
         self.jobs.submit("proj", [self.src(name)])
@@ -710,7 +748,7 @@ class JobsTests(unittest.TestCase):
         self.jobs.sweep()
         self.assertFalse(orphan.exists())
         self.assertTrue(young.exists())
-        self.assertTrue((self.job_dir(job_id) / "in" / "f0.doc").exists())
+        self.assertTrue((self.job_dir(job_id) / "in" / "f0.pdf").exists())
 
 
 if __name__ == "__main__":

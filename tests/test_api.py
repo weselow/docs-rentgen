@@ -44,7 +44,8 @@ def fake_parse(paths, out_dir, tier, gpu, timeout):
     mj = {"metadata": {"producer": {"name": "mineru", "version": "4.3.0"}},
           "extensions": {"mineru": {"tier": tier}},
           "pages": [{"page_idx": 0, "blocks": [
-              {"type": "text", "content": [{"type": "text", "content": "Пункт 1"}]}]}]}
+              {"type": "text", "bbox": [0.1, 0.07, 0.5, 0.1],  # over pdf_body()'s text
+               "content": [{"type": "text", "content": "Пункт 1"}]}]}]}
     zips = []
     for path in paths:
         zip_path = Path(out_dir) / f"{Path(path).stem}.zip"
@@ -54,7 +55,16 @@ def fake_parse(paths, out_dir, tier, gpu, timeout):
     return zips
 
 
-def file_part(name, data=b"office body", field="file"):
+def pdf_body():
+    """A one-page PDF with a text layer, as bytes: a job the heavy lane takes."""
+    import pymupdf
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 72), "Item 1")
+    return doc.tobytes()
+
+
+def file_part(name, data=None, field="file"):
+    data = data or (pdf_body() if name.endswith(".pdf") else b"office body")
     head = f'Content-Disposition: form-data; name="{field}"; filename="{name}"\r\n\r\n'
     return head.encode("utf-8") + data
 
@@ -139,7 +149,7 @@ class ApiTests(unittest.TestCase):
         return self.client.post("/jobs", content=multipart(*parts),
                                 headers={**form_headers(key), **extra})
 
-    def submit(self, name="а.doc", key=KEYS["proj"]):
+    def submit(self, name="а.pdf", key=KEYS["proj"]):
         response = self.post(file_part(name), key=key)
         self.assertEqual(response.status_code, 202, response.text)
         return response.json()["id"]
@@ -164,7 +174,7 @@ class ApiTests(unittest.TestCase):
     # --- the whole path ---------------------------------------------------------------
 
     def test_full_path_submit_state_result_delete(self):
-        response = self.post(file_part("скан изысканий.doc"), file_part("смета.doc"),
+        response = self.post(file_part("скан изысканий.pdf"), file_part("смета.pdf"),
                              field_part("tier", "standard"))
         self.assertEqual(response.status_code, 202)
         body = response.json()
@@ -181,7 +191,7 @@ class ApiTests(unittest.TestCase):
                                      "tier", "text_ocr", "box", "files", "steps", "error", "message",
                                      "result_until"})  # no client, no attempts, no disk names
         self.assertEqual((done["state"], done["error"], done["message"]), ("done", None, None))
-        self.assertEqual([f["name"] for f in done["files"]], ["скан изысканий.doc", "смета.doc"])
+        self.assertEqual([f["name"] for f in done["files"]], ["скан изысканий.pdf", "смета.pdf"])
         self.assertEqual(set(done["files"][0]), {"name", "pages", "blocks", "doubts"})
         result = self.client.get(f"/jobs/{job_id}/result", headers=bearer(KEYS["proj"]))
         self.assertEqual(result.status_code, 200)
@@ -645,6 +655,15 @@ class EntryTests(unittest.TestCase):
         settings, jobs = retention_start.call_args.args
         self.assertEqual(settings.keys["proj"], "abcabcabcabcabcabc")
         self.assertIsInstance(jobs, Jobs)
+
+    def test_build_gives_each_worker_its_own_ocr(self):
+        with mock.patch.object(entry, "OllamaVL", return_value=FakeVL()):
+            service = entry.build(entry.read_settings(self.env))
+        self.addCleanup(service.jobs.close)
+        heavy, light = (w.engines for w in sorted(service.workers, key=lambda w: w.lane))
+        self.assertIsNot(heavy.ocr, light.ocr)                   # RapidOCR is not shared between threads
+        self.assertIs(heavy.vl, light.vl)                        # Ollama: plain HTTP calls, shared
+        self.assertIs(heavy.free_gpu, light.free_gpu)
 
     def test_stop_halts_both_workers_within_one_limit(self):
         jobs = Jobs(self.tmp / "data", result_hours=24, max_queue=5)
