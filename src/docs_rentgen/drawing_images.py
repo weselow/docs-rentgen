@@ -91,11 +91,31 @@ def figsize(width, height):
     return max(width * k, 1), max(height * k, 1)
 
 
-def plot_scale(plot):
-    """Paper units per drawing unit of a sheet: its plot scale, 1:100 for a sheet drawn 100 units to
-    a mm of paper; 1 when the scale is not sound."""
+def paper_size(plot):
+    """(width, height) of the paper of a sheet in its paper units: the file keeps the size in mm."""
+    per_mm = 1 / 25.4 if plot.get("plot_paper_units", 1) == 0 else 1  # paper units per mm
+    return plot.get("paper_width", 0) * per_mm, plot.get("paper_height", 0) * per_mm
+
+
+def off_paper(size, paper):
+    """How far size is from the paper, either way round: the larger ratio of a side to the paper's
+    side, as a log; inf when the paper has no size."""
+    if min(paper) <= 0:
+        return math.inf
+    return min(max(abs(math.log(a / b)) for a, b in zip(size, side)) for side in (paper, paper[::-1]))
+
+
+def plot_scale(plot, width, height):
+    """Paper units per drawing unit of a sheet width x height drawing units: its plot scale, 1:100
+    for a sheet drawn 100 units to a mm of paper; 1 when the scale is not sound or the limits by it
+    are nearer the paper without it (ezdxf and some CAD keep the limits in paper units whatever the
+    scale). Nearer, not equal: some sheets keep the limits of another sheet they were copied from."""
     paper, drawn = plot.get("scale_numerator", 1), plot.get("scale_denominator", 1)
-    return paper / drawn if paper > 0 and drawn > 0 else 1
+    if paper <= 0 or drawn <= 0:
+        return 1
+    scale = paper / drawn
+    paper = paper_size(plot)
+    return scale if off_paper((width * scale, height * scale), paper) < off_paper((width, height), paper) else 1
 
 
 def paper_limits(layout):
@@ -107,9 +127,8 @@ def paper_limits(layout):
     (x0, y0), (x1, y1) = layout.get_paper_limits()
     unset = (x0, y0, x1, y1) == (0, 0, *DEFAULT_LIMITS) or not plot.hasattr("limmax")  # ezdxf writes the default back
     if not unset and x1 - x0 > 0 and y1 - y0 > 0:
-        return ((x0, y0), (x1, y1)), plot_scale(plot)
-    per_mm = 1 / 25.4 if plot.get("plot_paper_units", 1) == 0 else 1  # paper units per mm of the paper size
-    return ((0, 0), (plot.paper_width * per_mm, plot.paper_height * per_mm)), 1
+        return ((x0, y0), (x1, y1)), plot_scale(plot, x1 - x0, y1 - y0)
+    return ((0, 0), paper_size(plot)), 1
 
 
 def sheet_view(layout):
