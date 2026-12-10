@@ -25,6 +25,7 @@ th.n,.n{text-align:right;white-space:nowrap}.n.high{color:var(--doubt);font-weig
 small{display:block;color:var(--mute);font-size:.8rem;font-weight:400}
 .n small{color:inherit;opacity:.8}
 .err{color:var(--err);font-weight:600}
+.stale{color:var(--doubt);font-weight:600}
 tr.gone td{color:var(--mute)}
 details summary{cursor:pointer}details[open] summary{margin-bottom:.2rem}
 .t{width:26%;min-width:14rem}

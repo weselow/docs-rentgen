@@ -35,6 +35,8 @@ THEME_COOKIE = "rentgen_theme"
 YEAR_S = 365 * 24 * 3600  # how long the browser keeps the chosen theme
 REFRESH_S = 15  # the page reloads itself this often while a job is queued or running
 HIGH_DOUBTS = 5  # percent of doubtful blocks above which the share is shown in amber
+STALE_S = 300  # s without a new progress of a running job after which its line says so in amber
+STAGES = {"mineru": "MinerU", "blocks": "чтение блоков", "merge": "сборка"}  # core.Progress stage -> words
 STATE_WORDS = (("queued", "в очереди", "в очереди", "в очереди"),
                ("running", "в работе", "в работе", "в работе"),
                ("done", "готово", "готово", "готово"),
@@ -181,13 +183,69 @@ def outcome(job, today):
         where = "в очереди без видеокарты" if job.get("lane") == "light" else "в очереди"
         return f"{where}, место {job['position']}<small>подано в {when(job['created'], today)}</small>"
     if state == "running":
-        return f"в работе с {when(job['started'], today)}"
+        return f"в работе с {when(job['started'], today)}{progress_line(job, today)}"
     if state == "done":
         return f"готово в {when(job['finished'], today)}"
     if state == "failed":
         return (f'<b class="err">Ошибка:</b> {esc(job["message"] or "причина неизвестна")}'
                 f"<small>{esc(job['error'])}, {when(job['finished'], today)}</small>")
     return f"результат удалён {when(job['deleted'], today)}"
+
+
+def count(progress, key, least=1):
+    """An int of progress not below least, or None: an old or foreign row may hold anything."""
+    value = progress.get(key)
+    return value if type(value) is int and value >= least else None
+
+
+def of(k, n):
+    """2 из 3, or 2 alone when the total is unknown."""
+    return f"{k} из {n}" if n else str(k)
+
+
+def where(progress):
+    """The parts of a progress line before its age: the stage, the file, the page, the blocks.
+    Each is said only when its keys are sound; the name of the file never (it is in «Файлы»)."""
+    stage = progress.get("stage")
+    word = STAGES.get(stage) if isinstance(stage, str) else None
+    file, files, pages = count(progress, "file"), count(progress, "files"), count(progress, "pages")
+    page, done, blocks = count(progress, "page"), count(progress, "blocks_done", 0), count(progress, "blocks")
+    parts = []
+    if file:
+        parts.append("файл " + of(file, files))
+    elif stage == "mineru" and files:  # one call for all the files: their count and pages
+        parts.append(plural(files, "файл", "файла", "файлов") + (f", {pages} стр." if pages else ""))
+    if page:
+        parts.append("стр. " + of(page, pages))
+    if done is not None and blocks:
+        if stage == "blocks" and word:
+            word += " " + of(done, blocks)  # чтение блоков 120 из 300
+        else:
+            parts.append("блоки " + of(done, blocks))
+    return [word] + parts if word else parts
+
+
+def age(progress, at):
+    """How long ago the progress was written, as HTML; amber past STALE_S; "" when unknown."""
+    try:
+        seconds = max(0, int((at - moment(progress["at"])).total_seconds()))
+    except (KeyError, TypeError, ValueError):  # no time, or not a time of jobs.iso()
+        return ""
+    if seconds > STALE_S:
+        return f'<b class="stale">хода нет {seconds // 60} мин</b>'
+    if seconds < 5:
+        return "только что"
+    return f"{seconds} с назад" if seconds < 60 else f"{seconds // 60} мин назад"
+
+
+def progress_line(job, at):
+    """<small> with the progress of a running job; "" while none is written or nothing is sound."""
+    progress = job.get("progress")
+    if not isinstance(progress, dict):
+        return ""
+    parts = [esc(part) for part in where(progress)] + [age(progress, at)]
+    text = " · ".join(filter(None, parts))
+    return f"<small>{text}</small>" if text else ""
 
 
 def ended(job):
