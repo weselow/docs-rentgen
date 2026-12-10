@@ -91,23 +91,32 @@ def figsize(width, height):
     return max(width * k, 1), max(height * k, 1)
 
 
+def plot_scale(plot):
+    """Paper units per drawing unit of a sheet: its plot scale, 1:100 for a sheet drawn 100 units to
+    a mm of paper; 1 when the scale is not sound."""
+    paper, drawn = plot.get("scale_numerator", 1), plot.get("scale_denominator", 1)
+    return paper / drawn if paper > 0 and drawn > 0 else 1
+
+
 def paper_limits(layout):
-    """((x0, y0), (x1, y1)) of the paper in paper units: the limits of the layout; when the file has
-    none (ezdxf would put its default 420 x 297) or they are empty, the paper size as in document.md,
-    which the file keeps in mm whatever the units of the sheet."""
+    """((x0, y0), (x1, y1)) of the paper in drawing units of the sheet and paper units per drawing
+    unit: the limits of the layout by its plot scale; when the file has none (ezdxf would put its
+    default 420 x 297) or they are empty, the paper size as in document.md, which the file keeps in
+    mm whatever the units of the sheet, at 1:1."""
     plot = layout.dxf_layout.dxf
     (x0, y0), (x1, y1) = layout.get_paper_limits()
     unset = (x0, y0, x1, y1) == (0, 0, *DEFAULT_LIMITS) or not plot.hasattr("limmax")  # ezdxf writes the default back
     if not unset and x1 - x0 > 0 and y1 - y0 > 0:
-        return (x0, y0), (x1, y1)
+        return ((x0, y0), (x1, y1)), plot_scale(plot)
     per_mm = 1 / 25.4 if plot.get("plot_paper_units", 1) == 0 else 1  # paper units per mm of the paper size
-    return (0, 0), (plot.paper_width * per_mm, plot.paper_height * per_mm)
+    return ((0, 0), (plot.paper_width * per_mm, plot.paper_height * per_mm)), 1
 
 
 def sheet_view(layout):
-    """Paper of a sheet: (limits [x0, y0, x1, y1] in paper units, inches [w, h]); None when it has none."""
-    (x0, y0), (x1, y1) = paper_limits(layout)
+    """Paper of a sheet: (limits [x0, y0, x1, y1] in drawing units, inches [w, h]); None when it has none."""
+    ((x0, y0), (x1, y1)), scale = paper_limits(layout)
     k = 1 if layout.dxf_layout.dxf.get("plot_paper_units", 1) == 0 else 1 / 25.4  # inches per paper unit
+    k *= scale  # inches per drawing unit: a sheet drawn at 1:100 is not 100 times the paper
     if x1 - x0 <= 0 or y1 - y0 <= 0:
         return None
     return [x0, y0, x1, y1], [(x1 - x0) * k, (y1 - y0) * k]

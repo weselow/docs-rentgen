@@ -378,6 +378,18 @@ class ImageTests(unittest.TestCase):
             self.assertEqual([round(v, 2) for v in limits], [0, 0, *size], units)  # as they are in the file
             self.assertEqual([round(v, 2) for v in inches], [round(v * per_unit, 2) for v in size], units)
 
+    def test_sheet_drawn_at_a_plot_scale_takes_the_paper_size_by_that_scale(self):
+        for units, per_unit in (("mm", 1 / 25.4), ("inch", 1)):  # inches per unit of the paper
+            layout = ezdxf.new("R2018", setup=True).layouts.new("Лист 1")
+            layout.page_setup(size=(841, 594) if units == "mm" else (33.11, 23.39), margins=(0, 0, 0, 0), units=units)
+            plot = layout.dxf_layout.dxf
+            plot.scale_numerator, plot.scale_denominator = 1, 100  # the sheet is drawn 100 units to a unit of paper
+            size = (plot.paper_width, plot.paper_height) if units == "mm" else (33.11, 23.39)
+            plot.limmin, plot.limmax = (0, 0), (size[0] * 100, size[1] * 100)
+            limits, inches = drawing_images.sheet_view(layout)
+            self.assertEqual([round(v) for v in limits], [0, 0, round(size[0] * 100), round(size[1] * 100)], units)
+            self.assertEqual([round(v, 2) for v in inches], [round(v * per_unit, 2) for v in size], units)  # not 100 times wider
+
     def test_when_the_whole_model_hits_its_limit_the_frames_are_drawn_one_by_one(self):
         def fill(doc, msp):
             self.form3(msp, 1000, 500)
