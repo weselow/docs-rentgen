@@ -31,7 +31,7 @@ from .ocr import sha256
 SPACE = "Model"  # the "space" of model records in blocks.jsonl
 MODEL_MARK = "модель"  # the mark of the model in document.md (<!-- модель -->) and the "page" of its doubts
 SHEET_MARK = "лист «{}»"  # the mark of a sheet (<!-- лист «1» -->) and the "page" of its doubts: never «лист 1» of MCP pages
-MAIN_VIEWPORT = 1  # id of the viewport that shows the sheet itself, not the model
+MAIN_VIEWPORT = drawing_images.MAIN_VIEWPORT  # id of the viewport that shows the sheet itself, not the model
 OUTSIDE_ROWS = 20  # far objects in review.md: one row per layer, layers past this folded into the last row
 STAMP_TAGS = (("шифр", "шифр"), ("названи", "название"), ("наименован", "объект"), ("раздел", "раздел"),
               ("стади", "стадия"), ("формат", "формат"), ("листов", "листов"),
