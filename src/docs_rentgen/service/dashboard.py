@@ -21,6 +21,7 @@ from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse, R
 from starlette.routing import Route
 
 from docs_rentgen import core
+from docs_rentgen.core import plural, where
 from docs_rentgen.service import api
 from docs_rentgen.service.jobs import STAMP, now
 from docs_rentgen.service.retention import expired
@@ -37,7 +38,6 @@ REFRESH_S = 15  # the page reloads itself this often while a job is queued or ru
 HIGH_DOUBTS = 5  # percent of doubtful blocks above which the share is shown in amber
 STALE_S = 300  # s without a new progress of a running job after which its line says so in amber
 SKEW_S = 60  # s a progress may be written "ahead" of the page and still be "только что"
-STAGES = {"mineru": "MinerU", "blocks": "чтение блоков", "merge": "сборка"}  # core.Progress stage -> words
 STATE_WORDS = (("queued", "в очереди", "в очереди", "в очереди"),
                ("running", "в работе", "в работе", "в работе"),
                ("done", "готово", "готово", "готово"),
@@ -57,13 +57,6 @@ STYLE = (Path(__file__).with_name("dashboard.css")).read_text(encoding="utf-8") 
 def esc(value):
     """A value as HTML text: the <, >, &, quotes of what a client sent stay signs, not markup."""
     return html.escape(str(value), quote=True)
-
-
-def plural(n, one, few, many):
-    """1 страница, 2 страницы, 5 страниц."""
-    if n % 10 == 1 and n % 100 != 11:
-        return f"{n} {one}"
-    return f"{n} {few}" if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else f"{n} {many}"
 
 
 def moment(stamp):
@@ -191,45 +184,6 @@ def outcome(job, today):
         return (f'<b class="err">Ошибка:</b> {esc(job["message"] or "причина неизвестна")}'
                 f"<small>{esc(job['error'])}, {when(job['finished'], today)}</small>")
     return f"результат удалён {when(job['deleted'], today)}"
-
-
-def count(progress, key, least=1):
-    """An int of progress not below least, or None: an old or foreign row may hold anything."""
-    value = progress.get(key)
-    return value if type(value) is int and value >= least else None
-
-
-def of(k, n):
-    """2 из 3, or 2 alone when the total is unknown."""
-    return f"{k} из {n}" if n else str(k)
-
-
-def file_part(progress, stage):
-    """[файл 2 из 3]; on the stage of MinerU, one call for all the files: [их число, страницы]."""
-    file, files, pages = count(progress, "file"), count(progress, "files"), count(progress, "pages")
-    if file:
-        return ["файл " + of(file, files)]
-    if stage == "mineru" and files:
-        return [plural(files, "файл", "файла", "файлов") + (f", {pages} стр." if pages else "")]
-    return []
-
-
-def where(progress):
-    """The parts of a progress line before its age: the stage, the file, the page, the blocks.
-    Each is said only when its keys are sound; the name of the file never (it is in «Файлы»)."""
-    stage = progress.get("stage")
-    word = STAGES.get(stage) if isinstance(stage, str) else None
-    page, pages = count(progress, "page"), count(progress, "pages")
-    done, blocks = count(progress, "blocks_done", 0), count(progress, "blocks")
-    parts = file_part(progress, stage)
-    if page:
-        parts.append("стр. " + of(page, pages))
-    if done is not None and blocks:
-        if stage == "blocks" and word:
-            word += " " + of(done, blocks)  # чтение блоков 120 из 300
-        else:
-            parts.append("блоки " + of(done, blocks))
-    return [word] + parts if word else parts
 
 
 def age(progress, at):
