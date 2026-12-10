@@ -2104,20 +2104,31 @@ class ServiceSetupTests(unittest.TestCase):
         self.assertTrue((self.tmp / ".claude" / "skills" / "docs-rentgen" / "SKILL.md").is_file())  # the skill too
         self.assertEqual(service.requests(), [("GET", "/health"), ("GET", f"/jobs/{core.PROBE_JOB}")])
         self.assertEqual(service.got[1][2]["authorization"], f"Bearer {KEY}")  # the key is what is checked
+        self.assertNotIn(KEY, out + err)  # but it is never printed
+
+    def test_health_has_a_short_timeout(self):
+        service = self.service()
+        with mock.patch.object(core.OPENER, "open", wraps=core.OPENER.open) as opened, \
+                mock.patch.object(core, "own_version", return_value=SHA):
+            run_cli(["setup", "--project", self.tmp, "--server", service.url], timeout=60)
+        self.assertEqual(opened.call_args_list[0].kwargs["timeout"], core.HEALTH_TIMEOUT_S)  # /health
+        self.assertEqual(opened.call_args_list[1].kwargs["timeout"], 60)  # the key probe: the usual one
 
     def test_key_not_accepted_fails(self):
         service = self.service(probe=(401, '{"error": "unauthorized", "message": "Нужен ключ"}', JSON))
         code, out, err = self.setup_run(service.url)
         self.assertEqual(code, 1)
-        self.assertIn("не принял ключ", out)
-        self.assertNotIn("Ключ принят", out)
+        self.assertIn("Ключ не принят", out)
+        self.assertNotIn("Ключ принят.", out)
         self.assertNotIn("Traceback", err)
+        self.assertNotIn(KEY, out + err)  # the refusal does not show the key it refused
 
     def test_other_version_says_how_to_update(self):
         service = self.service(version=OTHER)
         code, out, _ = self.setup_run(service.url)
         self.assertEqual(code, 0)  # it works, only not with the same version
-        self.assertIn(f"uv tool install --force git+https://github.com/weselow/docs-rentgen@{OTHER}", out)
+        self.assertIn("uv tool install --force git+https://github.com/weselow/docs-rentgen@production", out)
+        self.assertIn("только в документах", out)  # a docs-only deploy does not rebuild the service
 
     def test_versions_that_cannot_be_compared_are_said_so(self):
         service = self.service(version="dev")
@@ -2142,49 +2153,6 @@ class ServiceSetupTests(unittest.TestCase):
         code, _, err = self.setup_run("gpu-host:8080")
         self.assertEqual(code, 2)
         self.assertIn("http://", err)
-
-
-class ServerVersionTests(unittest.TestCase):
-    """docs-rentgen --server: a WARNING when the command and the service differ, the run goes on."""
-
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        self.src = self.tmp / "a.pdf"
-        self.src.write_bytes(b"x")
-
-    def run_with(self, own, health=(200, health_json(OTHER), JSON)):
-        service = FakeService({
-            ("GET", "/health"): [health],
-            ("POST", "/jobs"): [(202, job_json("done"), JSON)],
-            ("GET", f"/jobs/{JOB}/result"): [(200, zip_bytes({"a/report.json": '{"source": "a.pdf"}'}),
-                                              "application/zip")]})
-        self.addCleanup(service.close)
-        with mock.patch.object(core, "own_version", return_value=own):
-            code, out, err = run_cli([self.src, "--server", service.url, "--out", self.tmp / "out"])
-        self.assertEqual(service.errors, [])
-        return code, err, service.requests()
-
-    def test_other_version_is_a_warning_and_the_run_goes_on(self):
-        code, err, requests = self.run_with(SHA)
-        self.assertEqual(code, 0)
-        self.assertIn("WARNING", err)
-        self.assertIn(OTHER[:12], err)
-        self.assertIn("uv tool install", err)
-        self.assertEqual(requests[0], ("GET", "/health"))
-
-    def test_same_version_is_silent(self):
-        code, err, _ = self.run_with(OTHER)
-        self.assertEqual((code, err), (0, ""))
-
-    def test_not_installed_from_git_asks_nothing(self):
-        code, err, requests = self.run_with("0.1.0")
-        self.assertEqual((code, err), (0, ""))
-        self.assertNotIn(("GET", "/health"), requests)
-
-    def test_health_failure_does_not_stop_the_run(self):
-        code, err, _ = self.run_with(SHA, health=(500, "oops", "text/plain"))
-        self.assertEqual((code, err), (0, ""))
 
 
 class ServerTests(unittest.TestCase):

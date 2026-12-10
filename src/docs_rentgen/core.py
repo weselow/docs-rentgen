@@ -54,7 +54,8 @@ KEY_ENV = "RENTGEN_KEY"  # the client key of the service; its address is --serve
 POLL_S = 5      # s between two looks at the job's state
 POLL_FAILS = 3  # state requests without an answer in a row: the service is gone
 TIMEOUT_S = 60  # s per request: to connect, and for every piece of the answer
-REPO = "git+https://github.com/weselow/docs-rentgen"  # what uv tool install takes, @commit after it
+HEALTH_TIMEOUT_S = 10  # s for /health in setup --server: the service answers it in ~3 s
+INSTALL = "uv tool install --force git+https://github.com/weselow/docs-rentgen@production"  # the branch the service is built from
 COMMIT = re.compile(r"[0-9a-f]{7,40}")  # a git commit, as the deploy builds the image (RENTGEN_VERSION)
 PROBE_JOB = "0" * 32  # GET /jobs/{this}: no such job; 404 means the key was taken, 401 that it was not
 STATE_RU = {"queued": "в очереди", "running": "в работе", "done": "готово",
@@ -146,9 +147,9 @@ class Client:
                                f"(id={answer.get('id')!r}, state={answer.get('state')!r})")
         return answer
 
-    def ask(self, method, path, body=None, content_type=None):
+    def ask(self, method, path, body=None, content_type=None, timeout=None):
         """A request whose answer must be a JSON object."""
-        data = self.call(self.request(method, path, body, content_type))
+        data = self.call(self.request(method, path, body, content_type), timeout=timeout)
         try:
             answer = json.loads(data)
         except ValueError:
@@ -166,12 +167,12 @@ class Client:
         return urllib.request.Request(self.address + path, data=body, method=method,
                                       headers=headers)
 
-    def call(self, request, save=None):
+    def call(self, request, save=None, timeout=None):
         """Sends the request. Returns the body of the answer, or None when it is written to
         the file save. Unavailable: no answer, worth another try. ServiceError: the service
         refused, with its message."""
         try:
-            with OPENER.open(request, timeout=TIMEOUT_S) as answer:
+            with OPENER.open(request, timeout=timeout or TIMEOUT_S) as answer:
                 if save is None:
                     return answer.read()
                 with open(save, "wb") as f:
@@ -259,34 +260,11 @@ def versions_differ(own, service):
     return not (own.startswith(service) or service.startswith(own))
 
 
-def update_hint(service):
-    """How to put the command on the service's commit."""
-    return f"uv tool install --force {REPO}@{service}"
-
-
-def version_warning(client):
-    """A WARNING in stderr when the command and the service differ; the run goes on. A command
-    not installed from git has nothing to compare, so it does not ask. A /health that fails is
-    left to the job request after it: that one says what is wrong."""
-    own = own_version()
-    if not COMMIT.fullmatch(own):
-        return
-    try:
-        service = client.ask("GET", "/health").get("version")
-    except ServiceError:
-        return
-    if versions_differ(own, service):
-        print(f"WARNING: the command is {own[:12]}, the service is {service[:12]}; the result may "
-              f"differ from what the docs say. Update the command: {update_hint(service)}",
-              file=sys.stderr, flush=True)
-
-
 def serve(args, key):
     """A run through the service: all the files in one job, then the job's zip into args.out,
     a folder per file, and a JSON line per file. The job is left on the service (the dashboard
     shows it; the term deletes it), so there is no DELETE."""
     client = Client(args.server, key)
-    version_warning(client)
     fields = {"tier": args.tier, "text_ocr": args.text_ocr}
     if args.box:
         fields["box"] = " ".join(repr(v) for v in args.box)
@@ -2009,7 +1987,7 @@ def check_service(address, key):
     The version is only told: a command that differs still works."""
     client = Client(address, key or "")
     try:
-        service = client.ask("GET", "/health").get("version")
+        service = client.ask("GET", "/health", timeout=HEALTH_TIMEOUT_S).get("version")
     except ServiceError as exc:
         return [f"Сервис: {exc}"], False
     lines = [f"Сервис {client.address} отвечает, версия {service}."]
@@ -2027,6 +2005,8 @@ def key_check(client):
     try:
         client.state(PROBE_JOB)
     except ServiceError as exc:
+        if exc.status == 401:
+            return f"Ключ не принят: {exc}"
         return KEY_TAKEN if exc.status == 404 else f"Ключ не проверен: {exc}"
     return KEY_TAKEN  # a job with that id, of this client: the key was taken all the same
 
@@ -2038,8 +2018,9 @@ def version_line(own, service):
         return (f"Версии не сравнить: команда {own}, сервис {service}. Сравниваются коммиты: "
                 "команда, поставленная из git, и сервис, собранный выкаткой.")
     if differ:
-        return (f"Версия команды ({own[:12]}) не та, что у сервиса ({service[:12]}). "
-                f"Обновите команду: {update_hint(service)}")
+        return (f"Версия команды ({own[:12]}) не та, что у сервиса ({service[:12]}). Так бывает и "
+                "после правок только в документах: выкатка тогда сервис не пересобирает. Чтобы "
+                f"поставить команду с той же ветки, что сервис: {INSTALL}")
     return f"Версия команды совпадает с сервисом ({own[:12]})."
 
 
