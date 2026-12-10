@@ -2035,6 +2035,158 @@ class SkillSetupTests(unittest.TestCase):
         self.assertEqual([p.name for p in skills.iterdir()], ["docs-rentgen"])
 
 
+SHA = "3f2a9c41d0b7e85c6a1f2d3e4b5c6d7e8f901234"  # a commit the service image was built from
+OTHER = "9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a291807"  # another commit
+
+
+def health_json(version=SHA):
+    return json.dumps({"status": "ok", "vl": "ok", "gpu": "ok", "version": version,
+                       "busy": False, "lanes": {"heavy": False, "light": False}})
+
+
+class OwnVersionTests(unittest.TestCase):
+    """The command's version: the commit of a git install, else the package version."""
+
+    def version_with(self, direct_url):
+        dist = mock.Mock()
+        dist.read_text.return_value = direct_url
+        with mock.patch.object(core.importlib.metadata, "distribution", return_value=dist):
+            return core.own_version()
+
+    def test_installed_from_git_is_the_commit(self):
+        direct = {"url": "https://github.com/x/docs-rentgen", "vcs_info": {"vcs": "git", "commit_id": SHA}}
+        self.assertEqual(self.version_with(json.dumps(direct)), SHA)
+
+    def test_editable_or_wheel_install_is_the_package_version(self):
+        self.assertEqual(self.version_with(json.dumps({"url": "file:///x", "dir_info": {"editable": True}})),
+                         core.__version__)
+        self.assertEqual(self.version_with(None), core.__version__)   # no direct_url.json at all
+        self.assertEqual(self.version_with("not json"), core.__version__)
+
+    def test_package_not_installed_is_the_package_version(self):
+        with mock.patch.object(core.importlib.metadata, "distribution",
+                               side_effect=core.importlib.metadata.PackageNotFoundError("docs-rentgen")):
+            self.assertEqual(core.own_version(), core.__version__)
+
+    def test_only_two_commits_are_compared(self):
+        self.assertFalse(core.versions_differ(SHA, SHA))
+        self.assertFalse(core.versions_differ(SHA, SHA[:7]))       # a short commit is the same one
+        self.assertTrue(core.versions_differ(SHA, OTHER))
+        self.assertIsNone(core.versions_differ("0.1.0", SHA))      # not installed from git
+        self.assertIsNone(core.versions_differ(SHA, "dev"))        # an image built by hand
+        self.assertIsNone(core.versions_differ(SHA, None))         # an old or foreign /health
+
+
+class ServiceSetupTests(unittest.TestCase):
+    """docs-rentgen setup --server: the service answers, takes the key, runs the same version."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def service(self, version=SHA, probe=(404, '{"error": "not_found", "message": "Такого задания нет"}', JSON)):
+        service = FakeService({("GET", "/health"): [(200, health_json(version), JSON)],
+                               ("GET", f"/jobs/{core.PROBE_JOB}"): [probe]})
+        self.addCleanup(service.close)
+        return service
+
+    def setup_run(self, address, own=SHA, env=None):
+        with mock.patch.object(core, "own_version", return_value=own):
+            return run_cli(["setup", "--project", self.tmp, "--server", address], env=env)
+
+    def test_all_good(self):
+        service = self.service()
+        code, out, err = self.setup_run(service.url)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("отвечает", out)
+        self.assertIn("Ключ принят", out)
+        self.assertIn("совпадает", out)
+        self.assertTrue((self.tmp / ".claude" / "skills" / "docs-rentgen" / "SKILL.md").is_file())  # the skill too
+        self.assertEqual(service.requests(), [("GET", "/health"), ("GET", f"/jobs/{core.PROBE_JOB}")])
+        self.assertEqual(service.got[1][2]["authorization"], f"Bearer {KEY}")  # the key is what is checked
+
+    def test_key_not_accepted_fails(self):
+        service = self.service(probe=(401, '{"error": "unauthorized", "message": "Нужен ключ"}', JSON))
+        code, out, err = self.setup_run(service.url)
+        self.assertEqual(code, 1)
+        self.assertIn("не принял ключ", out)
+        self.assertNotIn("Ключ принят", out)
+        self.assertNotIn("Traceback", err)
+
+    def test_other_version_says_how_to_update(self):
+        service = self.service(version=OTHER)
+        code, out, _ = self.setup_run(service.url)
+        self.assertEqual(code, 0)  # it works, only not with the same version
+        self.assertIn(f"uv tool install --force git+https://github.com/weselow/docs-rentgen@{OTHER}", out)
+
+    def test_versions_that_cannot_be_compared_are_said_so(self):
+        service = self.service(version="dev")
+        code, out, _ = self.setup_run(service.url, own="0.1.0")
+        self.assertEqual(code, 0)
+        self.assertIn("не сравнить", out)
+
+    def test_no_service_fails_without_traceback(self):
+        code, out, err = self.setup_run(NOWHERE)
+        self.assertEqual(code, 1)
+        self.assertIn("недоступен", out)
+        self.assertNotIn("Traceback", err)
+
+    def test_without_key_the_key_is_not_checked(self):
+        service = self.service()
+        code, out, _ = self.setup_run(service.url, env={"RENTGEN_KEY": None})
+        self.assertEqual(code, 1)
+        self.assertIn("Ключ не проверен", out)
+        self.assertEqual(service.requests(), [("GET", "/health")])  # no request with an empty key
+
+    def test_address_without_scheme_is_an_error(self):
+        code, _, err = self.setup_run("gpu-host:8080")
+        self.assertEqual(code, 2)
+        self.assertIn("http://", err)
+
+
+class ServerVersionTests(unittest.TestCase):
+    """docs-rentgen --server: a WARNING when the command and the service differ, the run goes on."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.src = self.tmp / "a.pdf"
+        self.src.write_bytes(b"x")
+
+    def run_with(self, own, health=(200, health_json(OTHER), JSON)):
+        service = FakeService({
+            ("GET", "/health"): [health],
+            ("POST", "/jobs"): [(202, job_json("done"), JSON)],
+            ("GET", f"/jobs/{JOB}/result"): [(200, zip_bytes({"a/report.json": '{"source": "a.pdf"}'}),
+                                              "application/zip")]})
+        self.addCleanup(service.close)
+        with mock.patch.object(core, "own_version", return_value=own):
+            code, out, err = run_cli([self.src, "--server", service.url, "--out", self.tmp / "out"])
+        self.assertEqual(service.errors, [])
+        return code, err, service.requests()
+
+    def test_other_version_is_a_warning_and_the_run_goes_on(self):
+        code, err, requests = self.run_with(SHA)
+        self.assertEqual(code, 0)
+        self.assertIn("WARNING", err)
+        self.assertIn(OTHER[:12], err)
+        self.assertIn("uv tool install", err)
+        self.assertEqual(requests[0], ("GET", "/health"))
+
+    def test_same_version_is_silent(self):
+        code, err, _ = self.run_with(OTHER)
+        self.assertEqual((code, err), (0, ""))
+
+    def test_not_installed_from_git_asks_nothing(self):
+        code, err, requests = self.run_with("0.1.0")
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn(("GET", "/health"), requests)
+
+    def test_health_failure_does_not_stop_the_run(self):
+        code, err, _ = self.run_with(SHA, health=(500, "oops", "text/plain"))
+        self.assertEqual((code, err), (0, ""))
+
+
 class ServerTests(unittest.TestCase):
     """docs-rentgen --server against the stand-in: what goes over the wire and what comes out."""
 
