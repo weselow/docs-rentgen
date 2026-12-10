@@ -465,7 +465,8 @@ class ApiTests(unittest.TestCase):
     def test_log_lines_have_no_keys_names_or_texts(self):
         response = self.post(file_part(CLIENT_NAME, "Пункт секретный".encode()))
         job_id = response.json()["id"]
-        self.worker.step()
+        light = Worker(self.jobs, self.worker.engines, WorkerSettings(poll_s=0.01), light=True)
+        self.assertTrue(light.step())  # the .doc job really runs: its logs are checked too
         self.client.get(f"/jobs/{job_id}", headers=bearer(KEYS["proj"]))
         self.client.get(f"/jobs/{job_id}", headers=bearer("leaked-wrong-key-0000"))
         self.client.get(f"/jobs/{job_id}/result", headers=bearer(KEYS["agent"]))
