@@ -738,6 +738,26 @@ class JobsTests(unittest.TestCase):
         self.assertEqual([j["id"] for j in self.jobs.list(states=["queued"])], [b, c])
         self.assertEqual(self.jobs.list(client="other"), [])
 
+    def test_position_counts_only_the_queue_of_the_jobs_lane(self):
+        scan, plan, second, doc = (self.submit("скан.pdf"), self.submit("план.dxf"),
+                                   self.submit("а.pdf", "б.dxf"), self.submit("смета.doc"))
+        got = {i: self.jobs.get(i) for i in (scan, plan, second, doc)}
+        self.assertEqual([(got[i]["lane"], got[i]["position"]) for i in (scan, plan, second, doc)],
+                         [("heavy", 1), ("light", 1), ("heavy", 2), ("light", 2)])  # a mixed job is heavy
+        listed = {j["id"]: j for j in self.jobs.list()}
+        self.assertEqual([(listed[i]["lane"], listed[i]["position"]) for i in (scan, plan, second, doc)],
+                         [("heavy", 1), ("light", 1), ("heavy", 2), ("light", 2)])  # the same in the list
+        self.jobs.claim(scan, {})
+        self.assertEqual([self.jobs.get(i)["position"] for i in (scan, second, plan)], [None, 1, 1])
+
+    def test_lanes_tell_which_lane_has_a_running_job(self):
+        scan, plan = self.submit("скан.pdf"), self.submit("план.dxf")
+        self.assertEqual(self.jobs.lanes(), {"heavy": False, "light": False})  # queued is not busy
+        self.jobs.claim(plan, {})
+        self.assertEqual(self.jobs.lanes(), {"heavy": False, "light": True})
+        self.jobs.claim(scan, {})
+        self.assertEqual(self.jobs.lanes(), {"heavy": True, "light": True})
+
     def test_sweep_removes_orphans(self):
         job_id = self.submit()
         orphan, young = (self.tmp / "data" / "jobs" / (c * 32) for c in "fe")
