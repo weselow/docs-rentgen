@@ -359,6 +359,112 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("идёт 0 с", cell)
         self.assertIn("распознавание 103 с и идёт", cell)                 # 108 s less the wait
 
+    def running(self, progress, started="2026-12-05T11:00:00Z"):
+        """A running job of the page's list with this progress, as jobs.public gives it."""
+        return {"id": "0" * 32, "client": "c", "state": "running", "started": started,
+                "steps": {"wait_s": 1}, "files": [{"name": "a.pdf"}], "progress": progress}
+
+    def test_progress_line_says_the_stage_and_where_it_is(self):
+        at = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+        fresh = "2026-12-05T11:59:58Z"                                     # 2 s before the page
+
+        def line(**progress):
+            return dashboard.outcome(self.running({**progress, "at": fresh}), at)
+
+        self.assertEqual(line(stage="mineru", files=3, pages=180),
+                         "в работе с 11:00<small>MinerU · 3 файла, 180 стр. · только что</small>")
+        self.assertIn("<small>MinerU · 1 файл · только что</small>", line(stage="mineru", files=1))
+        self.assertIn("<small>чтение блоков · файл 2 из 3 · стр. 14 из 40 · только что</small>",
+                      line(stage="blocks", file=2, files=3, name="b.pdf", page=14, pages=40))
+        self.assertIn("<small>чтение блоков 120 из 300 · только что</small>",
+                      line(stage="blocks", blocks_done=120, blocks=300))
+        self.assertIn("<small>чтение блоков 0 из 300 · только что</small>",
+                      line(stage="blocks", blocks_done=0, blocks=300))   # nothing read yet is a count
+        self.assertIn("<small>сборка · файл 2 из 3 · стр. 14 из 40 · только что</small>",
+                      line(stage="merge", file=2, files=3, name="b.pdf", page=14, pages=40))
+        self.assertIn("<small>сборка · файл 1 из 1 · только что</small>",
+                      line(stage="merge", file=1, files=1, name="план.dxf"))  # a drawing: no pages
+        # After 4w8.5 MinerU tells its file and window too: the same parts, no dashboard change.
+        self.assertIn("<small>MinerU · файл 1 из 2 · стр. 21 из 90 · только что</small>",
+                      line(stage="mineru", file=1, files=2, name="a.pdf", page=21, pages=90))
+
+    def test_progress_line_never_names_the_file(self):
+        at = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+        cell = dashboard.outcome(self.running({"stage": "merge", "file": 1, "files": 1,
+                                               "name": HOSTILE_NAMES[0], "at": "2026-12-05T11:59:59Z"}), at)
+        self.assertNotIn("script", cell)                                   # the name is in «Файлы»
+        self.assertIn("сборка · файл 1 из 1", cell)
+
+    def test_progress_age_turns_amber_when_nothing_moves(self):
+        at = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+
+        def age(stamp):
+            return dashboard.outcome(self.running({"stage": "merge", "at": stamp}), at)
+
+        self.assertIn("сборка · только что</small>", age("2026-12-05T11:59:57Z"))
+        self.assertIn("сборка · 42 с назад</small>", age("2026-12-05T11:59:18Z"))
+        self.assertIn("сборка · 4 мин назад</small>", age("2026-12-05T11:55:30Z"))
+        self.assertIn("сборка · 5 мин назад</small>", age("2026-12-05T11:55:00Z"))  # STALE_S: not yet
+        stale = age("2026-12-05T11:52:40Z")                                # 7 min 20 s
+        self.assertIn('сборка · <b class="stale">хода нет 7 мин</b></small>', stale)
+        self.assertNotIn("stale", age("2026-12-05T11:55:00Z"))
+        self.assertIn("только что", age("2026-12-05T12:00:09Z"))          # a clock ahead of the page
+        self.assertIn("сборка · только что</small>", age("2026-12-05T12:01:00Z"))  # a minute ahead: still skew
+
+    def test_progress_age_from_the_future_is_not_said(self):
+        at = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+        for stamp in ("2026-12-05T12:01:01Z", "2026-12-05T13:00:00Z", "2099-01-01T00:00:00Z"):
+            line = dashboard.outcome(self.running({"stage": "merge", "at": stamp}), at)
+            self.assertIn("<small>сборка</small>", line)                # the age is unknown, not "только что"
+
+    def test_progress_age_past_an_hour_is_in_hours(self):
+        at = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+
+        def age(stamp):
+            return dashboard.outcome(self.running({"stage": "merge", "at": stamp}), at)
+
+        self.assertIn("хода нет 59 мин</b>", age("2026-12-05T11:00:30Z"))
+        self.assertIn("хода нет 1 ч</b>", age("2026-12-05T11:00:00Z"))
+        self.assertIn("хода нет 1 ч 15 мин</b>", age("2026-12-05T10:44:50Z"))
+        self.assertIn("хода нет 26 ч</b>", age("2026-12-04T10:00:00Z"))   # a day: hours, no minutes
+        self.assertEqual(dashboard.ago(3 * 3600 + 120), "3 ч 2 мин")       # the same words before "назад"
+        self.assertEqual(dashboard.STALE_S, 300)
+        self.assertIn(".stale{color:var(--doubt)", dashboard.STYLE)       # the amber of HIGH_DOUBTS
+
+    def test_running_job_without_progress_says_only_since_when(self):
+        at = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+        self.assertEqual(dashboard.outcome(self.running(None), at), "в работе с 11:00")
+        job = self.running(None)
+        del job["progress"]                                                # a list without the field
+        self.assertEqual(dashboard.outcome(job, at), "в работе с 11:00")
+
+    def test_odd_progress_leaves_out_what_it_cannot_say(self):
+        at = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+
+        def cell(progress):
+            return dashboard.outcome(self.running(progress), at)
+
+        for junk in ("text", 5, [], {}, {"stage": None}, {"stage": ["merge"]}, {"at": "вчера"},
+                     {"stage": "unknown"}, {"file": "2", "files": "3"}, {"page": -1, "pages": 0},
+                     {"blocks_done": True, "blocks": 3}, {"at": None}, {"at": 7}):
+            self.assertEqual(cell(junk), "в работе с 11:00", junk)          # nothing to say: no line
+        self.assertIn("<small>файл 2 из 3 · только что</small>",
+                      cell({"stage": "later", "file": 2, "files": 3, "at": "2026-12-05T11:59:59Z"}))
+        self.assertIn("<small>сборка · файл 2</small>", cell({"stage": "merge", "file": 2, "files": "x"}))
+        self.assertIn("<small>сборка · стр. 4</small>", cell({"stage": "merge", "page": 4, "pages": None}))
+        self.assertIn("<small>сборка</small>", cell({"stage": "merge", "at": "2026-13-45T99:00:00Z"}))
+        self.assertIn("<small>MinerU · 2 файла</small>", cell({"stage": "mineru", "files": 2, "pages": 0}))
+
+    def test_progress_line_is_escaped_and_on_the_page(self):
+        job_id = self.submit("скан.doc")
+        self.assertTrue(self.jobs.claim(job_id, {"wait_s": 1}))
+        self.jobs.progress(job_id, {"stage": "<b>merge</b>", "file": 1, "files": 1, "name": HOSTILE_NAMES[1]})
+        page = self.page()
+        self.assertIn("в работе с ", page)
+        self.assertIn("<small>файл 1 из 1 · только что</small>", page)   # the odd stage is left out
+        self.assertNotIn("onerror", page)
+        self.assertNotIn("<b>merge", page)
+
     def test_russian_numbers_and_shares(self):
         one, few, many = "страница", "страницы", "страниц"
         self.assertEqual([dashboard.plural(n, one, few, many) for n in (0, 1, 2, 5, 11, 21, 22, 25)],
