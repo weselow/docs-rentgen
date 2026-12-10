@@ -31,7 +31,6 @@ from .ocr import sha256
 SPACE = "Model"  # the "space" of model records in blocks.jsonl
 MODEL_MARK = "модель"  # the mark of the model in document.md (<!-- модель -->) and the "page" of its doubts
 SHEET_MARK = "лист «{}»"  # the mark of a sheet (<!-- лист «1» -->) and the "page" of its doubts: never «лист 1» of MCP pages
-MAIN_VIEWPORT = drawing_images.MAIN_VIEWPORT  # id of the viewport that shows the sheet itself, not the model
 OUTSIDE_ROWS = 20  # far objects in review.md: one row per layer, layers past this folded into the last row
 STAMP_TAGS = (("шифр", "шифр"), ("названи", "название"), ("наименован", "объект"), ("раздел", "раздел"),
               ("стади", "стадия"), ("формат", "формат"), ("листов", "листов"),
@@ -531,17 +530,21 @@ def by_number(stamps):
 
 
 def sheet_of(layout):
-    """A sheet: name, paper, records, texts, working viewports (not the sheet's own one)."""
+    """A sheet: name, paper, records, texts, the handle of the sheet's own viewport (own_view, told as
+    drawing_images.paper_view tells it), working viewports (the others)."""
     records = place(layout, layout.name)
     plot = layout.dxf_layout.dxf
+    views = list(layout.viewports())
+    paper = drawing_images.paper_view(views) if views else None
+    own = paper.dxf.handle if paper is not None else None
     return {"name": layout.name, "paper": [round(plot.paper_width, 1), round(plot.paper_height, 1)],
-            "records": records, "texts": texts(records),
-            "viewports": [r for r in records if "size" in r and r["id"] != MAIN_VIEWPORT]}
+            "records": records, "texts": texts(records), "own_view": own,
+            "viewports": [r for r in records if "size" in r and r["handle"] != own]}
 
 
 def empty(sheet):
     """True when nothing but the sheet's own viewport lies on it."""
-    return all(r["type"] == "VIEWPORT" and r.get("id") == MAIN_VIEWPORT for r in sheet["records"])
+    return all(r["type"] == "VIEWPORT" and r["handle"] == sheet["own_view"] for r in sheet["records"])
 
 
 def drawn(sheet):
