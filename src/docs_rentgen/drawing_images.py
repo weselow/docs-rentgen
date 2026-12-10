@@ -288,9 +288,11 @@ def drawn(doc, layout, keep, until, dpi=DPI, fit=False):
                 raise PictureTooBig
             if time.monotonic() > until:
                 raise PictureTimeout
+            entity = tamed(entity)
             try:
-                super().draw_entity(tamed(entity), properties)
+                super().draw_entity(entity, properties)
             except FontNotFoundError:  # not even a fallback font: the picture goes on without this text
+                self.pipeline.exit_entity(entity)  # what super() skipped: else the next exit of a block meets this one
                 self.unfonted += 1
                 if self.unfonted == 1:
                     print("WARNING: drawing texts not drawn: no font", file=sys.stderr)

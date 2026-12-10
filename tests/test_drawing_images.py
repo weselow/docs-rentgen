@@ -426,6 +426,17 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(warnings, ["WARNING: no font with Cyrillic for drawing texts",  # once per process
                                     "WARNING: drawing texts not drawn: no font"])  # once per picture, no drawing text
 
+    def test_text_with_no_font_inside_a_block_is_skipped_and_the_picture_is_drawn(self):
+        def add(doc, msp):
+            msp.add_line((0, 0), (100, 50))
+            block = doc.blocks.new("ШТАМП")
+            block.add_mtext("\\fArial|b1;Название\\Pлиста", dxfattribs={"insert": (10, 40), "char_height": 2.5})
+            block.add_line((0, 10), (100, 10))
+            msp.add_blockref("ШТАМП", (0, 0))
+        with self.no_fonts(), contextlib.redirect_stderr(io.StringIO()):
+            box = self.drawn_text(add)  # the entity stack of ezdxf is left as it was: no "entity stack mismatch"
+        self.assertIsNotNone(box)
+
     def test_font_cache_with_no_fonts_is_rebuilt_once(self):
         from ezdxf.fonts import fonts
         real = fonts.font_manager

@@ -14,8 +14,11 @@
 у работающих серверов лежит пустой кэш. Поэтому `fonts_ready()` (раз на процесс, из `drawn()`)
 перестраивает кэш, когда запасного шрифта с кириллицей в нём нет. Если шрифтов нет вовсе,
 текст, упавший с `FontNotFoundError`, пропускается, картинка рисуется дальше, в stderr одна
-строка на картинку.
+строка на картинку. Пропуская текст, `Limited.draw_entity` снимает его со стека объектов ezdxf
+(`pipeline.exit_entity`): иначе текст внутри блока валит картинку «entity stack mismatch».
 
-Ломается — смотреть первым: `fc-list` в контейнере и содержимое
+Ломается — смотреть первым (`fc-list` в образе нет):
+`docker compose exec rentgen python -c "from docs_rentgen.drawing_images import fonts_ready; print(fonts_ready())"`
+и содержимое
 `/models/cache/ezdxf/font_manager_cache.json`. Не тронуто: шрифты SHX (их нет в свободном
 доступе, ezdxf подменяет их TTF), выбор шрифта по стилю текста.
