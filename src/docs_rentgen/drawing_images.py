@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from ezdxf import bbox
-from ezdxf.math import Vec2
+from ezdxf.math import BoundingBox, Vec2
 
 DPI = 150  # picture resolution
 SIDE = 20  # inches of the longer side of a model picture: 3000 px at DPI
@@ -198,6 +198,7 @@ HEIGHT_RATIO = 3  # a multi-line attribute whose MTEXT is this many times higher
 MIN_LINE_PIXELS = 1.5  # a line is not thinner than this many pixels of the picture
 VIEWPORT_OFF = 0x20000  # flag of a VIEWPORT switched off in CAD (VSF_VIEWPORT_OFF of the DXF reference)
 MAIN_VIEWPORT = 1  # id of the viewport that shows the sheet itself, not the model
+INLINE_CODE = re.compile(r"\\(?![P\\])")  # an MTEXT code other than \P (new line) and \\: heights, fonts, stacks
 
 
 def mtext_fixed(entity):
@@ -298,6 +299,39 @@ def opened(layout):
     return was
 
 
+class Boxes(bbox.Cache):
+    """Boxes of the model objects for the viewports of the sheets; filled: all of them are in."""
+    filled = False
+
+
+def unboxed(entity):
+    """True when the fast box of ezdxf may be smaller than what is drawn: an MTEXT with inline codes (\\H8x;),
+    a text tamed() replaces or with an embedded MTEXT, a block reference with such an attribute."""
+    kind = entity.dxftype()
+    if kind == "MTEXT":
+        return bool(INLINE_CODE.search(entity.text))
+    if kind in ("TEXT", "ATTRIB", "ATTDEF"):
+        if kind != "TEXT" and entity.has_embedded_mtext_entity:
+            return True
+        return entity.dxf.get("halign", 0) in (3, 5) and fit_fixed(entity) is not entity  # what tamed() replaces
+    return kind == "INSERT" and any(unboxed(a) for a in entity.attribs)
+
+
+def model_boxes(doc, boxes, until):
+    """Fills boxes with the model objects, the time checked between them (PictureTimeout): ezdxf would count them
+    all at once, with no limit. An object whose box may be too small gets an empty one: ezdxf passes it through
+    every viewport. Stopped by the time, the next sheet goes on from where it stopped."""
+    for entity in doc.modelspace():
+        if time.monotonic() > until:
+            raise PictureTimeout
+        if boxes.get(entity) is None:
+            if unboxed(entity):
+                boxes.store(entity, BoundingBox())
+            else:
+                bbox.extents((entity,), fast=True, cache=boxes)
+    boxes.filled = True
+
+
 def drawn(doc, layout, keep, until, dpi=DPI, fit=False, boxes=None):
     """Draws layout on a new figure and returns its Canvas. keep: handles of the top level
     objects to draw, None - all. IMAGE (raster links to other disks) is never drawn, on any level.
@@ -341,10 +375,12 @@ def drawn(doc, layout, keep, until, dpi=DPI, fit=False, boxes=None):
         ax._update_patch_limits = lambda patch: None  # private API of matplotlib 3.11.2: look here first when it is updated
     config = Configuration(background_policy=BackgroundPolicy.WHITE, color_policy=ColorPolicy.COLOR,
                            image_policy=ImagePolicy.IGNORE, min_lineweight=MIN_LINE_PIXELS * 72 / dpi)  # points
+    boxes = Boxes() if boxes is None else boxes
+    if layout.is_any_paperspace and not boxes.filled:
+        model_boxes(doc, boxes, until)
     was = opened(layout)
     try:
-        Limited(RenderContext(doc), MatplotlibBackend(ax, adjust_figure=False), config,
-                bbox.Cache() if boxes is None else boxes).draw_layout(
+        Limited(RenderContext(doc), MatplotlibBackend(ax, adjust_figure=False), config, boxes).draw_layout(
             layout, filter_func=None if keep is None else (lambda e: e.dxf.handle in keep))
     finally:  # the document is left as it was
         for view, status in was:
@@ -381,7 +417,7 @@ class Pictures:
         self.doc, self.out = doc, Path(out)
         self.sheets, self.frames, self.model, self.problems = {}, {}, [], []
         self.deadline, self.until, self.cut = time.monotonic() + TOTAL_SECONDS, 0, False
-        self.boxes = bbox.Cache()  # boxes of the model objects for the viewports of all sheets
+        self.boxes = Boxes()  # boxes of the model objects for the viewports of all sheets
 
     def expired(self):
         """True when the time for all pictures is over; the first time it is a row in review.md."""
