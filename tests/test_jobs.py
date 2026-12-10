@@ -73,7 +73,7 @@ class FakeMinerU:
         self.calls, self.active, self.peak = [], 0, 0
         self.lock = threading.Lock()
 
-    def __call__(self, paths, out_dir, tier, gpu, timeout):
+    def __call__(self, paths, out_dir, tier, gpu, timeout, on_line=None):
         with self.lock:
             self.active += 1
             self.peak = max(self.peak, self.active)
@@ -169,9 +169,9 @@ class JobsTests(unittest.TestCase):
         worker = self.worker()
         parse = self.parse
 
-        def watch(*args):
+        def watch(*args, **kw):
             seen.append(self.jobs.get(job_id)["state"])  # what the API sees while MinerU runs
-            return parse(*args)
+            return parse(*args, **kw)
 
         worker.engines.parse = watch
         self.assertTrue(worker.step())
@@ -645,7 +645,7 @@ class JobsTests(unittest.TestCase):
         job_id = self.submit()
         clock = self.fake_clock()
 
-        def killed(paths, out_dir, tier, gpu, timeout):
+        def killed(paths, out_dir, tier, gpu, timeout, on_line=None):
             clock[0] += timeout
             raise RuntimeError(f"MinerU timed out after {timeout} s")
 
@@ -849,11 +849,14 @@ class JobsTests(unittest.TestCase):
                  (3.1, {"stage": "blocks", "blocks_done": 3}),    # 2 s since the last write
                  (3.2, {"stage": "merge", "file": 1, "page": 1}),
                  (3.3, {"stage": "merge", "file": 1, "page": 2}),  # too soon
-                 (3.4, {"stage": "merge", "file": 2, "page": 1})]  # a new file: at once
+                 (3.4, {"stage": "merge", "file": 2, "page": 1}),  # a new file: at once
+                 (3.5, {"stage": "mineru", "file": 2}),            # MinerU: the next file
+                 (3.6, {"stage": "mineru", "file": 2, "page": 1, "pages": 9}),  # its pages: at once
+                 (3.7, {"stage": "mineru", "file": 2, "page": 65, "pages": 9})]  # too soon
         for at, data in steps:
             clock[0] = 100.0 + at
             track(data)
-        self.assertEqual(written, [steps[i][1] for i in (0, 1, 3, 4, 6)])
+        self.assertEqual(written, [steps[i][1] for i in (0, 1, 3, 4, 6, 7, 8)])
         self.assertEqual(jobs_module.PROGRESS_S, 2)
 
     def test_a_failing_progress_write_never_raises_and_is_logged_once(self):
@@ -918,9 +921,9 @@ class JobsTests(unittest.TestCase):
         worker = self.worker()
         parse = self.parse
 
-        def watch(*args):
+        def watch(*args, **kw):
             seen.append(self.jobs.get(job_id)["progress"])
-            return parse(*args)
+            return parse(*args, **kw)
 
         worker.engines.parse = watch
         self.assertTrue(worker.step())
@@ -929,6 +932,28 @@ class JobsTests(unittest.TestCase):
         self.assertIn("at", seen[0])
         self.assertNotIn("progress", json.dumps(self.logs()))  # progress is not logged
         self.assertIsNone(self.raw_progress(job_id))
+        self.assertEqual(self.jobs.get(job_id)["state"], "done")
+
+    def test_mineru_output_tells_file_name_and_page_through_the_same_progress(self):
+        job_id = self.submit("а.pdf", "б.pdf")
+        seen = []
+        worker = self.worker()
+        parse = self.parse
+
+        def talk(paths, out_dir, tier, gpu, timeout, on_line=None):
+            on_line("12:00:01 | INFO | mineru.backend.analysis.pdf.window:_log_processing_window:116"
+                    " - Hybrid processing window 1/1: pages 1-1/1 (1 pages)")
+            seen.append(self.jobs.get(job_id)["progress"])
+            on_line("12:00:02 | INFO | mineru.backend.analyze:_log_infer_performance:26"
+                    " - model_list infer finished, file_suffix=pdf, pages=1, cost=1.0s")
+            seen.append(self.jobs.get(job_id)["progress"])
+            return parse(paths, out_dir, tier, gpu, timeout, on_line=on_line)
+
+        worker.engines.parse = talk
+        self.assertTrue(worker.step())
+        self.assertEqual([{k: v for k, v in s.items() if k != "at"} for s in seen], [
+            {"stage": "mineru", "file": 1, "files": 2, "name": "а.pdf", "page": 1, "pages": 1},
+            {"stage": "mineru", "file": 2, "files": 2, "name": "б.pdf"}])  # real names, not f0.pdf
         self.assertEqual(self.jobs.get(job_id)["state"], "done")
 
     def test_a_database_failing_on_progress_does_not_fail_the_job(self):

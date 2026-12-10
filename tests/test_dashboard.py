@@ -48,7 +48,7 @@ class FakeOCR:
         return []
 
 
-def fake_parse(paths, out_dir, tier, gpu, timeout):
+def fake_parse(paths, out_dir, tier, gpu, timeout, on_line=None):
     """engines.mineru_parse stand-in: one minimal MinerU zip per input file."""
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     mj = {"metadata": {"producer": {"name": "mineru", "version": "4.3.0"}},

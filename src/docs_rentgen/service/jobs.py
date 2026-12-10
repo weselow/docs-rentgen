@@ -460,16 +460,26 @@ class Jobs:
             attempts=job["attempts"])
 
 
+def places(pairs, paths):
+    """MinerULog's files: each path given to MinerU with its place among all files of the job
+    (drawings too) and its real name, as core.Progress tells them."""
+    told = {Path(path): {"file": i + 1, "files": len(pairs), "name": name}
+            for i, (path, name) in enumerate(pairs)}
+    return [(path, told[Path(path)]) for path in paths]
+
+
 class Throttle:
-    """The progress(dict) the worker hands to core.rentgen: written to the job at most every
-    PROGRESS_S, a new stage or file at once (a short stage would be lost). Called from the
+    """The progress(dict) the worker hands to core.rentgen and to MinerU's output reader
+    (engines.MinerULog): written to the job at most every PROGRESS_S, a new stage, file or page
+    count at once (a short stage would be lost, and so would the pages of a file MinerU starts
+    right after telling the file). Called from the
     Ollama pool's threads too, under the reader's lock: it is quick and never raises. The first
     failed write is logged and the job writes no more progress; the job itself goes on."""
 
     def __init__(self, jobs, job_id, clock=time.monotonic):
         self.jobs, self.job_id, self.clock = jobs, job_id, clock
         self._lock = threading.Lock()
-        self._last = None  # (stage, file, monotonic time) of the last write
+        self._last = None  # (stage, file, pages, monotonic time) of the last write
         self._broken = False
 
     def __call__(self, data):
@@ -484,9 +494,10 @@ class Throttle:
 
     def _due(self, data):
         at, last = self.clock(), self._last
-        if last and (data.get("stage"), data.get("file")) == last[:2] and at - last[2] < PROGRESS_S:
+        key = (data.get("stage"), data.get("file"), data.get("pages"))
+        if last and key == last[:3] and at - last[3] < PROGRESS_S:
             return False
-        self._last = (data.get("stage"), data.get("file"), at)
+        self._last = (*key, at)
         return True
 
 
@@ -644,12 +655,15 @@ class Worker:
         folder = self.jobs.dir(job["id"])
         out, parsed = folder / "out", []
         steps["mineru_s"] = 0  # a job of drawings alone never starts MinerU
+        pairs = [(folder / "in" / f["path"], f["name"]) for f in files]
+        track = Throttle(self.jobs, job["id"])
 
         def parse(paths):
             began = time.monotonic()
             timeout = max(1, round(deadline - began))
             try:
-                zips = self.engines.parse(paths, folder / "work", job["tier"], gpu, timeout)
+                zips = self.engines.parse(paths, folder / "work", job["tier"], gpu, timeout,
+                                          on_line=engine_module.MinerULog(track, places(pairs, paths)))
                 parsed.append(time.monotonic())
                 return zips
             except RuntimeError as exc:
@@ -670,10 +684,9 @@ class Worker:
                 raise
 
         read = self.engines.vl.read if job["text_ocr"] == "paddle-vl" and self.engines.vl else None
-        pairs = [(folder / "in" / f["path"], f["name"]) for f in files]
         try:
             reports = core.rentgen(pairs, out, parse, read, self.engines.ocr, self.settings.dpi,
-                                   dwg_to_dxf, job["box"], progress=Throttle(self.jobs, job["id"]))
+                                   dwg_to_dxf, job["box"], progress=track)
             for f, report in zip(files, reports):
                 f.update(pages=report["pages"], doubts=len(report["review"]),
                          blocks=count_lines(out / Path(f["name"]).stem / "blocks.jsonl"))
