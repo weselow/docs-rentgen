@@ -1900,6 +1900,101 @@ class SetupTests(unittest.TestCase):
             self.assertEqual(ocr_module.model_dir().parts[-2:], ("docs-rentgen", "rapidocr"))
 
 
+class SkillSetupTests(unittest.TestCase):
+    """docs-rentgen setup: the skill from inside the package goes where the agent looks for it."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.skill = Path(core.__file__).parent / "skills" / "docs-rentgen"  # the package's copy
+
+    def setup_run(self, *args, env=None):
+        return run_cli(["setup", *args], env=env)
+
+    def assertSkillIn(self, folder):
+        for name in ("SKILL.md", "agents/openai.yaml"):
+            self.assertEqual((folder / name).read_bytes(), (self.skill / name).read_bytes())
+
+    def test_the_skill_rides_inside_the_package(self):
+        text = (self.skill / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("name: docs-rentgen", text)  # the frontmatter agents look for
+
+    def test_claude_project_by_default(self):
+        code, out, _ = self.setup_run("--project", self.tmp)
+        self.assertEqual(code, 0)
+        dest = self.tmp / ".claude" / "skills" / "docs-rentgen"
+        self.assertSkillIn(dest)
+        self.assertIn(str(dest), out)  # the user sees where it went
+
+    def test_project_is_the_current_folder_when_not_given(self):
+        with mock.patch.object(core.Path, "cwd", return_value=self.tmp):
+            code, _, _ = self.setup_run()
+        self.assertEqual(code, 0)
+        self.assertSkillIn(self.tmp / ".claude" / "skills" / "docs-rentgen")
+
+    def test_claude_for_all_projects_goes_to_home(self):
+        home = self.tmp / "home"
+        with mock.patch.object(core.Path, "home", return_value=home):
+            code, _, _ = self.setup_run("--agent", "claude-global", "--project", self.tmp / "p")
+        self.assertEqual(code, 0)
+        self.assertSkillIn(home / ".claude" / "skills" / "docs-rentgen")
+        self.assertFalse((self.tmp / "p").exists())  # nothing in the project
+
+    def test_codex_goes_to_agents_skills(self):
+        code, _, _ = self.setup_run("--agent", "codex", "--project", self.tmp)
+        self.assertEqual(code, 0)
+        self.assertSkillIn(self.tmp / ".agents" / "skills" / "docs-rentgen")
+
+    def test_overwrites_its_own_folder_only(self):
+        """A second setup replaces the old copy whole (a stale file goes), the other skills
+        and files next to it stay."""
+        skills = self.tmp / ".claude" / "skills"
+        (skills / "docs-rentgen").mkdir(parents=True)
+        (skills / "docs-rentgen" / "old.md").write_text("x")
+        (skills / "other").mkdir()
+        (skills / "other" / "SKILL.md").write_text("mine")
+        (skills / "notes.txt").write_text("mine")
+        code, _, _ = self.setup_run("--project", self.tmp)
+        self.assertEqual(code, 0)
+        self.assertSkillIn(skills / "docs-rentgen")
+        self.assertFalse((skills / "docs-rentgen" / "old.md").exists())
+        self.assertEqual((skills / "other" / "SKILL.md").read_text(), "mine")
+        self.assertEqual((skills / "notes.txt").read_text(), "mine")
+        self.assertEqual(sorted(p.name for p in skills.iterdir()), ["docs-rentgen", "notes.txt", "other"])
+
+    def test_says_the_key_is_set_without_its_value(self):
+        code, out, _ = self.setup_run("--project", self.tmp)  # run_cli sets KEY and checks it is not printed
+        self.assertEqual(code, 0)
+        self.assertIn("RENTGEN_KEY задана", out)
+
+    def test_without_key_tells_how_to_set_it_on_windows_and_linux(self):
+        code, out, _ = self.setup_run("--project", self.tmp, env={"RENTGEN_KEY": None})
+        self.assertEqual(code, 0)
+        self.assertIn("RENTGEN_KEY не задана", out)
+        self.assertIn("setx RENTGEN_KEY", out)        # Windows
+        self.assertIn("export RENTGEN_KEY=", out)     # Linux, macOS
+
+    def test_unknown_agent_is_an_error(self):
+        code, _, err = self.setup_run("--agent", "vim", "--project", self.tmp)
+        self.assertEqual(code, 2)
+        self.assertIn("--agent", err)
+        self.assertFalse((self.tmp / ".claude").exists())
+
+    def test_a_copy_that_fails_leaves_the_old_skill(self):
+        """The new copy is made next to the old one first: a failed write does not leave the
+        agent without a skill, and nothing half-made stays behind."""
+        skills = self.tmp / ".claude" / "skills"
+        (skills / "docs-rentgen").mkdir(parents=True)
+        (skills / "docs-rentgen" / "SKILL.md").write_text("old")
+        with mock.patch.object(core.Path, "write_bytes", side_effect=OSError("disk full")):
+            code, _, err = self.setup_run("--project", self.tmp)
+        self.assertEqual(code, 1)
+        self.assertIn("навык не скопирован", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual((skills / "docs-rentgen" / "SKILL.md").read_text(), "old")
+        self.assertEqual([p.name for p in skills.iterdir()], ["docs-rentgen"])
+
+
 class ServerTests(unittest.TestCase):
     """docs-rentgen --server against the stand-in: what goes over the wire and what comes out."""
 

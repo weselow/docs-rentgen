@@ -18,7 +18,7 @@
 
 ## 1. Агент с командной строкой: навык
 
-Навык лежит в репозитории, в папке [`skills/docs-rentgen/`](../skills/docs-rentgen/). Что в нём написано, здесь не повторяется: агент прочтёт сам.
+Навык лежит в репозитории, в папке [`src/docs_rentgen/skills/docs-rentgen/`](../src/docs_rentgen/skills/docs-rentgen/). Что в нём написано, здесь не повторяется: агент прочтёт сам.
 
 **Поставить команду.** Нужен [uv](https://docs.astral.sh/uv/) и Python 3.11 или новее:
 
@@ -26,7 +26,7 @@
 uv tool install git+https://github.com/weselow/docs-rentgen
 ```
 
-**Скопировать навык** — всю папку `skills/docs-rentgen/`, не один файл:
+**Скопировать навык** — команда `docs-rentgen setup` (`--agent claude`, `claude-global` или `codex`) или руками всю папку `src/docs_rentgen/skills/docs-rentgen/`, не один файл:
 
 | Агент | Куда положить |
 |---|---|
@@ -36,7 +36,7 @@ uv tool install git+https://github.com/weselow/docs-rentgen
 
 ```bash
 git clone --depth 1 https://github.com/weselow/docs-rentgen /tmp/docs-rentgen
-cp -r /tmp/docs-rentgen/skills/docs-rentgen ~/.claude/skills/
+cp -r /tmp/docs-rentgen/src/docs_rentgen/skills/docs-rentgen ~/.claude/skills/
 ```
 
 **Ключ** — в переменную окружения `RENTGEN_KEY` до запуска агента, адрес — ключом `--server http://gpu-host:8080`. Другого места для ключа у команды нет.
