@@ -194,6 +194,7 @@ def show_only(canvas, region, margin=0.02):
 HEIGHT_RATIO = 3  # a multi-line attribute whose MTEXT is this many times higher or lower than the attribute: the MTEXT is wrong
 MIN_LINE_PIXELS = 1.5  # a line is not thinner than this many pixels of the picture
 VIEWPORT_OFF = 0x20000  # flag of a VIEWPORT switched off in CAD (VSF_VIEWPORT_OFF of the DXF reference)
+MAIN_VIEWPORT = 1  # id of the viewport that shows the sheet itself, not the model
 
 
 def mtext_fixed(entity):
@@ -235,17 +236,32 @@ def tamed(entity):
     return entity
 
 
+def paper_view(views):
+    """The viewport of the paper itself among the viewports of a sheet: the one with id MAIN_VIEWPORT,
+    wherever it stands; when no viewport has an id (a sheet never opened in CAD may keep 0 in all) -
+    the first one, as CAD writes it first; None when ids are there but MAIN_VIEWPORT is not."""
+    paper = next((v for v in views if v.dxf.id == MAIN_VIEWPORT), None)
+    if paper is None and all(v.dxf.id == 0 for v in views):
+        return views[0]
+    return paper
+
+
 def opened(layout):
     """A sheet never opened in CAD keeps status 0 in all its viewports: ezdxf takes it for «off» and
-    draws an empty sheet, CAD plots them. Such viewports are given a status: the first one (the paper
-    itself) 1, the others not switched off 2, 3...; returns [(viewport, old status)] to put back,
-    [] when it is not a sheet or some viewport has a status already."""
+    draws an empty sheet, CAD plots them. Such viewports are given a status: the paper itself (see
+    paper_view; none - no viewport gets 1, so ezdxf drops none) 1, the others not switched off 2, 3...;
+    returns [(viewport, old status)] to put back, [] when it is not a sheet or some viewport has a
+    status above 0 already. Status -1 (DXF reference: on, but off the screen
+    or over $MAXACTVP; CAD plots it) is on too and numbered like 0; on a sheet with a status above 0
+    it is left to ezdxf, which drops it."""
     views = list(layout.viewports()) if layout.is_any_paperspace else []
     if not views or any(v.dxf.status > 0 for v in views):
         return []
     was = [(v, v.dxf.status) for v in views]
-    views[0].dxf.status = 1
-    for n, v in enumerate((v for v in views[1:] if not v.dxf.flags & VIEWPORT_OFF), 2):
+    paper = paper_view(views)
+    if paper is not None:
+        paper.dxf.status = 1
+    for n, v in enumerate((v for v in views if v is not paper and not v.dxf.flags & VIEWPORT_OFF), 2):
         v.dxf.status = n
     return was
 

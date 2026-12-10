@@ -412,9 +412,11 @@ class ImageTests(unittest.TestCase):
         self.assertTrue(widths)
         self.assertTrue(all(w >= 1.5 * 72 / 60 - 1e-9 for w in widths), widths)  # points: 1.5 px at 60 dpi
 
-    def viewport_sheet(self, status, flags=0):
+    def viewport_sheet(self, status, flags=0, main="first"):
         """A sheet with one viewport on a model of 10 lines, the statuses of its viewports set to status
-        (a sheet never opened in CAD keeps 0 in all of them), flags added to the viewport on the model."""
+        (a sheet never opened in CAD keeps 0 in all of them), flags added to the viewport on the model.
+        main: where the viewport of the paper itself (id 1) is - "first", "last" or "none"; "unnumbered" -
+        first, but all ids are 0 (as a sheet never opened in CAD may keep them)."""
         doc = ezdxf.new("R2010")
         for i in range(10):
             doc.modelspace().add_line((i * 10, 0), (i * 10, 100))
@@ -422,15 +424,33 @@ class ImageTests(unittest.TestCase):
         layout.page_setup(size=(420, 297), margins=(0, 0, 0, 0), units="mm")
         view = layout.add_viewport(center=(210, 148), size=(400, 280), view_center_point=(50, 50), view_height=120)
         view.dxf.flags |= flags
+        paper = next(v for v in layout.viewports() if v.dxf.id == 1)
+        if main in ("last", "none"):
+            layout.delete_entity(paper)
+        if main == "last":  # a viewport of the paper after the one on the model, looking off the model
+            layout.add_viewport(center=(210, 148.5), size=(420, 297), view_center_point=(10000, 10000),
+                                view_height=297).dxf.id = 1
         for v in layout.viewports():
-            v.dxf.status = v.dxf.id = status
+            v.dxf.status = status
+            if main == "unnumbered":
+                v.dxf.id = 0
         return doc, layout
 
     def test_viewport_of_a_sheet_never_opened_in_cad_shows_the_model(self):
-        doc, layout = self.viewport_sheet(0)
-        canvas = drawing_images.drawn(doc, layout, None, time.monotonic() + 60)
-        self.assertEqual(len(canvas.ax.lines), 10)  # the lines of the model through the viewport, not an empty sheet
-        self.assertEqual([v.dxf.status for v in layout.viewports()], [0, 0])  # the file is left as it was
+        for status in (0, -1):  # -1: on, but off the screen or over $MAXACTVP - CAD plots it
+            with self.subTest(status=status):
+                doc, layout = self.viewport_sheet(status)
+                canvas = drawing_images.drawn(doc, layout, None, time.monotonic() + 60)
+                self.assertEqual(len(canvas.ax.lines), 10)  # the lines of the model through the viewport, not an empty sheet
+                self.assertEqual([v.dxf.status for v in layout.viewports()], [status] * 2)  # the file is left as it was
+
+    def test_viewport_shows_the_model_when_the_paper_viewport_is_missing_or_not_first(self):
+        for main in ("none", "last", "unnumbered"):
+            with self.subTest(main=main):
+                doc, layout = self.viewport_sheet(0, main=main)
+                canvas = drawing_images.drawn(doc, layout, None, time.monotonic() + 60)
+                self.assertEqual(len(canvas.ax.lines), 10)  # the paper viewport is told by id 1, by place only with no ids
+                self.assertTrue(all(v.dxf.status == 0 for v in layout.viewports()))  # left as it was
 
     def test_viewport_switched_off_shows_nothing(self):
         doc, layout = self.viewport_sheet(0, flags=drawing_images.VIEWPORT_OFF)
