@@ -195,6 +195,7 @@ def show_only(canvas, region, margin=0.02):
 
 
 HEIGHT_RATIO = 3  # a multi-line attribute whose MTEXT is this many times higher or lower than the attribute: the MTEXT is wrong
+BOX_FILL_MAX = 5  # box_fill_scale of an MTEXT mask at most: 1-5 by the DXF reference; dwg2dxf writes 2.6e9, a mask over the whole picture
 MIN_LINE_PIXELS = 1.5  # a line is not thinner than this many pixels of the picture
 VIEWPORT_OFF = 0x20000  # flag of a VIEWPORT switched off in CAD (VSF_VIEWPORT_OFF of the DXF reference)
 MAIN_VIEWPORT = 1  # id of the viewport that shows the sheet itself, not the model
@@ -233,9 +234,21 @@ def fit_fixed(entity):
     return clone
 
 
+def mask_fixed(entity):
+    """An MTEXT with a background mask over BOX_FILL_MAX (or not a number): a copy with the mask at
+    BOX_FILL_MAX; else entity."""
+    if not entity.dxf.get("bg_fill", 0) or entity.dxf.get("box_fill_scale", 1.5) <= BOX_FILL_MAX:
+        return entity
+    clone = entity.copy()
+    clone.dxf.box_fill_scale = BOX_FILL_MAX
+    return clone
+
+
 def tamed(entity):
-    """What to draw instead of entity when dwg2dxf wrote a text so that ezdxf would draw huge letters."""
+    """What to draw instead of entity when dwg2dxf wrote a text so that ezdxf would draw huge letters or masks."""
     kind = entity.dxftype()
+    if kind == "MTEXT":
+        return mask_fixed(entity)
     if kind in ("ATTRIB", "ATTDEF") and entity.has_embedded_mtext_entity:
         return mtext_fixed(entity)
     if kind in ("TEXT", "ATTRIB", "ATTDEF") and entity.dxf.get("halign", 0) in (3, 5):
